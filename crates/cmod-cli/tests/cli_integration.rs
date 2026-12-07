@@ -1176,6 +1176,61 @@ fn test_plan_does_not_fetch_other_targets_packages() {
     assert!(!tmp.path().join("build/deps").exists());
 }
 
+/// A full `cmod build`, with `--features` that reach toward a package
+/// only another target needs, never fetches it: the build's one walk picks
+/// the packages, and the feature plan is worked out over those alone. A
+/// dry run never fetches either, and a second, no-op `--offline` build
+/// succeeds without the network.
+#[test]
+fn test_build_with_features_does_not_fetch_other_targets_packages() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let output = run_cmod(
+        tmp.path(),
+        &["init", "--name", "otherbuild", "--vcs", "none"],
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let manifest_path = tmp.path().join("cmod.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replace(
+        "[features]\n",
+        "[features]\nturbo = [\"github.com/acme/never/fast\"]\n",
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    append_target(
+        tmp.path(),
+        "[target.'cfg(all(unix, windows))'.dependencies]\n\
+         \"github.com/acme/never\" = { version = \"^1\", features = [\"posix\"] }",
+    );
+    fs::write(
+        tmp.path().join("cmod.lock"),
+        "version = 1\n\n[[package]]\nname = \"github.com/acme/never\"\nversion = \"1.0.0\"\n\
+         source = \"git\"\nrepo = \"file:///nonexistent/cmod-test/never\"\n\
+         commit = \"0123456789abcdef0123456789abcdef01234567\"\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--features", "turbo", "build", "--dry-run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+    assert!(!tmp.path().join("build/deps").exists());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--features", "turbo", "build"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+    assert!(stderr.contains("Finished"), "{}", stderr);
+    assert!(!tmp.path().join("build/deps").exists());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--offline", "--features", "turbo", "build"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+}
+
 /// `cmod.lock` holds one package per name, so a dependency's manifest that
 /// declares a name differently in two target blocks is rejected, rather
 /// than locking one of them for both targets.
