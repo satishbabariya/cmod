@@ -159,10 +159,10 @@ impl Resolver {
         let mut dep_manifests = BTreeMap::new();
         for (name, dep) in &resolved {
             let manifest_path = dep.local_path.join("cmod.toml");
+            // A manifest that exists but does not load (for example a
+            // malformed `[target.*]` key) is an error, not "no manifest".
             if manifest_path.exists() {
-                if let Ok(dep_manifest) = Manifest::load(&manifest_path) {
-                    dep_manifests.insert(name.clone(), dep_manifest);
-                }
+                dep_manifests.insert(name.clone(), Manifest::load(&manifest_path)?);
             }
         }
 
@@ -429,23 +429,24 @@ impl Resolver {
         // Check for transitive dependencies by reading the dep's cmod.toml
         let dep_manifest_path = repo_dir.join("cmod.toml");
         let mut transitive_deps = Vec::new();
+        // A manifest that exists but does not load is an error: skipping it
+        // would drop the dependency's own dependencies from the lockfile.
         if dep_manifest_path.exists() {
-            if let Ok(dep_manifest) = Manifest::load(&dep_manifest_path) {
-                // Check compat constraints of the dependency against our toolchain
-                check_dep_compat(name, &dep_manifest, _manifest)?;
+            let dep_manifest = Manifest::load(&dep_manifest_path)?;
+            // Check compat constraints of the dependency against our toolchain
+            check_dep_compat(name, &dep_manifest, _manifest)?;
 
-                for (trans_name, trans_dep) in &dep_manifest.dependencies {
-                    transitive_deps.push(trans_name.clone());
-                    // Recursively resolve transitive dependencies
-                    self.resolve_dep(
-                        trans_name,
-                        trans_dep,
-                        &dep_manifest,
-                        existing_lock,
-                        offline,
-                        resolved,
-                    )?;
-                }
+            for (trans_name, trans_dep) in &dep_manifest.dependencies {
+                transitive_deps.push(trans_name.clone());
+                // Recursively resolve transitive dependencies
+                self.resolve_dep(
+                    trans_name,
+                    trans_dep,
+                    &dep_manifest,
+                    existing_lock,
+                    offline,
+                    resolved,
+                )?;
             }
         }
 
@@ -489,27 +490,27 @@ impl Resolver {
         // Recurse into the path dep's manifest to discover its own dependencies
         let mut transitive_deps = Vec::new();
         let dep_manifest_path = path.join("cmod.toml");
+        // As for git dependencies, a manifest that does not load is an error.
         if dep_manifest_path.exists() {
-            if let Ok(dep_manifest) = Manifest::load(&dep_manifest_path) {
-                // Load the path dep's own lockfile if it has one
-                let dep_lock_path = path.join("cmod.lock");
-                let dep_lock = if dep_lock_path.exists() {
-                    Lockfile::load(&dep_lock_path).ok()
-                } else {
-                    None
-                };
+            let dep_manifest = Manifest::load(&dep_manifest_path)?;
+            // Load the path dep's own lockfile if it has one
+            let dep_lock_path = path.join("cmod.lock");
+            let dep_lock = if dep_lock_path.exists() {
+                Lockfile::load(&dep_lock_path).ok()
+            } else {
+                None
+            };
 
-                for (trans_name, trans_dep) in &dep_manifest.dependencies {
-                    transitive_deps.push(trans_name.clone());
-                    self.resolve_dep(
-                        trans_name,
-                        trans_dep,
-                        &dep_manifest,
-                        dep_lock.as_ref().or(existing_lock),
-                        offline,
-                        resolved,
-                    )?;
-                }
+            for (trans_name, trans_dep) in &dep_manifest.dependencies {
+                transitive_deps.push(trans_name.clone());
+                self.resolve_dep(
+                    trans_name,
+                    trans_dep,
+                    &dep_manifest,
+                    dep_lock.as_ref().or(existing_lock),
+                    offline,
+                    resolved,
+                )?;
             }
         }
 
@@ -1055,6 +1056,77 @@ mod tests {
         let lockfile = resolver.resolve(&manifest, None, false, false).unwrap();
         assert_eq!(lockfile.packages.len(), 1);
         assert_eq!(lockfile.packages[0].name, "local_lib");
+    }
+
+    /// A dependency's manifest that does not load (here, a misspelled cfg
+    /// key) fails the resolve, naming that manifest. Skipping it would lock
+    /// the dependency without its own dependencies.
+    #[test]
+    fn test_resolve_path_dependency_with_invalid_manifest_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lib = tmp.path().join("lib");
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(
+            inner.join("cmod.toml"),
+            "[package]\nname = \"inner\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lib.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\ninner = {{ path = {:?} }}\n\n\
+                 [target.'cfg(taget_os = \"linux\")'.dependencies]\n\
+                 extra = {{ path = {:?} }}\n",
+                inner.display().to_string(),
+                inner.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        let mut manifest = minimal_manifest();
+        manifest.dependencies.insert(
+            "lib".to_string(),
+            Dependency::Detailed(DetailedDependency {
+                version: None,
+                git: None,
+                branch: None,
+                rev: None,
+                tag: None,
+                path: Some(lib.clone()),
+                features: vec![],
+                optional: false,
+                default_features: true,
+                workspace: false,
+            }),
+        );
+
+        let err = resolver
+            .resolve(&manifest, None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("taget_os"), "{}", err);
+        assert!(
+            err.contains(&lib.join("cmod.toml").display().to_string()),
+            "{}",
+            err
+        );
+
+        // The same manifest with a valid key resolves, with `inner` locked.
+        let fixed = std::fs::read_to_string(lib.join("cmod.toml"))
+            .unwrap()
+            .replace("taget_os", "target_os");
+        std::fs::write(lib.join("cmod.toml"), fixed).unwrap();
+        let lockfile = resolver.resolve(&manifest, None, false, false).unwrap();
+        let names: Vec<_> = lockfile.packages.iter().map(|p| p.name.as_str()).collect();
+        assert!(
+            names.contains(&"lib") && names.contains(&"inner"),
+            "{:?}",
+            names
+        );
     }
 
     #[test]
