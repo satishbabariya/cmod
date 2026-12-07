@@ -10,7 +10,23 @@ use cmod_build::runner;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, Lockfile};
+use cmod_core::manifest::Manifest;
+use cmod_core::shell::Shell;
 use cmod_core::types::sanitize_package_name_for_path;
+
+/// Print a manifest's notes about `[target.*]` keys that still work but
+/// should change, such as the deprecated `target_os = "darwin"`.
+pub fn warn_cfg(shell: &Shell, manifest: &Manifest, manifest_path: &Path) {
+    let warnings = manifest.cfg_warnings();
+    if warnings.is_empty() {
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let shown = manifest_path.strip_prefix(&cwd).unwrap_or(manifest_path);
+    for w in warnings {
+        shell.warn(format!("{}: {}", shown.display(), w));
+    }
+}
 
 /// Collected artifacts from a built dependency.
 #[derive(Debug, Default, Clone)]

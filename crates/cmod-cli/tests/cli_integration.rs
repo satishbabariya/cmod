@@ -1005,6 +1005,51 @@ fn test_resolve_with_target_flag() {
     );
 }
 
+/// Append a `[target.*]` table to the manifest `cmod init` wrote.
+fn append_target(dir: &Path, table: &str) {
+    let path = dir.join("cmod.toml");
+    let mut manifest = fs::read_to_string(&path).unwrap();
+    manifest.push_str(&format!("\n{}\n", table));
+    fs::write(&path, manifest).unwrap();
+}
+
+#[test]
+fn test_unknown_cfg_key_fails_to_load() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "cfgtypo", "--vcs", "none"]);
+    append_target(
+        tmp.path(),
+        "[target.'cfg(taget_os = \"linux\")'.dependencies]\n\"github.com/a/b\" = \"^1\"",
+    );
+
+    let output = run_cmod(tmp.path(), &["resolve"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "a typo must not load: {}", stderr);
+    assert!(stderr.contains("cmod.toml"), "{}", stderr);
+    assert!(stderr.contains("unknown cfg key `taget_os`"), "{}", stderr);
+    assert!(stderr.contains("did you mean `target_os`"), "{}", stderr);
+}
+
+#[test]
+fn test_target_os_darwin_warns() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(
+        tmp.path(),
+        &["init", "--name", "cfgdarwin", "--vcs", "none"],
+    );
+    append_target(tmp.path(), "[target.'cfg(target_os = \"darwin\")']");
+
+    let output = run_cmod(tmp.path(), &["resolve"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(
+        stderr.contains("warning: cmod.toml: [target.'cfg(target_os = \"darwin\")']"),
+        "{}",
+        stderr
+    );
+    assert!(stderr.contains("use `target_os = \"macos\"`"), "{}", stderr);
+}
+
 #[test]
 fn test_full_workflow_init_add_resolve_verify_clean() {
     let tmp = TempDir::new().unwrap();

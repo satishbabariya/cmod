@@ -1,3 +1,4 @@
+pub mod cfg;
 pub mod config;
 pub mod error;
 pub mod lockfile;
