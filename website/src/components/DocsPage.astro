@@ -1,0 +1,213 @@
+---
+/**
+ * A page of the guide: sidebar, article, "On this page". The article is docs/guide/<slug>.md as
+ * rendered from the repository, adapted by src/lib/docs.ts.
+ */
+import { getCollection } from 'astro:content';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Chev from './Chev.astro';
+import '../styles/prose.css';
+import { NAV, ORDER, adaptHtml, descriptionOf, docHref, editUrl, sourceFile, titleOf } from '../lib/docs';
+
+export interface Props { slug: string }
+const { slug } = Astro.props;
+
+const entries = await getCollection('guide');
+const byId = new Map(entries.map((e) => [e.id, e]));
+const known = new Set(byId.keys());
+for (const item of ORDER) if (!byId.has(item.slug)) throw new Error(`Sidebar names a page that does not exist: ${item.slug}`);
+for (const id of known) if (!ORDER.some((i) => i.slug === id)) throw new Error(`docs/guide/${id}.md is missing from the sidebar (src/lib/docs.ts)`);
+
+const entry = byId.get(slug)!;
+const raw = entry.rendered?.html ?? '';
+const title = titleOf(raw);
+const description = descriptionOf(raw);
+const html = adaptHtml(raw, known);
+type Heading = { depth: number; slug: string; text: string };
+const headings = ((entry.rendered?.metadata?.headings ?? []) as Heading[]).filter((h) => h.depth === 2 || h.depth === 3);
+
+const i = ORDER.findIndex((o) => o.slug === slug);
+const prev = ORDER[i - 1];
+const next = ORDER[i + 1];
+const group = NAV.find((g) => g.items.some((it) => it.slug === slug))!;
+const here = ORDER[i]!;
+---
+
+<BaseLayout
+  title={slug === 'readme' ? 'Documentation — cmod' : `${title} — cmod docs`}
+  description={description}
+  path={docHref(slug)}
+  ogImage={`/og/${slug === 'readme' ? 'docs' : `docs/${slug}`}.png`}
+>
+  <div class="docs">
+    <nav class="docs-side" aria-label="Documentation">
+      <div class="side-inner">
+        {NAV.map((g) => (
+          <div class="side-group">
+            <h2 class="side-h">{g.label}</h2>
+            <ul role="list">
+              {g.items.map((it) => (
+                <li><a href={docHref(it.slug)} aria-current={it.slug === slug ? 'page' : undefined}>{it.label}</a></li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </nav>
+
+    <article class="docs-main">
+      <details class="docs-menu">
+        <summary><span class="dm-label">Documentation</span> <span class="dm-here">{here.label}</span><Chev /></summary>
+        <nav aria-label="Documentation" class="dm-panel">
+          {NAV.map((g) => (
+            <div class="side-group">
+              <h2 class="side-h">{g.label}</h2>
+              <ul role="list">
+                {g.items.map((it) => (
+                  <li><a href={docHref(it.slug)} aria-current={it.slug === slug ? 'page' : undefined}>{it.label}</a></li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </nav>
+      </details>
+
+      <header class="doc-head">
+        <p class="crumb">{group.label}</p>
+        <h1 class="h1 doc-title">{title}</h1>
+      </header>
+
+      <div class="prose" set:html={html} />
+
+      <footer class="doc-foot">
+        <a class="go edit" href={editUrl(slug)} rel="noopener">Edit this page on GitHub <Chev /></a>
+        <p class="annot src">docs/guide/{sourceFile(slug)}</p>
+        <nav class="pager" aria-label="Previous and next page">
+          {prev ? (
+            <a class="pg prev" href={docHref(prev.slug)} rel="prev"><span class="pg-k">Previous</span><span class="pg-t">{prev.label}</span></a>
+          ) : <span />}
+          {next && (
+            <a class="pg next" href={docHref(next.slug)} rel="next"><span class="pg-k">Next</span><span class="pg-t">{next.label} <Chev /></span></a>
+          )}
+        </nav>
+      </footer>
+    </article>
+
+    {headings.length > 1 && (
+      <aside class="docs-toc" aria-labelledby="toc-h">
+        <div class="toc-inner">
+          <h2 id="toc-h" class="side-h">On this page</h2>
+          <ul role="list">
+            {headings.map((h) => (
+              <li class={`d${h.depth}`}><a href={`#${h.slug}`}>{h.text}</a></li>
+            ))}
+          </ul>
+        </div>
+      </aside>
+    )}
+  </div>
+</BaseLayout>
+
+<script>
+  // "On this page": the last heading that has passed the line under the header is current.
+  const links = [...document.querySelectorAll<HTMLAnchorElement>('.docs-toc a')];
+  const heads = links
+    .map((a) => document.getElementById(decodeURIComponent(a.hash.slice(1))))
+    .filter((el): el is HTMLElement => el !== null);
+  if (links.length) {
+    let ticking = false;
+    const update = () => {
+      ticking = false;
+      const line = 96;
+      let current = heads[0];
+      for (const h of heads) {
+        if (h.getBoundingClientRect().top - line <= 0) current = h;
+        else break;
+      }
+      // At the very bottom, the last heading is current even if it never reaches the line.
+      if (innerHeight + scrollY >= document.documentElement.scrollHeight - 2) current = heads[heads.length - 1];
+      links.forEach((a) => {
+        if (current && a.hash === `#${encodeURIComponent(current.id)}`) a.setAttribute('aria-current', 'location');
+        else a.removeAttribute('aria-current');
+      });
+    };
+    addEventListener('scroll', () => { if (!ticking) { ticking = true; requestAnimationFrame(update); } }, { passive: true });
+    update();
+  }
+  // The small-screen menu closes once a page is chosen.
+  document.querySelectorAll<HTMLAnchorElement>('.dm-panel a').forEach((a) =>
+    a.addEventListener('click', () => a.closest('details')?.removeAttribute('open')),
+  );
+</script>
+
+<style>
+  .docs { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .docs-side, .docs-toc { display: none; }
+  .side-h { margin: 0 0 0.375rem; font-size: var(--text-sm); font-weight: 500; letter-spacing: -0.005em; }
+  .side-group + .side-group { margin-top: 1.5rem; }
+  .side-group ul, .docs-toc ul { list-style: none; margin: 0; padding: 0; }
+  .side-group a {
+    position: relative; display: block; padding: 0.3125rem 0;
+    font-size: var(--text-sm); color: var(--muted); text-decoration: none; transition: color 0.15s ease-out;
+  }
+  .side-group a:hover, .side-group a[aria-current='page'] { color: var(--ink); }
+  .side-group a[aria-current='page'] { font-weight: 500; }
+
+  /* Small screens: the sidebar is a menu at the top of the article. */
+  .docs-menu { margin: 0 calc(var(--gutter) * -1); border-bottom: 1px solid var(--line); }
+  .docs-menu summary {
+    display: flex; align-items: center; gap: 0.5rem; min-height: 3rem; padding: 0 var(--gutter);
+    list-style: none; cursor: pointer; font-size: var(--text-sm);
+  }
+  .docs-menu summary::-webkit-details-marker { display: none; }
+  .dm-label { color: var(--muted); }
+  .dm-here { font-weight: 500; margin-inline-end: auto; }
+  .docs-menu summary :global(.chev) { transform: rotate(90deg); transition: transform 0.2s var(--ease-out); color: var(--muted); }
+  .docs-menu[open] summary :global(.chev) { transform: rotate(-90deg); }
+  .dm-panel { padding: 0.5rem var(--gutter) 1.5rem; border-top: 1px solid var(--line); }
+  .dm-panel .side-group a { padding-block: 0.5rem; font-size: var(--text-md); }
+
+  .docs-main { min-width: 0; padding: 0 var(--gutter) clamp(3rem, 2rem + 3vw, 5rem); }
+  .doc-head { padding-block: clamp(2rem, 1.5rem + 2.5vw, 3.5rem) 1.25rem; }
+  .crumb { margin: 0 0 0.75rem; font-size: var(--text-sm); color: var(--muted); }
+  .doc-title { max-width: 22ch; }
+
+  @media (min-width: 64rem) {
+    .docs { grid-template-columns: 15rem minmax(0, 1fr); }
+    .docs-side { display: block; border-inline-end: 1px solid var(--line); }
+    .side-inner {
+      position: sticky; top: 3.5rem; max-height: calc(100dvh - 3.5rem); overflow-y: auto;
+      padding: 2.25rem var(--gutter) 2.5rem;
+      scrollbar-width: thin;
+    }
+    .side-group a[aria-current='page']::before {
+      content: ''; position: absolute; inset-inline-start: calc(var(--gutter) * -1); top: 0.25rem; bottom: 0.25rem; width: 2px; background: var(--ink);
+    }
+    .docs-menu { display: none; }
+    .docs-main { padding-inline: 2.5rem; }
+  }
+  @media (min-width: 80rem) {
+    .docs { grid-template-columns: 15rem minmax(0, 1fr) 13rem; }
+    .docs-toc { display: block; border-inline-start: 1px solid var(--line); }
+    .toc-inner { position: sticky; top: 3.5rem; max-height: calc(100dvh - 3.5rem); overflow-y: auto; padding: 2.25rem 1.25rem 2.5rem; scrollbar-width: thin; }
+    .docs-toc a {
+      position: relative; display: block; padding: 0.25rem 0;
+      font-size: 0.8125rem; line-height: 1.4; color: var(--muted); text-decoration: none; transition: color 0.15s ease-out;
+    }
+    .docs-toc .d3 a { padding-inline-start: 0.75rem; }
+    .docs-toc a:hover, .docs-toc a[aria-current] { color: var(--ink); }
+    .docs-toc a[aria-current]::before { content: ''; position: absolute; inset-inline-start: -1.3125rem; top: 0.25rem; bottom: 0.25rem; width: 2px; background: var(--ink); }
+  }
+
+  /* ---------- footer of the article ---------- */
+  .doc-foot { margin-top: 3.5rem; max-width: 46rem; border-top: 1px solid var(--line); padding-top: 0.75rem; }
+  .src { margin: 0; overflow-wrap: anywhere; }
+  .pager { display: grid; grid-template-columns: 1fr 1fr; gap: 0; margin-top: 2rem; border: 1px solid var(--line); }
+  .pg { display: grid; gap: 0.25rem; padding: 1rem 1.125rem; text-decoration: none; min-width: 0; }
+  .pg:hover { background: var(--raise); }
+  .pg-k { font-size: var(--text-sm); color: var(--muted); }
+  .pg-t { display: inline-flex; align-items: center; gap: 0.5rem; font-weight: 500; }
+  .next { text-align: end; justify-items: end; border-inline-start: 1px solid var(--line); }
+  .next:hover :global(.chev) { transform: translateX(2px); }
+  .pg :global(.chev) { transition: transform 0.2s var(--ease-out); }
+</style>

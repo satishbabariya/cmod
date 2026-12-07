@@ -93,6 +93,7 @@ cmod/
 │           ├── diagnostics.rs             # Manifest/source diagnostics + Clang output parsing
 │           └── server.rs                  # JSON-RPC server + custom cmod/* methods
 ├── editors/                               # Editor integrations (vscode/, clion/, shared/)
+├── website/                               # Site + docs (Astro); renders docs/guide/ at build time
 ├── examples/                              # 13 example C++ projects (see examples/README.md):
 │                                          #   hello, library, with-deps, workspace, path-deps,
 │                                          #   header-only, include-dirs, ixx-modules, multi-binary,

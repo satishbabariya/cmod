@@ -1,0 +1,473 @@
+---
+import { Code } from 'astro:components';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Drawing from '../components/Drawing.astro';
+import Plate from '../components/Plate.astro';
+import Chev from '../components/Chev.astro';
+import { codeTheme } from '../lib/code-theme.mjs';
+import { INSTALL, REPO, latestRelease } from '../lib/site';
+import { inline } from '../lib/inline';
+import type { Figure } from '../lib/tokens';
+
+const theme = codeTheme();
+const release = latestRelease();
+// The entry's first sentence is the head; the next two follow in grey.
+const sentences = release.summary.split(/(?<=\.)\s+(?=[A-Z`])/);
+const [lead, ...rest] = sentences;
+const more = rest.slice(0, 2).join(' ');
+
+// Headlines and sub-headlines from docs/WEBSITE_CONTENT.md §1; the fourth is the README's feature line.
+const features: { title: string; body: string; href: string; link: string; figure: Figure }[] = [
+  {
+    title: 'Modules, not headers',
+    body: 'C++20 interface units, partitions, and BMIs are first-class — cmod builds the module DAG, not a translation-unit soup.',
+    href: '/docs/modules',
+    link: 'C++20 modules',
+    figure: { scene: 'modules', plate: 'cobalt' },
+  },
+  {
+    title: 'Git is the registry',
+    body: 'No central server, no accounts. `cmod add github.com/fmtlib/fmt@^10.2` pins a Git URL, tag, or commit — reproducible by default.',
+    href: '/docs/dependencies',
+    link: 'Dependencies',
+    figure: { scene: 'pipeline', plate: 'carbon' },
+  },
+  {
+    title: 'Deterministic & fast',
+    body: 'Mandatory lockfiles, SHA-256 content-addressed caching keyed on compiler version, incremental builds, remote cache push/pull.',
+    href: '/docs/caching',
+    link: 'Build cache',
+    figure: { scene: 'layers', plate: 'moss' },
+  },
+  {
+    title: 'Security built-in',
+    body: 'Hash verification, signature checking, trust-on-first-use (TOFU) model.',
+    href: '/docs/security',
+    link: 'Security',
+    figure: { scene: 'vault', plate: 'vermilion' },
+  },
+];
+// Plates step down like a row of drawings pinned at different heights.
+const tileRatios = ['1 / 0.94', '1 / 1.14', '1 / 0.72', '1 / 1.02'];
+
+// From docs/guide/getting-started.md.
+const steps = [
+  {
+    title: 'Create a module',
+    body: 'A manifest, a module interface exporting a greeting, a `main.cpp` printing it, and a test. It already builds and runs.',
+    code: 'mkdir hello && cd hello\ncmod init --name hello',
+  },
+  {
+    title: 'Add a dependency',
+    body: 'Git URLs are the package identifiers. `cmod resolve` fetches them and writes `cmod.lock`, which pins exact commit hashes. Commit it.',
+    code: 'cmod add "github.com/cmod-ecosystem/fmt@^0.1" --branch cmod-support\ncmod resolve',
+  },
+  {
+    title: 'Build and run',
+    body: 'Debug by default; `--release` for the release profile.',
+    code: 'cmod build\ncmod run\ncmod build --release',
+  },
+];
+
+// docs/WEBSITE_CONTENT.md §6, verbatim (captured with cmod 0.1.0-alpha.2).
+const buildOutput = `$ cmod build                     # first invocation
+    Building hello (debug)
+    Compiled interface: /…/src/lib.cppm
+    Compiled /…/src/main.cpp
+      Linked /…/build/debug/hello
+     Summary 2 modules (2 compiled), 1.6s
+
+$ cmod build                     # second invocation — content-addressed cache hit
+    Building hello (debug)
+      Linked /…/build/debug/hello
+     Summary 2 modules (2 up-to-date), 0.1s
+    Finished /…/build/debug/hello`;
+
+// docs/cmod_vs_existing_tools.md. Its "C++20 Modules" row is left out: CMake 3.28 builds the
+// CXX_MODULES targets `cmod emit-cmake` writes (CHANGELOG 0.1.0-alpha.9), so "CMake: no" is not accurate.
+const tools = ['cmod', 'CMake', 'Conan', 'vcpkg', 'Bazel'];
+const compare: [string, ...string[]][] = [
+  ['Git-native deps', 'Yes', 'No', 'No', 'No', 'No'],
+  ['Lockfiles', 'Yes', 'No', 'Partial', 'Partial', 'Yes'],
+  ['Monorepos', 'Yes', 'Partial', 'No', 'No', 'Yes'],
+  ['Remote cache', 'Yes', 'No', 'No', 'No', 'Yes'],
+  ['Central registry', 'No', 'No', 'Yes', 'Yes', 'Partial'],
+];
+const versus = [
+  { tool: 'CMake', cmod: 'cmod manages modules and dependencies', other: 'CMake generates build files' },
+  { tool: 'Conan / vcpkg', cmod: 'cmod is source-first and module-native', other: 'no global binary registry' },
+  { tool: 'Bazel', cmod: 'cmod is lightweight and Git-native', other: 'no proprietary rule language' },
+];
+const shines = ['Modern C++20+ code', 'Large dependency graphs', 'CI-heavy environments', 'Compiler-aligned workflows'];
+const notFor = ['Legacy C++98/11 codebases', 'Non-module projects', 'Teams requiring centralized governance'];
+
+// README.md: the architecture and its crates.
+const pipeline = ['User / IDE', 'CLI', 'Dependency Resolver', 'Workspace Manager', 'Build Orchestrator', 'LLVM/Clang', 'Artifact Cache', 'Security'];
+const crates = [
+  ['cmod-core', 'Core types, config parsing, error model, `cmod.toml`/`cmod.lock` formats'],
+  ['cmod-cli', 'CLI frontend, clap-based argument parsing, subcommand dispatch'],
+  ['cmod-resolver', 'Git-based dependency resolution, semver solving, lockfile generation'],
+  ['cmod-build', 'Module DAG construction, build plan IR, Clang invocation, parallel execution'],
+  ['cmod-cache', 'Content-addressed artifact caching with SHA-256 keys'],
+  ['cmod-workspace', 'Monorepo support, unified dependencies, cross-member builds'],
+  ['cmod-security', 'Hash verification, signature checking, TOFU trust model'],
+  ['cmod-lsp', 'LSP server for IDE integration — completion, diagnostics, references'],
+];
+const flows = [
+  ['Resolution', '`cmod.toml` → dependency graph → `cmod.lock`'],
+  ['Build', 'lockfile → module DAG → Clang invocations → artifacts'],
+  ['Cache', 'cache key (SHA-256) → local cache → remote cache (optional)'],
+];
+
+const sections = [
+  { id: 'how-it-works', label: 'How it works' },
+  { id: 'compare', label: 'Compare' },
+  { id: 'architecture', label: 'Architecture' },
+  { id: 'release', label: 'Latest release' },
+];
+---
+
+<BaseLayout
+  title="cmod — Git-native package and build tool for C++20 modules"
+  description="cmod is a Cargo-inspired, Git-native package and build tool for modern C++20 modules: no central registry, mandatory lockfiles, content-addressed caching."
+  path="/"
+  ogImage="/og/index.png"
+>
+  <section class="hero pad" aria-labelledby="claim">
+    <div class="hero-copy">
+      <h1 id="claim" class="h1">C++ has modules now. <span class="then">It deserves a build tool that knows it.</span></h1>
+      <p class="hero-text">
+        cmod is a Cargo-inspired, Git-native package and build tool for modern C++20 modules. It brings Cargo's
+        reliability and Go's simplicity to C++20 — without a central registry.
+      </p>
+      <div class="install">
+        <pre data-language="bash"><code><span class="prompt">$ </span>{INSTALL}</code></pre>
+        <p class="install-note">
+          Linux and macOS. Windows binaries are on the <a class="u" href={`${REPO}/releases`} rel="noopener">releases page</a>.
+          Needs LLVM/Clang 17+ and Git.
+        </p>
+      </div>
+      <p class="hero-actions">
+        <a class="btn" href="/docs/getting-started">Read the docs <Chev /></a>
+        <a class="go" href={REPO} rel="noopener">GitHub <Chev /></a>
+      </p>
+    </div>
+    <figure class="hero-fig">
+      <figcaption class="fig">Fig.00 with-deps, built in order</figcaption>
+      <div class="hero-art"><Drawing scene="graph" unit={22} assemble /></div>
+      <p class="fig-note">Two Git dependencies, fmt and json, then the module interface that imports them, then the binary.</p>
+    </figure>
+  </section>
+
+  <section class="tiles band" aria-labelledby="h-features">
+    <h2 id="h-features" class="sr-only">Features</h2>
+    <ul class="tile-grid" role="list">
+      {features.map((f, i) => (
+        <li class="tile">
+          <Plate figure={f.figure} ratio={tileRatios[i]} unit={15} reveal />
+          <div class="tile-text">
+            <h3 class="tile-h">{f.title}</h3>
+            <p class="tile-p" set:html={inline(f.body)} />
+            <a class="go" href={f.href}>{f.link}<Chev /></a>
+          </div>
+        </li>
+      ))}
+    </ul>
+  </section>
+
+  <div class="sheet band">
+    <nav class="index" aria-label="On this page">
+      <ul role="list">
+        {sections.map((s) => <li><a href={`#${s.id}`}>{s.label}</a></li>)}
+      </ul>
+    </nav>
+
+    <div class="sections">
+      <section id="how-it-works" class="sec" aria-labelledby="h-how">
+        <h2 id="h-how" class="head">How it works. <span class="then">cmod gives you <code>init</code>, <code>add</code>, <code>build</code> — and gets out of the way.</span></h2>
+        <div class="how">
+          <ol class="steps" role="list">
+            {steps.map((s, i) => (
+              <li class="step">
+                <span class="pn">{String(i + 1).padStart(2, '0')}</span>
+                <div class="step-text">
+                  <h3 class="step-h">{s.title}</h3>
+                  <p set:html={inline(s.body)} />
+                  <Code code={s.code} lang="bash" theme={theme} />
+                </div>
+              </li>
+            ))}
+          </ol>
+          <figure class="out">
+            <figcaption class="fig">Fig.01 cmod build, cold then cached</figcaption>
+            <pre data-language="text"><code>{buildOutput}</code></pre>
+            <p class="fig-note">Output as captured with cmod 0.1.0-alpha.2.</p>
+          </figure>
+        </div>
+        <a class="go" href="/docs/getting-started">The full walkthrough <Chev /></a>
+      </section>
+
+      <section id="compare" class="sec" aria-labelledby="h-compare">
+        <h2 id="h-compare" class="head">How it compares. <span class="then">cmod beside the tools C++ projects use today.</span></h2>
+        <div class="table-wrap" role="region" tabindex="0" aria-label="cmod compared with CMake, Conan, vcpkg and Bazel">
+          <table class="compare">
+            <thead>
+              <tr><th scope="col"><span class="sr-only">Feature</span></th>{tools.map((t) => <th scope="col">{t}</th>)}</tr>
+            </thead>
+            <tbody>
+              {compare.map(([feature, ...cells]) => (
+                <tr>
+                  <th scope="row">{feature}</th>
+                  {cells.map((c, i) => <td class:list={[c.toLowerCase(), { own: i === 0 }]}>{c}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <ul class="rows versus" role="list">
+          {versus.map((v) => (
+            <li class="vs-row">
+              <span class="vs-tool">vs {v.tool}</span>
+              <span class="vs-text">{v.cmod}; <span class="muted">{v.other}.</span></span>
+            </li>
+          ))}
+        </ul>
+        <div class="fit">
+          <div>
+            <h3 class="fit-h">When cmod shines</h3>
+            <ul class="fit-list" role="list">{shines.map((s) => <li>{s}</li>)}</ul>
+          </div>
+          <div>
+            <h3 class="fit-h">When not to use cmod</h3>
+            <ul class="fit-list" role="list">{notFor.map((s) => <li>{s}</li>)}</ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture" class="sec" aria-labelledby="h-arch">
+        <h2 id="h-arch" class="head">Architecture. <span class="then">A layered pipeline, implemented in Rust as a workspace of focused crates.</span></h2>
+        <ol class="pipeline" role="list" aria-label="Pipeline">
+          {pipeline.map((p) => <li>{p}</li>)}
+        </ol>
+        <ul class="rows crates" role="list">
+          {crates.map(([name, what]) => (
+            <li class="crate">
+              <span class="crate-n">{name}</span>
+              <span class="crate-t" set:html={inline(what!)} />
+            </li>
+          ))}
+        </ul>
+        <dl class="flows">
+          {flows.map(([k, v]) => (
+            <div><dt>{k}</dt><dd set:html={inline(v!)} /></div>
+          ))}
+        </dl>
+      </section>
+
+      <section id="release" class="sec" aria-labelledby="h-release">
+        <p class="rel-meta"><span class="stamp">v{release.version}</span> <time class="annot" datetime={release.date}>{release.date}</time></p>
+        <h2 id="h-release" class="head">Latest release. <span class="then" set:html={inline(lead ?? '')} /></h2>
+        {more && <p class="rel-more" set:html={inline(more)} />}
+        <p class="rel-actions">
+          <a class="go" href={`${REPO}/blob/main/CHANGELOG.md#${release.anchor}`} rel="noopener">Read the changelog <Chev /></a>
+          <a class="go" href={`${REPO}/releases`} rel="noopener">All releases <Chev /></a>
+        </p>
+      </section>
+    </div>
+  </div>
+
+  <section class="close pad" aria-labelledby="h-close">
+    <div>
+      <h2 id="h-close" class="h1">Build your first module.</h2>
+      <p class="lede">The getting-started guide goes from install to a module that builds, runs and pulls in a Git dependency.</p>
+    </div>
+    <a class="btn" href="/docs/getting-started">Getting started <Chev /></a>
+  </section>
+</BaseLayout>
+
+<script>
+  // Plates below the fold build up once as they arrive. Plates already in view at load are left as drawn,
+  // and nothing is held back without JS or under reduced motion, so a drawing never starts blank on screen.
+  const plates = [...document.querySelectorAll<HTMLElement>('.plate.reveal')];
+  if (plates.length && 'IntersectionObserver' in window && matchMedia('(prefers-reduced-motion: no-preference)').matches) {
+    const below = plates.filter((p) => p.getBoundingClientRect().top > innerHeight);
+    below.forEach((p) => p.classList.add('pending'));
+    const reveal = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          const plate = e.target as HTMLElement;
+          plate.classList.replace('pending', 'play');
+          reveal.unobserve(plate);
+          const n = plate.querySelectorAll('.blk').length;
+          setTimeout(() => plate.classList.remove('play'), 700 + n * 55 + 50);
+        }
+      },
+      { threshold: 0.25 },
+    );
+    below.forEach((p) => reveal.observe(p));
+  }
+
+  // Scroll-spy for the section index: the section whose head has passed the header line is current.
+  const links = [...document.querySelectorAll<HTMLAnchorElement>('.index a')];
+  const targets = links.map((a) => document.getElementById(a.hash.slice(1))).filter((el): el is HTMLElement => el !== null);
+  if (links.length && 'IntersectionObserver' in window) {
+    const visible = new Set<string>();
+    const mark = () => {
+      const current = targets.find((t) => visible.has(t.id)) ?? null;
+      links.forEach((a) => {
+        if (current && a.hash === `#${current.id}`) a.setAttribute('aria-current', 'location');
+        else a.removeAttribute('aria-current');
+      });
+    };
+    const io = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((e) => (e.isIntersecting ? visible.add(e.target.id) : visible.delete(e.target.id)));
+        mark();
+      },
+      { rootMargin: '-72px 0px -55% 0px' },
+    );
+    targets.forEach((t) => io.observe(t));
+  }
+</script>
+
+<style>
+  .then { color: var(--muted); }
+  .head code, .h1 code { font-size: 0.85em; }
+
+  /* ---------- hero ---------- */
+  .hero {
+    display: grid; gap: 2.5rem; align-items: center;
+    padding-block: clamp(3rem, 1.5rem + 5vw, 6.5rem) clamp(2.5rem, 1.5rem + 4vw, 5rem);
+  }
+  .hero .h1 { max-width: 19ch; }
+  .hero-text { margin: 1.5rem 0 0; max-width: 33rem; color: var(--muted); font-size: var(--text-ml); }
+  .install { margin-top: 1.75rem; max-width: 36rem; }
+  /* The install line wraps rather than scrolls: it is the one command everybody copies. */
+  .install pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .install pre code { width: auto; }
+  .install-note { margin: 0.625rem 0 0; font-size: var(--text-sm); color: var(--muted); }
+  .hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.5rem; margin: 1.75rem 0 0; }
+  .hero-copy { min-width: 0; }
+  .hero-fig { margin: 0; display: grid; gap: 1rem; justify-items: start; min-width: 0; }
+  .hero-art { width: min(100%, 28rem); padding-inline-end: 0.5rem; }
+  .fig-note { margin: 0; max-width: 26rem; font-size: var(--text-sm); color: var(--muted); }
+  @media (min-width: 64rem) {
+    .hero { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 3rem; }
+    .hero-fig { justify-items: center; }
+    .hero-fig .fig, .hero-fig .fig-note { justify-self: start; margin-inline-start: 2rem; }
+  }
+
+  /* ---------- feature tiles ---------- */
+  .tile-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+  @media (max-width: 39.99rem) {
+    .tile :global(.plate) { aspect-ratio: 16 / 9; }
+  }
+  .tile { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+  .tile:first-child { border-top: 0; }
+  .tile-text { display: flex; flex-direction: column; flex: 1; padding: 1.5rem var(--gutter) 1rem; }
+  .tile-h { margin: 0; font-size: var(--text-ml); letter-spacing: -0.02em; }
+  .tile-p { margin: 0.5rem 0 0; color: var(--muted); font-size: var(--text-ms); max-width: 30rem; }
+  .tile-p :global(code) { color: var(--ink); overflow-wrap: anywhere; }
+  .tile .go { margin-top: auto; padding-top: 0.75rem; }
+  @media (min-width: 40rem) {
+    .tile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .tile { border-top: 0; }
+    .tile:nth-child(odd) { border-inline-end: 1px solid var(--line); }
+    .tile:nth-child(n + 3) { border-top: 1px solid var(--line); }
+  }
+  @media (min-width: 64rem) {
+    .tile-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: stretch; }
+    .tile:nth-child(n) { border-top: 0; border-inline-end: 1px solid var(--line); }
+    .tile:last-child { border-inline-end: 0; }
+  }
+
+  /* ---------- index + sections ---------- */
+  .sheet { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .index { display: none; }
+  .sec { padding: clamp(3rem, 2rem + 3vw, 4.75rem) var(--gutter); min-width: 0; }
+  .sec + .sec { border-top: 1px solid var(--line); }
+  .sections { min-width: 0; }
+  @media (min-width: 64rem) {
+    .sheet { grid-template-columns: var(--index) minmax(0, 1fr); }
+    .index { display: block; border-inline-end: 1px solid var(--line); }
+    .index ul { position: sticky; top: 3.5rem; list-style: none; margin: 0; padding: 2.75rem 0; }
+    .index a {
+      position: relative; display: block; padding: 0.4375rem var(--gutter);
+      font-size: var(--text-sm); color: var(--muted); text-decoration: none; transition: color 0.15s ease-out;
+    }
+    .index a:hover { color: var(--ink); }
+    .index a[aria-current]::before { content: ''; position: absolute; inset-inline-start: -1px; top: 0; bottom: 0; width: 2px; background: var(--ink); }
+    .index a[aria-current] { color: var(--ink); }
+    .sec { padding-inline: 2.25rem; }
+  }
+
+  /* how it works */
+  .how { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2.5rem; margin: 2.5rem 0 1.5rem; }
+  .steps { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+  .step { display: grid; grid-template-columns: 2.5rem minmax(0, 1fr); gap: 0 0.75rem; padding: 1.25rem 0 1.5rem; border-bottom: 1px solid var(--line); }
+  .step .pn { padding-top: 0.125rem; }
+  .step-h { margin: 0; font-size: var(--text-md); letter-spacing: -0.015em; }
+  .step-text { min-width: 0; }
+  .step-text p { margin: 0.375rem 0 0.875rem; color: var(--muted); font-size: var(--text-ms); max-width: 32rem; }
+  .step-text p :global(code) { color: var(--ink); }
+  .how > * { min-width: 0; }
+  .steps { max-width: 44rem; }
+  .out { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.875rem; align-content: start; max-width: 44rem; }
+
+  /* compare */
+  .table-wrap { margin-top: 2.25rem; overflow-x: auto; }
+  .compare { width: 100%; min-width: 34rem; border-collapse: collapse; font-size: var(--text-sm); }
+  .compare th, .compare td { padding: 0.75rem 0.75rem 0.75rem 0; text-align: start; border-bottom: 1px solid var(--line); font-weight: 400; }
+  .compare thead th { font-weight: 500; color: var(--ink); border-bottom-color: var(--line-strong); }
+  .compare tbody th { font-weight: 500; }
+  .compare td { color: var(--muted); }
+  .compare td.own { color: var(--ink); font-weight: 500; }
+  .compare td.own::before { content: ''; display: inline-block; width: 0.4375rem; height: 0.4375rem; margin-inline-end: 0.5rem; background: var(--accent); vertical-align: 0.08em; }
+  .versus { margin-top: 2rem; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .vs-row { display: grid; gap: 0.25rem 1.5rem; padding: 0.875rem 0; }
+  .vs-tool { font-weight: 500; }
+  @media (min-width: 40rem) { .vs-row { grid-template-columns: 9rem minmax(0, 1fr); } }
+  .fit { display: grid; gap: 1.75rem 2.5rem; margin-top: 2rem; }
+  .fit-h { margin: 0 0 0.5rem; font-size: var(--text-md); letter-spacing: -0.015em; }
+  .fit-list { list-style: none; margin: 0; padding: 0; color: var(--muted); font-size: var(--text-ms); }
+  .fit-list li { padding: 0.25rem 0; }
+  .fit-list li::before { content: '—'; margin-inline-end: 0.5rem; color: var(--line-strong); }
+  @media (min-width: 48rem) { .fit { grid-template-columns: 1fr 1fr; } }
+
+  /* architecture */
+  .pipeline {
+    list-style: none; margin: 2.25rem 0 0; padding: 0;
+    display: flex; flex-wrap: wrap; gap: 0.5rem 0;
+    font-size: var(--text-sm);
+  }
+  .pipeline li { display: inline-flex; align-items: center; padding: 0.375rem 0.625rem; border: 1px solid var(--line-strong); background: var(--bg); }
+  .pipeline li + li { margin-inline-start: 1.375rem; position: relative; }
+  .pipeline li + li::before {
+    content: ''; position: absolute; inset-inline-start: -1.3125rem; top: 50%; width: 1.25rem; height: 1px; background: var(--line-strong);
+  }
+  .crates { margin-top: 2rem; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .crate { display: grid; gap: 0.125rem 1.5rem; padding: 0.75rem 0; font-size: var(--text-ms); }
+  .crate-n { font-family: var(--font-mono); font-size: var(--text-mono); }
+  .crate-t { color: var(--muted); }
+  @media (min-width: 40rem) { .crate { grid-template-columns: 9.5rem minmax(0, 1fr); align-items: baseline; } }
+  .flows { margin: 2rem 0 0; display: grid; gap: 1rem 2rem; font-size: var(--text-ms); }
+  .flows dt { font-weight: 500; }
+  .flows dd { margin: 0.25rem 0 0; color: var(--muted); }
+  @media (min-width: 48rem) { .flows { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+  /* release */
+  .rel-meta { margin: 0 0 1.25rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+  .rel-more { margin: 1rem 0 0; max-width: var(--measure-wide); color: var(--muted); font-size: var(--text-ms); }
+  .rel-more :global(code) { color: var(--ink); }
+  .rel-actions { display: flex; flex-wrap: wrap; gap: 0 1.75rem; margin: 1.25rem 0 0; }
+
+  /* close */
+  .close {
+    display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 1.5rem 3rem;
+    padding-block: clamp(3.5rem, 2rem + 4vw, 5.5rem);
+    border-top: 1px solid var(--line);
+  }
+  .close > div { min-width: 0; }
+  .close .lede { margin-top: 1rem; }
+</style>

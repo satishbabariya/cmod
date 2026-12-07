@@ -1,0 +1,28 @@
+// Every internal link in dist/ goes to a page that exists, and every #fragment to an id on that page.
+// linkinator checks the pages; this checks the fragments it does not. Usage: node scripts/check-anchors.mjs
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
+
+const dist = new URL('../dist/', import.meta.url).pathname;
+const walk = (d) => readdirSync(d).flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)]));
+const pages = new Map();
+for (const file of walk(dist).filter((f) => f.endsWith('.html'))) {
+  const route = '/' + relative(dist, file).replace(/\.html$/, '').replace(/(^|\/)index$/, '');
+  pages.set(route.replace(/\/$/, '') || '/', readFileSync(file, 'utf8'));
+}
+const ids = new Map([...pages].map(([r, html]) => [r, new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]))]));
+const problems = [];
+let checked = 0;
+for (const [route, html] of pages) {
+  for (const [, href] of html.matchAll(/<a\b[^>]*\shref="([^"]+)"/g)) {
+    if (/^(https?:|mailto:)/.test(href)) continue;
+    const [path, frag] = href.replace(/&amp;/g, '&').split('#');
+    const target = path === '' ? route : path.replace(/\/$/, '') || '/';
+    checked++;
+    if (!pages.has(target)) { problems.push(`${route}: ${href} (no page)`); continue; }
+    if (frag && !ids.get(target).has(decodeURIComponent(frag))) problems.push(`${route}: ${href} (no #${frag})`);
+  }
+}
+console.log(`${checked} internal links across ${pages.size} pages`);
+if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
+console.log('all pages and fragments resolve');
