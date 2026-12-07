@@ -42,14 +42,17 @@ cmod/
 │   │   │                                  #   toolchain, vendor, lint, fmt, search, workspace,
 │   │   │                                  #   sbom, publish, compile_commands, tidy, check, util
 │   │   └── tests/                         # Integration tests: cli_integration, e2e_validation,
-│   │                                      #   example_projects, real_projects
+│   │                                      #   example_projects, real_projects; fixtures/llvm
+│   │                                      #   (LLVM 19.1.7 slices for ADR 0003)
 │   ├── cmod-core/                         # Core types and config (no internal deps)
 │   │   └── src/
 │   │       ├── cfg.rs                     # cfg(...) parser/evaluator, CfgContext, triple normalisation
 │   │       ├── config.rs                  # Global session context (Config)
+│   │       ├── configure.rs               # CMake configure_file template engine (pure)
 │   │       ├── error.rs                   # CmodError enum + exit codes
 │   │       ├── lockfile.rs                # cmod.lock parsing/writing + integrity hash
-│   │       ├── manifest.rs                # cmod.toml parsing/writing + [target.*] key validation
+│   │       ├── manifest.rs                # cmod.toml parsing/writing + [target.*], [configure],
+│   │                                      #   [[generate]] validation
 │   │       ├── shell.rs                   # Colored status output (Shell, Verbosity)
 │   │       └── types.rs                   # ModuleId, BuildType, Profile, ToolchainSpec, etc.
 │   ├── cmod-resolver/                     # Dependency resolution
@@ -65,6 +68,7 @@ cmod/
 │   │       ├── compiler.rs                # CompilerBackend trait + Clang/GCC/MSVC backends + factory
 │   │       ├── depfile.rs                 # Compiler-reported header deps (-MD depfiles, MSVC /sourceDependencies)
 │   │       ├── distributed.rs             # Remote worker pool for distributed builds
+│   │       ├── generate.rs                # [[generate]] step: render, write-if-changed, dry-run reasons
 │   │       ├── graph.rs                   # ModuleGraph DAG + topological/critical-path sort
 │   │       ├── incremental.rs             # BuildState + rebuild detection (sources, headers, dep BMIs)
 │   │       ├── plan.rs                    # BuildPlan IR + compile_commands generation

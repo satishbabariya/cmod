@@ -94,6 +94,22 @@ exclude = ["*_posix.cpp"]           # More exclude patterns
 extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
 include_dirs = ["debug/include"]    # More include directories
 
+# === Generated Headers (ADR 0003) ===
+# Variables for [[generate]] templates: booleans, integers or strings.
+[configure]
+MYLIB_ENABLE_ASSERTIONS = false
+MYLIB_VERSION = "1.4.0"
+
+# Override [configure] when the key matches; see "Generated headers".
+[target.'cfg(profile = "debug")'.configure]
+MYLIB_ENABLE_ASSERTIONS = true
+
+# One header per entry, rendered with CMake configure_file syntax into
+# build/<profile>/gen/include/<output> before the sources are scanned.
+[[generate]]
+template = "include/mylib/config.h.in"  # Relative to the package root
+output = "mylib/config.h"               # Relative to the generated include directory
+
 # === Testing Configuration ===
 [test]
 framework = "catch2"                # catch2, gtest, custom
@@ -375,6 +391,81 @@ host would not find it; a file only another platform builds may import any
 platform's modules. The LSP keeps the default context: it describes the
 build the editor's host would run.
 
+## Generated Headers: `[configure]`, `[target.*.configure]`, `[[generate]]`
+
+A package can render headers from templates at build time (ADR 0003,
+sections 3 and 4).
+
+**`[configure]`** holds variables. A value is a boolean, an integer or a
+string; anything else (a float, an array, a table, a date) is an error
+when the manifest is loaded, naming the variable and its table. In a
+template, `true` and `false` read as `1` and `0`.
+
+**`[target.'cfg(...)'.configure]`** sets variables over `[configure]` when
+its key matches, and may add variables `[configure]` does not have. It is
+evaluated in the same context as the package's `[target.*.build]` blocks
+(see the table above), and may use platform and config keys (`profile`,
+`compiler`, `feature`). When two matching blocks set the same variable to
+different values, the build fails and names both blocks and the variable:
+the result never depends on which block comes first. Two blocks setting it
+to the same value are fine.
+
+**`[[generate]]`** entries each render one template into one header:
+
+| Key | Meaning |
+|---|---|
+| `template` | The template, relative to the package root. CMake `configure_file` syntax: `#cmakedefine VAR ...`, `#cmakedefine01 VAR`, `${VAR}` and `@VAR@`. |
+| `output` | The header, relative to the package's generated include directory. Sources include it by this path. |
+
+Both must be relative paths that stay inside their directory: not
+absolute, no `..`, directories separated by `/`. Two entries may not write
+the same `output`. Any other key is an error. All of this is checked when
+the manifest is loaded.
+
+The rules a build follows:
+
+- **Where:** `<package root>/build/<profile>/gen/include/<output>`. Nothing
+  is written into the source tree. Each package (the root, a workspace
+  member, a path or git dependency) has its own directory, under its own
+  root.
+- **Include path:** the generated include directory goes on the package's
+  include path *before* its `include_dirs` (so a stale checked-in copy
+  cannot shadow the generated header), and on its consumers' include path,
+  first among its include directories, exactly as its `include_dirs` are.
+  A package without `[[generate]]` entries gets no such directory, and its
+  flags and cache keys do not change.
+- **When:** before the package's sources are scanned (the scan
+  preprocesses them), for every package the build compiles, including one
+  without sources. `cmod build`, `test`, `run` and `compile-commands`
+  generate; `cmod build --dry-run` and `cmod explain` only report.
+- **Undefined variables:** a template that uses a variable the package's
+  configure variables do not define is an error listing every such name,
+  naming the package and the template. CMake would read it as false or
+  empty; cmod does not.
+- **Writes:** each header is rendered in memory and written, through a
+  temporary file renamed into place, only when its content differs from
+  the file on disk. An unchanged header keeps its mtime, so nothing that
+  includes it rebuilds. A header an earlier build generated that no entry
+  generates any more is removed.
+- **Rebuilds:** no build graph edges are added. A changed header is a
+  changed header: the compiler lists it among the headers each translation
+  unit read (ADR 0004), so exactly the units that include it rebuild, and
+  the cache key's include manifest covers its content.
+- **Dry runs:** `cmod build --dry-run` lists each header and whether it
+  would be written, and why: the output is missing, the template changed,
+  a configure value it uses changed (named), or the file on disk was
+  edited. A unit that last included a header that would change is listed
+  as rebuilt.
+
+`cmod emit-cmake` writes each entry as CMake's own `configure_file`, in a
+`block()`, with `set()` for every variable the template uses at its value
+in the export's context, into
+`${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/<target>/include`, listed first in
+the target's include directories. cmod renders each template first, so a
+missing variable is an error there too. When the package has
+`[target.*.configure]` blocks, it warns that the values are those of the
+export's context.
+
 ## Validation Rules
 
 1. **Module name must match `[module].name`**: The `export module` declaration must match the configured module name
@@ -384,6 +475,8 @@ build the editor's host would run.
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
 7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs` and `extra_flags`**: any other key is an error when the manifest is loaded, naming the block.
+8. **Configure values are booleans, integers or strings**: any other value in `[configure]` or a `[target.*.configure]` block is an error when the manifest is loaded, naming the variable and the table.
+9. **`[[generate]]` paths stay inside the package**: a `template` or `output` that is empty, absolute, contains `..` or `\`, or names no file, and two entries with the same `output`, are errors when the manifest is loaded.
 
 ## Migration Path
 
