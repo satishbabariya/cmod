@@ -234,9 +234,13 @@ impl<'a> GraphView<'a> {
 fn dependency_modules(config: &Config) -> BTreeMap<String, String> {
     let mut modules = BTreeMap::new();
     // Outside a build: the default context, with each dependency's own
-    // features.
+    // features as a build in it works them out.
     let cfg = config.manifest.default_cfg_context();
-    for (name, dep) in &config.manifest.dependencies {
+    let lockfile = cmod_core::lockfile::Lockfile::load(&config.lockfile_path).ok();
+    let plan = super::common::BuildPackages::on_disk(config, &cfg, lockfile.as_ref())
+        .and_then(|packages| super::common::FeaturePlan::new(config, &cfg, &packages))
+        .unwrap_or_default();
+    for (name, dep) in &config.manifest.dependencies_for(&cfg) {
         let dir = match dep.path() {
             Some(path) => Some(config.root.join(path)),
             None => super::common::find_dep_on_disk(
@@ -256,9 +260,10 @@ fn dependency_modules(config: &Config) -> BTreeMap<String, String> {
         }
         let dep_cfg = super::common::dependency_cfg_context(
             &cfg,
+            &plan,
             &config.manifest,
-            None,
             name,
+            &dep_config.root,
             &dep_config.manifest,
         );
         let sources = dep_config

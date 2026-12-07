@@ -462,9 +462,14 @@ extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
   adds more. A directory only a non-matching block names is left out even
   inside `src`: above, `src/windows/` is not compiled on Linux.
 - A dependency's blocks are evaluated with your build's target, profile and
-  compiler, and with the dependency's own features (those its declaration
-  and `cmod.lock` give it, and its defaults), never your `--features`. Its
-  matching `include_dirs` reach your package too.
+  compiler, and with the dependency's own features: those your declaration
+  of it lists, those your active features turn on with `dep/feature`
+  entries, and its defaults unless `default_features = false`, and so on
+  down the graph. They are worked out for each build, not read from
+  `cmod.lock`. Your `--features` themselves never reach it. Its matching
+  `include_dirs` reach your package too. A workspace member built for
+  another member gets its defaults plus what the members depending on it
+  ask for.
 - Commands outside a build (`cmod fmt`, `cmod lint`, `cmod check`,
   `cmod tidy`, `cmod status`, the LSP) read the blocks as a debug build for
   the host with the default features would.

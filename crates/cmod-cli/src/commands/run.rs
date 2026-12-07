@@ -3,13 +3,18 @@ use cmod_core::error::CmodError;
 use cmod_core::shell::Shell;
 use cmod_workspace::WorkspaceManager;
 
-/// Run `cmod run` — build and execute the project binary.
+/// Run `cmod run` — build and execute the project binary. `features` and
+/// `no_default_features` are `--features` and `--no-default-features`, for
+/// the build.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     release: bool,
     package: Option<String>,
     args: Vec<String>,
     shell: &Shell,
     no_cache: bool,
+    features: &[String],
+    no_default_features: bool,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let config = Config::load(&cwd)?;
@@ -47,8 +52,8 @@ pub fn run(
         false,
         false,
         false,
-        &[],
-        false,
+        features,
+        no_default_features,
         no_cache,
         false,
         vec![],

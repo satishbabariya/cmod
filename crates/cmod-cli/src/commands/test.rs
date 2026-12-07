@@ -92,6 +92,10 @@ struct TestOptions {
     offline: bool,
     target: Option<String>,
     no_cache: bool,
+    /// `--features` and `--no-default-features`, for the build and for
+    /// the context its `[target.*]` blocks are evaluated in.
+    features: Vec<String>,
+    no_default_features: bool,
     name: Option<String>,
     filter: Option<String>,
     jobs: usize,
@@ -116,6 +120,8 @@ pub fn run(
     shell: &Shell,
     target: Option<String>,
     no_cache: bool,
+    features: &[String],
+    no_default_features: bool,
     name: Option<String>,
     filter: Option<String>,
     jobs: usize,
@@ -132,6 +138,8 @@ pub fn run(
         offline,
         target,
         no_cache,
+        features: features.to_vec(),
+        no_default_features,
         name,
         filter,
         jobs,
@@ -156,8 +164,8 @@ pub fn run(
         false,
         false,
         false,
-        &[],
-        false,
+        &opts.features,
+        opts.no_default_features,
         opts.no_cache,
         false,
         vec![],
@@ -177,7 +185,12 @@ pub fn run(
 
     // The context the blocks are evaluated in, as the build above made it
     // (its `--verbose` notes were printed there).
-    let root = super::build::root_package(&config, &[], false, &Shell::new(Verbosity::Quiet))?;
+    let root = super::build::root_package(
+        &config,
+        &opts.features,
+        opts.no_default_features,
+        &Shell::new(Verbosity::Quiet),
+    )?;
 
     // Workspace support
     if config.manifest.is_workspace() {
@@ -424,13 +437,8 @@ fn compile_tests(
     let mut dep_include_flags: Vec<String> = Vec::new();
 
     // Path dependencies
-    let lockfile = cmod_core::lockfile::Lockfile::load(&config.lockfile_path).ok();
-    let path_dep_artifacts = super::common::collect_path_dep_artifacts(
-        config,
-        pkg,
-        lockfile.as_ref(),
-        backend.bmi_extension(),
-    )?;
+    let path_dep_artifacts =
+        super::common::collect_path_dep_artifacts(config, pkg, backend.bmi_extension())?;
     for (mod_name, pcm_path) in &path_dep_artifacts.pcms {
         bmis.push((mod_name.clone(), pcm_path.clone()));
     }
@@ -442,9 +450,9 @@ fn compile_tests(
     }
 
     // Git dependencies (from lockfile)
-    if let Some(lockfile) = &lockfile {
+    if let Ok(lockfile) = cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
         let dep_artifacts =
-            super::common::collect_dep_artifacts(config, pkg, lockfile, backend.bmi_extension())?;
+            super::common::collect_dep_artifacts(config, pkg, &lockfile, backend.bmi_extension())?;
 
         for (mod_name, pcm_path) in &dep_artifacts.pcms {
             bmis.push((mod_name.clone(), pcm_path.clone()));
@@ -1326,14 +1334,15 @@ fn test_workspace(
 
         // Create a member-scoped config
         let member_config = super::util::create_member_config(config, member)?;
-        // The member's blocks in the build's context with its own features,
-        // as `cmod build` evaluates them.
-        let member_cfg = root
-            .cfg
-            .with_features(member_config.manifest.activated_features(&[], true));
+        // The member's blocks in the build's context with its own features
+        // (its defaults and what the members depending on it ask for), as
+        // `cmod build` evaluates them.
+        let member_cfg = root.member_cfg(&member.path, &member.manifest);
         let member_pkg = PackageCfg {
             build: member_config.manifest.effective_build(&member_cfg)?,
             cfg: member_cfg,
+            packages: root.packages.clone(),
+            features: root.features.clone(),
         };
 
         match test_single_project(&member_config, &member_pkg, shell, opts) {
