@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0-alpha.9] - 2026-10-02
+## [0.1.0-alpha.9] - 2026-12-07
 
 The commands around the build now do what they say. `cmod emit-cmake` writes a CMakeLists.txt that CMake builds, and `cmod migrate cmake` produces a package that builds (fmt's own CMakeLists.txt included). Vendored dependencies are used, can be committed, and are verified; `--offline` builds never fetch. `cmod graph` draws the module graph, `cmod sbom` writes valid CycloneDX, and every lockfile cmod writes passes `--verify`. Clang builds scan with the compiler's own `clang-scan-deps`, found on Debian and Ubuntu too, and `cmod toolchain check` checks the toolchain the build uses. `cmod init` sets up git and a package that runs, and joins the workspace it is created in. Workspace members matched by a glob build with their path dependencies. `cmod add`, `remove`, `tidy --apply` and `workspace add`/`remove` change only what they must in `cmod.toml`, keeping its comments and layout.
 
