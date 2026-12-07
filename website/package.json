@@ -6,12 +6,13 @@
   "packageManager": "pnpm@12.16.1",
   "scripts": {
     "dev": "astro dev",
-    "build": "astro build",
+    "build": "astro build && pnpm postbuild",
     "preview": "astro preview",
     "check": "astro check",
     "links": "linkinator dist --recurse --clean-urls --skip \"^https://\"",
     "anchors": "node scripts/check-anchors.mjs",
-    "shots": "node scripts/screenshots.mjs"
+    "shots": "node scripts/screenshots.mjs",
+    "postbuild": "pagefind --site dist --quiet"
   },
   "dependencies": {
     "@astrojs/markdown-satteri": "^0.4.10",
@@ -26,6 +27,7 @@
     "@astrojs/check": "^0.9.12",
     "@axe-core/playwright": "^4.14.0",
     "linkinator": "^8.1.0",
+    "pagefind": "^1.6.0",
     "playwright": "^1.65.1",
     "typescript": "^6.0.3"
   }

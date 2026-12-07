@@ -1,6 +1,6 @@
 // Every internal link in dist/ goes to a page that exists, and every #fragment to an id on that page.
 // linkinator checks the pages; this checks the fragments it does not. Usage: node scripts/check-anchors.mjs
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 const dist = new URL('../dist/', import.meta.url).pathname;
@@ -19,6 +19,8 @@ for (const [route, html] of pages) {
     const [path, frag] = href.replace(/&amp;/g, '&').split('#');
     const target = path === '' ? route : path.replace(/\/$/, '') || '/';
     checked++;
+    // Files that are not pages (/docs/x.md, /llms.txt, images) only have to exist.
+    if (/\.[a-z0-9]+$/i.test(target) && !frag) { if (!existsSync(join(dist, target))) problems.push(`${route}: ${href} (no file)`); continue; }
     if (!pages.has(target)) { problems.push(`${route}: ${href} (no page)`); continue; }
     if (frag && !ids.get(target).has(decodeURIComponent(frag))) problems.push(`${route}: ${href} (no #${frag})`);
   }

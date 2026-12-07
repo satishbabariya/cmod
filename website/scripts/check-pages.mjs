@@ -38,6 +38,17 @@ for (const r of routes) {
     console.error(`axe ${r}: ${v.id} (${v.nodes.length}) ${v.nodes.slice(0, 2).map((n) => n.target.join(' ')).join(' | ')}`);
   }
 }
+// The search dialog, open with results, on a docs page.
+await page.goto(base + '/docs/modules', { waitUntil: 'load' });
+await page.keyboard.press('Control+k');
+await page.locator('dialog.search[open]').waitFor();
+await page.keyboard.type('lockfile');
+await page.locator('.s-results li').first().waitFor({ timeout: 5000 });
+const dlg = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+for (const v of dlg.violations) {
+  failures++;
+  console.error(`axe search dialog: ${v.id} (${v.nodes.length}) ${v.nodes.slice(0, 2).map((n) => n.target.join(' ')).join(' | ')}`);
+}
 await browser.close();
 console.log(`${routes.length} pages checked; ${failures} problem(s)`);
 process.exit(failures ? 1 : 0);
