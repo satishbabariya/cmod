@@ -500,27 +500,62 @@ pub fn inactive_lock_packages(
     Ok(inactive)
 }
 
+/// The locked packages a build uses ([`packages_for_build`]), with the
+/// directories `checkout` found for them while they were picked.
+pub struct BuildPackages<'a> {
+    /// The packages, dependencies first.
+    pub packages: Vec<&'a LockedPackage>,
+    /// What `checkout` returned, for each package it was asked about.
+    checkouts: HashMap<String, Option<PathBuf>>,
+}
+
+impl BuildPackages<'_> {
+    /// `pkg`'s directory: the one `checkout` found while the packages were
+    /// picked, so it is not looked for (and a vendored copy not verified)
+    /// twice, or `find`'s for a package the pick did not ask about.
+    pub fn checkout(
+        &self,
+        pkg: &LockedPackage,
+        find: impl FnOnce() -> Result<Option<PathBuf>, CmodError>,
+    ) -> Result<Option<PathBuf>, CmodError> {
+        match self.checkouts.get(&pkg.name) {
+            Some(dir) => Ok(dir.clone()),
+            None => find(),
+        }
+    }
+}
+
 /// The locked packages a build of `config` uses, dependencies first: every
 /// package in `lockfile` but those only another target needs (see
 /// [`inactive_lock_packages`]). `cmod build`, `cmod test`, `cmod run`,
 /// `cmod plan` and `cmod compile-commands` all pick their packages here.
 ///
 /// `checkout` finds (or fetches) a git package's directory, for its
-/// manifest: only packages the build uses reach it.
+/// manifest: only packages the build uses reach it, each at most once, and
+/// [`BuildPackages::checkout`] gives back what it found.
 pub fn packages_for_build<'a>(
     config: &Config,
     lockfile: &'a Lockfile,
-    checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
-) -> Result<Vec<&'a LockedPackage>, CmodError> {
+    mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+) -> Result<BuildPackages<'a>, CmodError> {
+    let mut checkouts = HashMap::new();
     let inactive = if lockfile.packages.is_empty() {
         BTreeSet::new()
     } else {
-        inactive_lock_packages(&build_roots(config)?, lockfile, &deps_cfg(config), checkout)?
+        inactive_lock_packages(&build_roots(config)?, lockfile, &deps_cfg(config), |pkg| {
+            let dir = checkout(pkg)?;
+            checkouts.insert(pkg.name.clone(), dir.clone());
+            Ok(dir)
+        })?
     };
-    Ok(topo_sort_packages(&lockfile.packages)
+    let packages = topo_sort_packages(&lockfile.packages)
         .into_iter()
         .filter(|pkg| !inactive.contains(&pkg.name))
-        .collect())
+        .collect();
+    Ok(BuildPackages {
+        packages,
+        checkouts,
+    })
 }
 
 /// Topologically sort lockfile packages so dependencies are built before dependents.
@@ -667,16 +702,15 @@ pub fn collect_dep_artifacts(
 
     let vendor_dir = config.root.join("vendor");
     let deps_dir = config.deps_dir();
-    let ordered = packages_for_build(config, lockfile, |pkg| {
-        Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name))
-    })?;
+    let find = |pkg: &LockedPackage| Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name));
+    let picked = packages_for_build(config, lockfile, find)?;
 
-    for pkg in &ordered {
+    for pkg in &picked.packages {
         if pkg.source.as_deref() != Some("git") {
             continue;
         }
 
-        let dep_dir = match find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name) {
+        let dep_dir = match picked.checkout(pkg, || find(pkg))? {
             Some(d) if d.join("cmod.toml").exists() => d,
             _ => continue,
         };
@@ -1152,5 +1186,49 @@ mod tests {
                     .unwrap();
             assert!(inactive.is_empty(), "{:?}", inactive);
         }
+    }
+
+    /// Picking the packages finds each used package's checkout once, and
+    /// the build reuses it rather than looking (and verifying a vendored
+    /// copy) again; a package the pick never asked about is looked for.
+    #[test]
+    fn packages_for_build_remembers_the_checkouts_it_found() {
+        let tmp = TempDir::new().unwrap();
+        let app = tmp.path().join("app");
+        manifest(
+            &app,
+            "[dependencies]\n\"github.com/acme/base\" = \"^1\"\n\n\
+             [target.'cfg(all(unix, windows))'.dependencies]\n\"github.com/acme/never\" = \"^1\"\n",
+        );
+        let config = Config::load(&app).unwrap();
+        let lock = lock_of(vec![
+            locked("base", &[]),
+            locked("never", &[]),
+            locked("orphan", &[]),
+        ]);
+        let base_dir = tmp.path().join("checkouts/base");
+
+        let mut asked = Vec::new();
+        let picked = packages_for_build(&config, &lock, |pkg| {
+            asked.push(pkg.name.clone());
+            Ok(Some(base_dir.clone()))
+        })
+        .unwrap();
+        assert_eq!(asked, ["github.com/acme/base"]);
+        let mut names: Vec<&str> = picked
+            .packages
+            .iter()
+            .map(|p| p.name.strip_prefix("github.com/acme/").unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["base", "orphan"]);
+
+        let base = lock.find_package("github.com/acme/base").unwrap();
+        let found = picked
+            .checkout(base, || panic!("base was looked for twice"))
+            .unwrap();
+        assert_eq!(found, Some(base_dir));
+        let orphan = lock.find_package("github.com/acme/orphan").unwrap();
+        assert_eq!(picked.checkout(orphan, || Ok(None)).unwrap(), None);
     }
 }

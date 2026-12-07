@@ -7,7 +7,7 @@ use cmod_build::runner::{self, BuildRunner, BuildStats, DryRunReport};
 use cmod_cache::{ArtifactCache, RemoteCacheMode};
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
-use cmod_core::lockfile::Lockfile;
+use cmod_core::lockfile::{LockedPackage, Lockfile};
 use cmod_core::shell::{Shell, Verbosity};
 use cmod_core::types::{Compiler, Profile};
 use cmod_resolver::Resolver;
@@ -563,7 +563,9 @@ fn build_vendored_dependencies(
     // The packages this target uses, in topological order so deps are
     // ready before dependents. Finding them fetches the ones it uses (a dry
     // run only looks), and never one only another target needs.
-    let ordered = super::common::packages_for_build(config, lockfile, |pkg| {
+    // Find (or fetch) a dependency on disk. A dry run only looks: a missing
+    // or stale checkout is reported, never cloned or removed.
+    let find = |pkg: &LockedPackage| {
         if dry_run.is_some() {
             Ok(super::common::locked_checkout_on_disk(
                 pkg,
@@ -573,18 +575,20 @@ fn build_vendored_dependencies(
         } else {
             super::common::ensure_dep_on_disk(pkg, &vendor_dir, &deps_dir, config.offline, shell)
         }
-    })?;
+    };
+    let picked = super::common::packages_for_build(config, lockfile, find)?;
 
-    for pkg in &ordered {
+    for pkg in &picked.packages {
         // Only handle git-sourced dependencies
         if pkg.source.as_deref() != Some("git") {
             continue;
         }
 
-        // Find (or fetch) the dependency on disk. A dry run only looks: a
-        // missing or stale checkout is reported, never cloned or removed.
+        // Where picking the packages found it, so a vendored copy is
+        // verified once.
+        let found = picked.checkout(pkg, || find(pkg))?;
         let dep_dir = if let Some(report) = dry_run {
-            match super::common::locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir) {
+            match found {
                 Some(d) => d,
                 // Path dependencies are built from their own directory, not
                 // fetched; the build skips them here too.
@@ -602,16 +606,9 @@ fn build_vendored_dependencies(
                 }
             }
         } else {
-            match super::common::ensure_dep_on_disk(
-                pkg,
-                &vendor_dir,
-                &deps_dir,
-                config.offline,
-                shell,
-            ) {
-                Ok(Some(d)) => d,
-                Ok(None) => continue,
-                Err(e) => return Err(e),
+            match found {
+                Some(d) => d,
+                None => continue,
             }
         };
 
@@ -1947,22 +1944,17 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
         let vendor_dir = config.root.join("vendor");
         let deps_dir = config.deps_dir();
         // The packages this target uses, as `cmod build` picks them.
-        let ordered = super::common::packages_for_build(&config, lockfile, |pkg| {
+        let find = |pkg: &LockedPackage| {
             super::common::ensure_dep_on_disk(pkg, &vendor_dir, &deps_dir, config.offline, shell)
-        })?;
+        };
+        let picked = super::common::packages_for_build(&config, lockfile, find)?;
 
-        for pkg in &ordered {
+        for pkg in &picked.packages {
             if pkg.source.as_deref() != Some("git") {
                 continue;
             }
 
-            let dep_dir = match super::common::ensure_dep_on_disk(
-                pkg,
-                &vendor_dir,
-                &deps_dir,
-                config.offline,
-                shell,
-            )? {
+            let dep_dir = match picked.checkout(pkg, || find(pkg))? {
                 Some(d) => d,
                 None => continue,
             };
