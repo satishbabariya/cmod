@@ -14,7 +14,7 @@ use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, Lockfile};
 use cmod_core::manifest::{Build, Dependency, Manifest};
 use cmod_core::shell::Shell;
-use cmod_core::types::sanitize_package_name_for_path;
+use cmod_core::types::{sanitize_package_name_for_path, Profile};
 
 /// Print a manifest's notes about `[target.*]` keys that still work but
 /// should change, such as the deprecated `target_os = "darwin"`.
@@ -1013,6 +1013,31 @@ pub fn topo_sort_packages(packages: &[LockedPackage]) -> Vec<&LockedPackage> {
     order
 }
 
+/// The generated include directory of the package in `dir` for a build in
+/// `profile` ([`cmod_core::manifest::generated_include_dir`]), or `None`
+/// when `manifest` has no `[[generate]]` entries: a package without them
+/// keeps its include path, and so its build flags, as they were.
+pub fn generated_include(dir: &Path, manifest: &Manifest, profile: Profile) -> Option<PathBuf> {
+    (!manifest.generate.is_empty())
+        .then(|| cmod_core::manifest::generated_include_dir(dir, profile))
+}
+
+/// The include directories the package in `dir` offers its consumers: its
+/// generated include directory first (see [`generated_include`]), then
+/// [`detect_include_dirs`]. The generated one is listed whether or not it
+/// exists yet, so a consumer's flags do not change once it does.
+pub fn exported_include_dirs(
+    dir: &Path,
+    manifest: &Manifest,
+    build: &Build,
+    profile: Profile,
+) -> Vec<PathBuf> {
+    generated_include(dir, manifest, profile)
+        .into_iter()
+        .chain(detect_include_dirs(dir, build))
+        .collect()
+}
+
 /// Auto-detect conventional include directories for a dependency.
 ///
 /// Checks for `include/`, `inc/`, and the `include_dirs` of `build`, the
@@ -1086,9 +1111,13 @@ pub fn collect_path_dep_artifacts(
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
-        // Include directories
-        let inc_dirs = detect_include_dirs(&dep_path, &dep_build);
-        result.include_dirs.extend(inc_dirs);
+        // Include directories, generated headers' first
+        result.include_dirs.extend(exported_include_dirs(
+            &dep_path,
+            &dep_config.manifest,
+            &dep_build,
+            config.profile,
+        ));
 
         // PCM files
         let dep_build_dir = dep_config.build_dir();
@@ -1152,9 +1181,13 @@ pub fn collect_dep_artifacts(
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
-        // Collect include directories
-        let inc_dirs = detect_include_dirs(&dep_dir, &dep_build);
-        result.include_dirs.extend(inc_dirs);
+        // Collect include directories, generated headers' first
+        result.include_dirs.extend(exported_include_dirs(
+            &dep_dir,
+            &dep_config.manifest,
+            &dep_build,
+            config.profile,
+        ));
 
         // Collect PCM files from the dep's build directory
         let dep_build_dir = dep_config.build_dir();

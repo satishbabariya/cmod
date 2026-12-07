@@ -12,8 +12,8 @@ use cmod_core::types::Compiler;
 use cmod_workspace::WorkspaceManager;
 
 use super::build::{
-    build_module_graph, member_build, resolve_build_features, root_package, setup_compiler,
-    SourceScan,
+    build_module_graph, generate_package_headers, member_build, resolve_build_features,
+    root_package, setup_compiler, SourceScan,
 };
 use super::common::PackageCfg;
 
@@ -75,6 +75,17 @@ fn package_commands(
     defines: &[String],
     shell: &Shell,
 ) -> Result<Option<Vec<CompileCommand>>, CmodError> {
+    // The generated headers the commands include, as `cmod build` writes
+    // them: clangd needs them on disk, and so does the scan below.
+    generate_package_headers(
+        &config.manifest,
+        &config.root,
+        config.profile,
+        &root.cfg,
+        shell,
+        &None,
+    )?;
+
     let src_dirs = root.build.source_dirs(&config.root);
     let sources = runner::discover_build_sources(&config.root, &root.build)?;
 
@@ -141,6 +152,19 @@ fn workspace_commands(
         Err(_) => Default::default(),
     };
 
+    // The root's generated headers reach every member, as in `cmod build`;
+    // a member generates its own in `member_build`.
+    if !ws.members.iter().any(|m| m.path == config.root) {
+        generate_package_headers(
+            &config.manifest,
+            &config.root,
+            config.profile,
+            &root.cfg,
+            shell,
+            &None,
+        )?;
+    }
+
     let mut commands = Vec::new();
     let mut member_pcms: HashMap<String, HashMap<String, PathBuf>> = HashMap::new();
     let mut member_include_dirs: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -153,6 +177,7 @@ fn workspace_commands(
             &git_deps.include_dirs,
             &member_include_dirs,
             shell,
+            &None,
         )?
         else {
             continue;

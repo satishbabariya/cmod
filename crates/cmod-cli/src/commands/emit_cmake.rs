@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use cmod_build::runner;
 use cmod_core::cfg::CfgContext;
 use cmod_core::config::Config;
+use cmod_core::configure::ConfigValue;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
 use cmod_core::manifest::Manifest;
@@ -78,6 +79,17 @@ struct Package {
     extra_flags: Vec<String>,
     /// Directories of the packages it depends on.
     deps: Vec<PathBuf>,
+    /// Its `[[generate]]` headers, for CMake's `configure_file`.
+    generated: Vec<GeneratedHeader>,
+}
+
+/// One `[[generate]]` entry as CMake configures it: the template, the
+/// output under the target's generated include directory, and the values
+/// of the variables the template uses, from the export's context.
+struct GeneratedHeader {
+    template: PathBuf,
+    output: String,
+    values: BTreeMap<String, ConfigValue>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,6 +192,18 @@ impl<'a> PackageGraph<'a> {
                 self.cfg.triple()
             ));
         }
+        if let Some(config) = config.as_ref().filter(|c| {
+            !c.manifest.generate.is_empty()
+                && c.manifest.target.values().any(|t| t.configure.is_some())
+        }) {
+            shell.warn(format!(
+                "{}: [[generate]] headers are configured with the [configure] values of this \
+                 host's debug build ({}); CMake gets no conditions for the \
+                 [target.*.configure] blocks",
+                config.manifest.package.name,
+                self.cfg.triple()
+            ));
+        }
         let package = self.describe(&dir, config.as_ref(), top, deps)?;
         let slot = self.packages.len();
         self.packages.push(package);
@@ -247,6 +271,7 @@ impl<'a> PackageGraph<'a> {
                 include_dirs,
                 extra_flags: Vec::new(),
                 deps,
+                generated: Vec::new(),
             });
         };
 
@@ -290,6 +315,7 @@ impl<'a> PackageGraph<'a> {
             include_dirs: detect_include_dirs(dir, &build),
             extra_flags: build.extra_flags.clone(),
             deps,
+            generated: generated_headers(config, &cfg)?,
         })
     }
 
@@ -376,6 +402,33 @@ impl<'a> PackageGraph<'a> {
         out.push_str(&decl);
         out.push('\n');
 
+        // Generated headers: CMake's own configure_file, which cmod's
+        // renderer matches, into the build tree. In a block, so one
+        // package's variables never reach another's templates.
+        let gen_dir = format!(
+            "${{CMAKE_CURRENT_BINARY_DIR}}/cmod-gen/{}/include",
+            p.target
+        );
+        if !p.generated.is_empty() {
+            out.push_str("block(SCOPE_FOR VARIABLES)\n");
+            for header in &p.generated {
+                for (name, value) in &header.values {
+                    out.push_str(&format!(
+                        "  set({} \"{}\")\n",
+                        name,
+                        cmake_escape(&value.to_text())
+                    ));
+                }
+                out.push_str(&format!(
+                    "  configure_file({} \"{}/{}\")\n",
+                    rel(&header.template),
+                    gen_dir,
+                    cmake_escape(&header.output)
+                ));
+            }
+            out.push_str("endblock()\n");
+        }
+
         if !p.module_units.is_empty() || !p.sources.is_empty() {
             out.push_str(&format!("target_sources({}\n", p.target));
             if !p.module_units.is_empty() {
@@ -397,8 +450,13 @@ impl<'a> PackageGraph<'a> {
             out.push_str(")\n");
         }
 
-        if !p.include_dirs.is_empty() {
-            let dirs: Vec<String> = p.include_dirs.iter().map(|d| rel(d)).collect();
+        // The generated headers' directory first, as in `cmod build`.
+        let dirs: Vec<String> = (!p.generated.is_empty())
+            .then(|| format!("\"{}\"", gen_dir))
+            .into_iter()
+            .chain(p.include_dirs.iter().map(|d| rel(d)))
+            .collect();
+        if !dirs.is_empty() {
             out.push_str(&format!(
                 "target_include_directories({} {} {})\n",
                 p.target,
@@ -462,6 +520,53 @@ fn comment_text(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
+}
+
+/// The `[[generate]]` entries of the package `config`, rendered by cmod in
+/// `cfg` first: a template cmod cannot render (a missing variable, a
+/// syntax cmod rejects) is an error here too, rather than a header CMake
+/// fills with empty values. Each keeps the values of the variables its
+/// template uses, which the CMake file sets before `configure_file`.
+fn generated_headers(config: &Config, cfg: &CfgContext) -> Result<Vec<GeneratedHeader>, CmodError> {
+    if config.manifest.generate.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vars = config.manifest.effective_configure(cfg)?;
+    let mut headers = Vec::new();
+    for entry in &config.manifest.generate {
+        let template = config.root.join(&entry.template);
+        let failed = |reason: String| CmodError::BuildFailed {
+            reason: format!(
+                "{}: cannot generate `{}` from {}: {}",
+                config.manifest.package.name,
+                entry.output,
+                template.display(),
+                reason
+            ),
+        };
+        let text = std::fs::read_to_string(&template).map_err(|e| failed(e.to_string()))?;
+        cmod_core::configure::render(&text, &vars).map_err(|e| failed(e.to_string()))?;
+        let values = cmod_core::configure::referenced_variables(&text)
+            .into_iter()
+            .filter_map(|name| Some((name.clone(), vars.get(&name)?.clone())))
+            .collect();
+        headers.push(GeneratedHeader {
+            template,
+            output: entry.normalized_output(),
+            values,
+        });
+    }
+    Ok(headers)
+}
+
+/// `text` for the inside of a CMake quoted argument: nothing in it is
+/// expanded or ends the argument.
+fn cmake_escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// Quote `arg` when CMake would split or expand it.
@@ -557,6 +662,80 @@ mod tests {
         graph.add(&root, true, &shell).unwrap();
         assert_eq!(graph.packages.len(), 1);
         assert!(!graph.render(&config).contains("add_library(y"));
+    }
+
+    #[test]
+    fn test_generated_headers_use_configure_file_in_a_block() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("abi");
+        write_package(&root, "abi", "");
+        let manifest = std::fs::read_to_string(root.join("cmod.toml")).unwrap();
+        std::fs::write(
+            root.join("cmod.toml"),
+            manifest.replace(
+                "[dependencies]",
+                "include_dirs = [\"include\"]\n\n\
+                 [configure]\nCHECKS = false\nNAME = \"a \\\"q\\\" $x\"\nUNUSED = 1\n\n\
+                 [target.'cfg(profile = \"debug\")'.configure]\nCHECKS = true\n\n\
+                 [[generate]]\ntemplate = \"include/abi.h.cmake\"\noutput = \"cfg/abi.h\"\n\n\
+                 [dependencies]",
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("include")).unwrap();
+        std::fs::write(
+            root.join("include/abi.h.cmake"),
+            "#cmakedefine01 CHECKS\n#define NAME \"${NAME}\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&root).unwrap();
+        let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
+        let mut graph = PackageGraph::new(&config, None).unwrap();
+        graph.add(&root, true, &shell).unwrap();
+        let text = graph.render(&config);
+        let expected = concat!(
+            "block(SCOPE_FOR VARIABLES)\n",
+            "  set(CHECKS \"1\")\n",
+            "  set(NAME \"a \\\"q\\\" \\$x\")\n",
+            "  configure_file(include/abi.h.cmake ",
+            "\"${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/abi/include/cfg/abi.h\")\n",
+            "endblock()\n",
+        );
+        assert!(text.contains(expected), "{text}");
+        assert!(
+            text.contains(
+                "target_include_directories(abi PUBLIC \
+                 \"${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/abi/include\" include)"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("UNUSED"), "{text}");
+    }
+
+    #[test]
+    fn test_generated_header_with_undefined_variable_is_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("abi");
+        write_package(&root, "abi", "");
+        let manifest = std::fs::read_to_string(root.join("cmod.toml")).unwrap();
+        std::fs::write(
+            root.join("cmod.toml"),
+            manifest.replace(
+                "[dependencies]",
+                "[[generate]]\ntemplate = \"t.h.in\"\noutput = \"t.h\"\n\n[dependencies]",
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("t.h.in"), "@MISSING@\n").unwrap();
+        let config = Config::load(&root).unwrap();
+        let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
+        let mut graph = PackageGraph::new(&config, None).unwrap();
+        let err = graph.add(&root, true, &shell).unwrap_err().to_string();
+        assert!(
+            err.contains("abi: cannot generate `t.h`")
+                && err.contains("template uses undefined variable: MISSING"),
+            "{err}"
+        );
     }
 
     #[test]
