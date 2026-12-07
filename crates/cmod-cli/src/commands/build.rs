@@ -457,9 +457,10 @@ fn build_path_dependencies(
         dep_config.profile = config.profile;
         dep_config.locked = config.locked;
         dep_config.offline = config.offline;
-        if let Some(t) = &config.target {
-            dep_config.target = Some(t.clone());
-        }
+        // The root's triple, wherever it came from (`--target` or its
+        // `[toolchain] target`): the dependency compiles for it, and picks
+        // its own target dependencies with it, as the root's walk does.
+        dep_config.target = Some(build_triple(config));
         use_root_compiler(&mut dep_config, config, dep_name, shell);
 
         // Collect include directories from the dependency
@@ -621,7 +622,8 @@ fn build_vendored_dependencies(
 
         let mut dep_config = Config::load(&dep_dir)?;
         dep_config.profile = config.profile;
-        dep_config.target = config.target.clone();
+        // The root's triple, as for path dependencies.
+        dep_config.target = Some(build_triple(config));
         use_root_compiler(&mut dep_config, config, &pkg.name, shell);
 
         // Auto-detect include directories for this dependency

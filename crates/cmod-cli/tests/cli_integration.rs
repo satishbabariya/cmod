@@ -1079,6 +1079,75 @@ fn test_resolve_locks_every_target_whatever_target_says() {
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), locks[0]);
 }
 
+/// A path dependency picks its own target dependencies with the root
+/// build's triple, also when that comes from the root's `[toolchain]
+/// target` rather than `--target`. No CI host is FreeBSD, so a dependency
+/// that used its own triple (the host's) would pick `c`.
+#[test]
+fn test_path_dependency_uses_the_roots_toolchain_target() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let package = |dir: &str, kind: &str, extra: &str| {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(path.join("src")).unwrap();
+        let module = if kind == "binary" {
+            fs::write(path.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+            String::new()
+        } else {
+            fs::write(
+                path.join("src/lib.cppm"),
+                format!("export module local.{dir};\n"),
+            )
+            .unwrap();
+            format!("[module]\nname = \"local.{dir}\"\nroot = \"src/lib.cppm\"\n\n")
+        };
+        fs::write(
+            path.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\n{module}\
+                 [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n{extra}\n\
+                 [build]\ntype = \"{kind}\"\n"
+            ),
+        )
+        .unwrap();
+    };
+    package(
+        "root",
+        "binary",
+        "target = \"x86_64-unknown-freebsd\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    package(
+        "a",
+        "static-lib",
+        "\n[target.'cfg(target_os = \"freebsd\")'.dependencies]\nb = { path = \"../b\" }\n\n\
+         [target.'cfg(not(target_os = \"freebsd\"))'.dependencies]\nc = { path = \"../c\" }\n",
+    );
+    package("b", "static-lib", "");
+    package("c", "static-lib", "");
+
+    let root = tmp.path().join("root");
+    let output = run_cmod_with_llvm(&root, &["--verbose", "build", "--dry-run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("path dependency: a ("),
+        "a was not built:\n{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("path dependency: b ("),
+        "a did not pick the root's FreeBSD block:\n{}",
+        stderr
+    );
+    assert!(
+        !stderr.contains("path dependency: c ("),
+        "a picked its block with the host's triple:\n{}",
+        stderr
+    );
+}
+
 /// A locked git package that only another target needs is never fetched:
 /// its repository does not exist, so fetching it would fail.
 #[test]
