@@ -1,0 +1,27 @@
+# LLVM 19.1.7 llvm/lib/Support/ABIBreak.cpp, built with a generated
+# llvm/Config/abi-breaking.h (ADR 0003, acceptance 1). See ../README.md.
+
+[package]
+name = "llvm-abibreak"
+version = "19.1.7"
+
+[toolchain]
+compiler = "clang"
+cxx_standard = "17"
+
+[build]
+type = "static-lib"
+include_dirs = ["include"]
+
+# LLVM_ENABLE_ABI_BREAKING_CHECKS follows LLVM_ENABLE_ASSERTIONS, which
+# LLVM's CMake turns on for Debug builds.
+[configure]
+LLVM_ENABLE_ABI_BREAKING_CHECKS = false
+LLVM_ENABLE_REVERSE_ITERATION = false
+
+[target.'cfg(profile = "debug")'.configure]
+LLVM_ENABLE_ABI_BREAKING_CHECKS = true
+
+[[generate]]
+template = "include/llvm/Config/abi-breaking.h.cmake"
+output = "llvm/Config/abi-breaking.h"

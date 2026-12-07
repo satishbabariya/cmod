@@ -1,0 +1,127 @@
+# LLVM 19.1.7 llvm/lib/Support/BLAKE3, built with a generated
+# llvm/Config/llvm-config.h (ADR 0003, acceptance 2). See ../README.md.
+
+[package]
+name = "llvm-blake3"
+version = "19.1.7"
+
+[toolchain]
+compiler = "clang"
+cxx_standard = "17"
+
+# LLVM's no-assembler configuration, on every target: cmod does not build
+# the x86-64 assembly files, so the x86 SIMD paths are off everywhere
+# (`disable_blake3_x86_simd` in BLAKE3/CMakeLists.txt). LLVM never compiles
+# the intrinsics files; blake3_neon.c guards its body with BLAKE3_USE_NEON.
+[build]
+type = "static-lib"
+include_dirs = ["include"]
+exclude = ["blake3_sse2.c", "blake3_sse41.c", "blake3_avx2.c", "blake3_avx512.c"]
+extra_flags = [
+    "-DBLAKE3_NO_AVX512",
+    "-DBLAKE3_NO_AVX2",
+    "-DBLAKE3_NO_SSE41",
+    "-DBLAKE3_NO_SSE2",
+]
+
+[[generate]]
+template = "include/llvm/Config/llvm-config.h.cmake"
+output = "llvm/Config/llvm-config.h"
+
+# Every variable llvm-config.h.cmake uses that does not depend on the
+# target: what LLVM's CMake sets for a build with these targets.
+[configure]
+LLVM_ON_UNIX = false
+HAVE_SYSEXITS_H = 0
+LLVM_ENABLE_DUMP = false
+LLVM_ENABLE_THREADS = true
+LLVM_HAS_ATOMICS = true
+LLVM_HAS_AARCH64_TARGET = true
+LLVM_HAS_AMDGPU_TARGET = false
+LLVM_HAS_ARC_TARGET = false
+LLVM_HAS_ARM_TARGET = true
+LLVM_HAS_AVR_TARGET = false
+LLVM_HAS_BPF_TARGET = false
+LLVM_HAS_CSKY_TARGET = false
+LLVM_HAS_DIRECTX_TARGET = false
+LLVM_HAS_HEXAGON_TARGET = false
+LLVM_HAS_LANAI_TARGET = false
+LLVM_HAS_LOONGARCH_TARGET = false
+LLVM_HAS_M68K_TARGET = false
+LLVM_HAS_MIPS_TARGET = false
+LLVM_HAS_MSP430_TARGET = false
+LLVM_HAS_NVPTX_TARGET = false
+LLVM_HAS_POWERPC_TARGET = false
+LLVM_HAS_RISCV_TARGET = false
+LLVM_HAS_SPARC_TARGET = false
+LLVM_HAS_SPIRV_TARGET = false
+LLVM_HAS_SYSTEMZ_TARGET = false
+LLVM_HAS_VE_TARGET = false
+LLVM_HAS_WEBASSEMBLY_TARGET = true
+LLVM_HAS_X86_TARGET = true
+LLVM_HAS_XCORE_TARGET = false
+LLVM_HAS_XTENSA_TARGET = false
+LLVM_USE_INTEL_JITEVENTS = false
+LLVM_USE_OPROFILE = false
+LLVM_USE_PERF = false
+LLVM_VERSION_MAJOR = 19
+LLVM_VERSION_MINOR = 1
+LLVM_VERSION_PATCH = 7
+PACKAGE_VERSION = "19.1.7"
+LLVM_FORCE_ENABLE_STATS = false
+LLVM_WITH_Z3 = ""
+LLVM_ENABLE_CURL = false
+LLVM_ENABLE_HTTPLIB = false
+LLVM_ENABLE_ZLIB = false
+LLVM_ENABLE_ZSTD = false
+LLVM_HAVE_TFLITE = ""
+LLVM_BUILD_LLVM_DYLIB = false
+LLVM_BUILD_SHARED_LIBS = false
+LLVM_FORCE_USE_OLD_TOOLCHAIN = false
+LLVM_UNREACHABLE_OPTIMIZE = true
+LLVM_ENABLE_DIA_SDK = false
+LLVM_ENABLE_PLUGINS = true
+LLVM_HAS_LOGF128 = false
+
+[target.'cfg(unix)'.configure]
+LLVM_ON_UNIX = true
+HAVE_SYSEXITS_H = 1
+
+# The native target. There is no default: on any other architecture the
+# build fails and names the variables it lacks.
+[target.'cfg(target_arch = "aarch64")'.configure]
+LLVM_NATIVE_ARCH = "AArch64"
+LLVM_NATIVE_ASMPARSER = "LLVMInitializeAArch64AsmParser"
+LLVM_NATIVE_ASMPRINTER = "LLVMInitializeAArch64AsmPrinter"
+LLVM_NATIVE_DISASSEMBLER = "LLVMInitializeAArch64Disassembler"
+LLVM_NATIVE_TARGET = "LLVMInitializeAArch64Target"
+LLVM_NATIVE_TARGETINFO = "LLVMInitializeAArch64TargetInfo"
+LLVM_NATIVE_TARGETMC = "LLVMInitializeAArch64TargetMC"
+LLVM_NATIVE_TARGETMCA = "LLVMInitializeAArch64TargetMCA"
+
+[target.'cfg(target_arch = "x86_64")'.configure]
+LLVM_NATIVE_ARCH = "X86"
+LLVM_NATIVE_ASMPARSER = "LLVMInitializeX86AsmParser"
+LLVM_NATIVE_ASMPRINTER = "LLVMInitializeX86AsmPrinter"
+LLVM_NATIVE_DISASSEMBLER = "LLVMInitializeX86Disassembler"
+LLVM_NATIVE_TARGET = "LLVMInitializeX86Target"
+LLVM_NATIVE_TARGETINFO = "LLVMInitializeX86TargetInfo"
+LLVM_NATIVE_TARGETMC = "LLVMInitializeX86TargetMC"
+LLVM_NATIVE_TARGETMCA = "LLVMInitializeX86TargetMCA"
+
+# The host and default triples, for the targets the fixture is built on.
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.configure]
+LLVM_HOST_TRIPLE = "arm64-apple-darwin"
+LLVM_DEFAULT_TARGET_TRIPLE = "arm64-apple-darwin"
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "macos"))'.configure]
+LLVM_HOST_TRIPLE = "x86_64-apple-darwin"
+LLVM_DEFAULT_TARGET_TRIPLE = "x86_64-apple-darwin"
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.configure]
+LLVM_HOST_TRIPLE = "aarch64-unknown-linux-gnu"
+LLVM_DEFAULT_TARGET_TRIPLE = "aarch64-unknown-linux-gnu"
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.configure]
+LLVM_HOST_TRIPLE = "x86_64-unknown-linux-gnu"
+LLVM_DEFAULT_TARGET_TRIPLE = "x86_64-unknown-linux-gnu"

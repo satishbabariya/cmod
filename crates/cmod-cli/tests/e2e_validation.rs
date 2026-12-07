@@ -4322,3 +4322,490 @@ fn test_e2e_workspace_compile_commands() {
     );
     assert_entries_compile(&db, &tmp.path().join("entry.o"));
 }
+
+// ─── Group 32: Generated Headers (ADR 0003) ─────────────────────────────────
+
+/// Copy `src` into `dst`, recursively.
+fn copy_tree(src: &Path, dst: &Path) {
+    for entry in walkdir::WalkDir::new(src) {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.path().strip_prefix(src).unwrap());
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&to).unwrap();
+        } else {
+            fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
+/// A copy of the LLVM fixture `name` (tests/fixtures/llvm) in a temporary
+/// directory, with its own cache, so nothing is built inside the repository
+/// and cache hits come only from this test's builds.
+fn llvm_fixture(name: &str) -> (TempDir, std::path::PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join(name);
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/llvm")
+            .join(name),
+        &dir,
+    );
+    let cache = tmp.path().join("cache");
+    let manifest = fs::read_to_string(dir.join("cmod.toml")).unwrap();
+    fs::write(
+        dir.join("cmod.toml"),
+        format!("{manifest}\n[cache]\nlocal_path = {cache:?}\n"),
+    )
+    .unwrap();
+    (tmp, dir)
+}
+
+/// `llvm-nm` from the LLVM the tests build with (Homebrew's, else the one on
+/// PATH), or `None`.
+fn llvm_nm() -> Option<std::path::PathBuf> {
+    let homebrew = Path::new("/opt/homebrew/opt/llvm/bin/llvm-nm");
+    let nm = if homebrew.exists() {
+        homebrew.to_path_buf()
+    } else {
+        std::path::PathBuf::from("llvm-nm")
+    };
+    Command::new(&nm)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+        .then_some(nm)
+}
+
+/// The symbols an archive defines, demangled.
+fn defined_symbols(nm: &Path, archive: &Path) -> String {
+    let output = Command::new(nm)
+        .args(["-C", "--defined-only"])
+        .arg(archive)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    stdout(&output)
+}
+
+/// Acceptance 1: `abi-breaking.h` is generated per profile, so the debug
+/// archive defines `EnableABIBreakingChecks` and the release archive
+/// `DisableABIBreakingChecks`.
+#[test]
+fn test_e2e_llvm_abibreak_follows_the_profile() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let Some(nm) = llvm_nm() else {
+        eprintln!("Skipping: llvm-nm not found");
+        return;
+    };
+    let (_tmp, dir) = llvm_fixture("llvm-abibreak");
+
+    for (args, profile, defined, absent) in [
+        (
+            &["build"][..],
+            "debug",
+            "llvm::EnableABIBreakingChecks",
+            "DisableABIBreakingChecks",
+        ),
+        (
+            &["build", "--release"][..],
+            "release",
+            "llvm::DisableABIBreakingChecks",
+            "EnableABIBreakingChecks",
+        ),
+    ] {
+        let output = run_cmod_with_llvm(&dir, args);
+        assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
+        let header = dir
+            .join("build")
+            .join(profile)
+            .join("gen/include/llvm/Config/abi-breaking.h");
+        let expected = if profile == "debug" { 1 } else { 0 };
+        let text = fs::read_to_string(&header).unwrap();
+        assert!(
+            text.contains(&format!(
+                "#define LLVM_ENABLE_ABI_BREAKING_CHECKS {expected}\n"
+            )),
+            "{text}"
+        );
+        let symbols = defined_symbols(
+            &nm,
+            &dir.join("build").join(profile).join("libllvm-abibreak.a"),
+        );
+        eprintln!("{profile}: {}", symbols.trim());
+        assert!(
+            symbols.lines().any(|l| l.ends_with(defined)),
+            "{profile}: {symbols}"
+        );
+        assert!(!symbols.contains(absent), "{profile}: {symbols}");
+    }
+}
+
+/// Acceptance 2: one manifest builds BLAKE3 on the host, with
+/// `llvm-config.h` generated from per-target configure blocks.
+#[test]
+fn test_e2e_llvm_blake3_builds_with_generated_llvm_config() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let (_tmp, dir) = llvm_fixture("llvm-blake3");
+    let output = run_cmod_with_llvm(&dir, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // The intrinsics files are excluded on every target.
+    let err = stderr(&output);
+    assert!(!err.contains("blake3_avx2.c"), "{err}");
+    assert!(err.contains("4 modules (4 compiled)"), "{err}");
+
+    let header =
+        fs::read_to_string(dir.join("build/debug/gen/include/llvm/Config/llvm-config.h")).unwrap();
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "AArch64",
+        "x86_64" => "X86",
+        other => panic!("the llvm-blake3 fixture has no configure block for {other}"),
+    };
+    for line in [
+        format!("#define LLVM_NATIVE_ARCH {arch}"),
+        "#define LLVM_ON_UNIX 1".to_string(),
+    ] {
+        assert!(header.lines().any(|l| l == line), "{line}:\n{header}");
+    }
+    eprintln!(
+        "{}",
+        header
+            .lines()
+            .filter(|l| l.contains("LLVM_NATIVE_ARCH ") || l.contains("LLVM_ON_UNIX"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // Building again changes nothing: the header keeps its content and
+    // mtime, and no unit is compiled.
+    let output = run_cmod_with_llvm(&dir, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        !err.contains("Compiled") && !err.contains("Generated"),
+        "{err}"
+    );
+}
+
+/// The manifest of a static library whose sources include two generated
+/// headers, `gen/a.h` (from `A_VALUE`) and `gen/b.h` (from `B_VALUE`).
+fn write_generated_project(dir: &Path, a: i32, b: i32, unused: i32) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    let cache = dir.join(".test-cache");
+    fs::write(
+        dir.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"gen\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+             [build]\ntype = \"static-lib\"\n\n\
+             [configure]\nA_VALUE = {a}\nB_VALUE = {b}\nUNUSED = {unused}\n\n\
+             [[generate]]\ntemplate = \"config/a.h.in\"\noutput = \"gen/a.h\"\n\n\
+             [[generate]]\ntemplate = \"config/b.h.in\"\noutput = \"gen/b.h\"\n\n\
+             [cache]\nlocal_path = {cache:?}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Templates for [`write_generated_project`], one unit including each
+/// header, and one including neither.
+fn write_generated_sources(dir: &Path) {
+    fs::write(dir.join("config/a.h.in"), "#define A_VALUE @A_VALUE@\n").unwrap();
+    fs::write(dir.join("config/b.h.in"), "#define B_VALUE ${B_VALUE}\n").unwrap();
+    fs::write(
+        dir.join("src/uses_a.cpp"),
+        "#include \"gen/a.h\"\nint a_value() { return A_VALUE; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/uses_b.cpp"),
+        "#include \"gen/b.h\"\nint b_value() { return B_VALUE; }\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/plain.cpp"), "int plain() { return 0; }\n").unwrap();
+}
+
+/// The file names of the units a build's output says it compiled, sorted.
+fn compiled_units(output: &std::process::Output) -> Vec<String> {
+    let mut units: Vec<String> = stderr(output)
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("Compiled "))
+        .map(|path| {
+            Path::new(path.trim())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    units.sort();
+    units
+}
+
+/// Acceptance 3: changing a [configure] value rebuilds exactly the units
+/// that include a header whose content changed; changing a value no
+/// template uses, or nothing, rebuilds nothing. A dry run says which header
+/// would change and why, and writes nothing.
+#[test]
+fn test_e2e_configure_change_rebuilds_only_includers() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    write_generated_project(dir, 1, 2, 0);
+    write_generated_sources(dir);
+    let a_h = dir.join("build/debug/gen/include/gen/a.h");
+    let b_h = dir.join("build/debug/gen/include/gen/b.h");
+
+    let output = run_cmod_with_llvm(dir, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        compiled_units(&output),
+        ["plain.cpp", "uses_a.cpp", "uses_b.cpp"]
+    );
+    assert_eq!(fs::read_to_string(&a_h).unwrap(), "#define A_VALUE 1\n");
+
+    // Changing nothing rebuilds nothing.
+    let output = run_cmod_with_llvm(dir, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(compiled_units(&output).is_empty(), "{}", stderr(&output));
+
+    // A dry run names the header, the reason and the unit, and writes
+    // nothing.
+    write_generated_project(dir, 5, 2, 0);
+    let output = run_cmod_with_llvm(dir, &["build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains(
+            "generate    header build/debug/gen/include/gen/a.h (gen): \
+             configure value changed: A_VALUE"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("up-to-date  header build/debug/gen/include/gen/b.h (gen)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("1 of 2 generated headers would be written"),
+        "{out}"
+    );
+    let rebuilt: Vec<&str> = out.lines().filter(|l| l.starts_with("rebuild ")).collect();
+    assert!(
+        rebuilt
+            .iter()
+            .any(|l| l.contains("uses_a.cpp") && l.contains("includes") && l.contains("gen/a.h")),
+        "{out}"
+    );
+    assert!(
+        !rebuilt
+            .iter()
+            .any(|l| l.contains("uses_b.cpp") || l.contains("plain.cpp")),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&a_h).unwrap(), "#define A_VALUE 1\n");
+
+    // The build rewrites only a.h, and compiles only its includer.
+    let b_mtime = fs::metadata(&b_h).unwrap().modified().unwrap();
+    let output = run_cmod_with_llvm(dir, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        compiled_units(&output),
+        ["uses_a.cpp"],
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(&a_h).unwrap(), "#define A_VALUE 5\n");
+    assert_eq!(fs::metadata(&b_h).unwrap().modified().unwrap(), b_mtime);
+
+    // A value no template uses rewrites no header and compiles nothing.
+    let a_mtime = fs::metadata(&a_h).unwrap().modified().unwrap();
+    write_generated_project(dir, 5, 2, 7);
+    let output = run_cmod_with_llvm(dir, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(compiled_units(&output).is_empty(), "{}", stderr(&output));
+    assert_eq!(fs::metadata(&a_h).unwrap().modified().unwrap(), a_mtime);
+    assert_eq!(fs::metadata(&b_h).unwrap().modified().unwrap(), b_mtime);
+
+    // Nor does building again after a header was regenerated.
+    let output = run_cmod_with_llvm(dir, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(compiled_units(&output).is_empty(), "{}", stderr(&output));
+}
+
+/// A missing variable fails the build before anything is compiled, naming
+/// the package, the template and every missing name.
+#[test]
+fn test_e2e_generate_missing_variables_fail_the_build() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("cmod.toml"),
+        "[package]\nname = \"gen\"\nversion = \"0.1.0\"\n\n\
+         [[generate]]\ntemplate = \"cfg.h.in\"\noutput = \"cfg.h\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("cfg.h.in"),
+        "#cmakedefine HAVE_X\n#define V @VERSION@\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.cpp"), "#include \"cfg.h\"\n").unwrap();
+    let output = run_cmod(dir, &["build"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("gen: [[generate]] failed"), "{err}");
+    assert!(err.contains("cfg.h.in"), "{err}");
+    assert!(
+        err.contains("template uses undefined variables: HAVE_X, VERSION"),
+        "{err}"
+    );
+    assert!(!dir.join("build/debug/gen/include/cfg.h").exists());
+}
+
+/// A dependency's generated include directory reaches its consumers, before
+/// its include directories, even when the dependency has no sources (a
+/// header-only path dependency), and `compile_commands.json` has it.
+#[test]
+fn test_e2e_path_dependency_exports_generated_headers() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let dep = tmp.path().join("cfgdep");
+    fs::create_dir_all(dep.join("include/cfgdep")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        "[package]\nname = \"cfgdep\"\nversion = \"0.1.0\"\n\n\
+         [build]\ntype = \"static-lib\"\n\n\
+         [configure]\nANSWER = 41\n\n\
+         [target.'cfg(profile = \"debug\")'.configure]\nANSWER = 42\n\n\
+         [[generate]]\ntemplate = \"include/cfgdep/config.h.in\"\n\
+         output = \"cfgdep/config.h\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("include/cfgdep/config.h.in"),
+        "#define CFGDEP_ANSWER @ANSWER@\n",
+    )
+    .unwrap();
+    // A stale checked-in copy under include/: the generated one comes first.
+    fs::write(
+        dep.join("include/cfgdep/config.h"),
+        "#error the generated header must shadow this one\n",
+    )
+    .unwrap();
+
+    let app = tmp.path().join("app");
+    write_rebuild_manifest(&app, "app", "");
+    let manifest = fs::read_to_string(app.join("cmod.toml")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!("{manifest}\n[dependencies]\ncfgdep = {{ path = \"../cfgdep\" }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include <cstdio>\n#include \"cfgdep/config.h\"\n\
+         int main() { std::printf(\"%d\\n\", CFGDEP_ANSWER); }\n",
+    )
+    .unwrap();
+
+    assert_eq!(build_and_run(&app, "app", &["build"]), "42");
+    assert!(dep
+        .join("build/debug/gen/include/cfgdep/config.h")
+        .is_file());
+
+    let output = run_cmod_with_llvm(&app, &["compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let db: Vec<serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(app.join("compile_commands.json")).unwrap())
+            .unwrap();
+    let args: Vec<&str> = db[0]["arguments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let position = |suffix: &str| {
+        args.iter()
+            .position(|a| a.starts_with("-I") && a.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no -I...{suffix} in {args:?}"))
+    };
+    assert!(
+        position("cfgdep/build/debug/gen/include") < position("cfgdep/include"),
+        "{args:?}"
+    );
+    assert_entries_compile(&db, &tmp.path().join("entry.o"));
+}
+
+/// A workspace member's generated headers are on its own include path and
+/// on that of the members depending on it.
+#[test]
+fn test_e2e_workspace_member_generated_headers() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+         [workspace]\nmembers = [\"lib\", \"app\"]\n",
+    )
+    .unwrap();
+    let lib = root.join("lib");
+    fs::create_dir_all(lib.join("src")).unwrap();
+    fs::write(
+        lib.join("cmod.toml"),
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"static-lib\"\n\n\
+         [configure]\nVALUE = 7\n\n\
+         [[generate]]\ntemplate = \"lib_config.h.in\"\noutput = \"lib/config.h\"\n",
+    )
+    .unwrap();
+    fs::write(lib.join("lib_config.h.in"), "#define LIB_VALUE @VALUE@\n").unwrap();
+    fs::write(
+        lib.join("src/lib.cpp"),
+        "#include \"lib/config.h\"\nint lib_value() { return LIB_VALUE; }\n",
+    )
+    .unwrap();
+    let app = root.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+         [dependencies]\nlib = { path = \"../lib\" }\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"binary\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include \"lib/config.h\"\nint lib_value();\n\
+         int main() { return lib_value() == LIB_VALUE ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(root, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(lib.join("build/debug/gen/include/lib/config.h")).unwrap(),
+        "#define LIB_VALUE 7\n"
+    );
+}
