@@ -255,7 +255,7 @@
     "@vscode/test-electron": "^2.3.8",
     "@vscode/vsce": "^3.9.2",
     "eslint": "^8.56.0",
-    "glob": "^10.3.10",
+    "glob": "^14.0.8",
     "mocha": "^11.7.6",
     "ovsx": "^1.0.2",
     "ts-loader": "^9.5.1",
@@ -265,6 +265,9 @@
   },
   "overrides": {
     "serialize-javascript": "^7.0.5",
-    "diff": "^8.0.2"
+    "diff": "^8.0.2",
+    "glob": "^14.0.8",
+    "minimatch@>=7 <11.0.8": "^11.0.10",
+    "rimraf": "^6.1.4"
   }
 }

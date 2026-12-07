@@ -7,11 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0-alpha.9] - 2026-10-02
+## [0.1.0-alpha.9] - 2026-12-07
 
 The commands around the build now do what they say. `cmod emit-cmake` writes a CMakeLists.txt that CMake builds, and `cmod migrate cmake` produces a package that builds (fmt's own CMakeLists.txt included). Vendored dependencies are used, can be committed, and are verified; `--offline` builds never fetch. `cmod graph` draws the module graph, `cmod sbom` writes valid CycloneDX, and every lockfile cmod writes passes `--verify`. Clang builds scan with the compiler's own `clang-scan-deps`, found on Debian and Ubuntu too, and `cmod toolchain check` checks the toolchain the build uses. `cmod init` sets up git and a package that runs, and joins the workspace it is created in. Workspace members matched by a glob build with their path dependencies. `cmod add`, `remove`, `tidy --apply` and `workspace add`/`remove` change only what they must in `cmod.toml`, keeping its comments and layout.
 
 Upgrading: workspace members are now named by their `[package] name`, so `-p crates/a` becomes `-p a`, and member build directories move (`build/debug/crates/a` → `build/debug/a`), so the first workspace build rebuilds those members. Two members sharing a package name are now an error. Run `cmod vendor` again to rewrite `vendor/` in the new layout. The first Clang build after upgrading may scan every source again. Manifest, lockfile and cache formats are unchanged.
+
+### Security
+
+- **rustls 0.23.46** — the TLS library behind cmod's HTTPS connections (remote cache, BMI distribution, distributed build workers) is updated from 0.23.37 (rustls-webpki 0.103.13 → 0.103.16) for three advisories: `Debug` formatting of a session could print TLS master secrets and resumption PSKs, an unauthenticated ServerHello could poison the key-exchange record later handshakes to that host reuse, and Brotli certificate decompression could allocate an attacker-chosen amount of memory.
 
 ### Fixed
 
