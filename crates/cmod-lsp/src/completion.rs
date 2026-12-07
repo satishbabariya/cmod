@@ -288,33 +288,14 @@ impl CompletionProvider {
         // Use manifest-aware discovery (sources/exclude) when available,
         // falling back to the default "src" directory.
         let manifest_path = root.join("cmod.toml");
-        let (src_dirs, exclude) = if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-            if let Ok(manifest) = cmod_core::manifest::Manifest::from_str(&content) {
-                let dirs = manifest
-                    .build
-                    .as_ref()
-                    .map(|b| {
-                        if b.sources.is_empty() {
-                            vec![root.join("src")]
-                        } else {
-                            b.sources.iter().map(|s| root.join(s)).collect()
-                        }
-                    })
-                    .unwrap_or_else(|| vec![root.join("src")]);
-                let exc = manifest
-                    .build
-                    .as_ref()
-                    .map(|b| b.exclude.clone())
-                    .unwrap_or_default();
-                (dirs, exc)
-            } else {
-                (vec![root.join("src")], Vec::new())
-            }
-        } else {
-            (vec![root.join("src")], Vec::new())
-        };
+        // Outside a build: the default context's settings.
+        let build = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|content| cmod_core::manifest::Manifest::from_str(&content).ok())
+            .and_then(|manifest| manifest.default_build().ok())
+            .unwrap_or_default();
 
-        if let Ok(sources) = cmod_build::runner::discover_sources_multi(&src_dirs, &exclude) {
+        if let Ok(sources) = cmod_build::runner::discover_build_sources(root, &build) {
             for source in &sources {
                 if let Ok(Some(name)) = cmod_build::runner::extract_module_name(source) {
                     if name.contains(':') {
@@ -396,24 +377,12 @@ pub fn find_importers(module_name: &str, root: &std::path::Path) -> Vec<(PathBuf
         Err(_) => return Vec::new(),
     };
 
-    let src_dirs: Vec<PathBuf> = manifest
-        .build
-        .as_ref()
-        .map(|b| {
-            if b.sources.is_empty() {
-                vec![root.join("src")]
-            } else {
-                b.sources.iter().map(|s| root.join(s)).collect()
-            }
-        })
-        .unwrap_or_else(|| vec![root.join("src")]);
-    let exclude = manifest
-        .build
-        .as_ref()
-        .map(|b| b.exclude.clone())
-        .unwrap_or_default();
-
-    let sources = match cmod_build::runner::discover_sources_multi(&src_dirs, &exclude) {
+    // Outside a build: the default context's settings.
+    let build = match manifest.default_build() {
+        Ok(b) => b,
+        Err(_) => return Vec::new(),
+    };
+    let sources = match cmod_build::runner::discover_build_sources(root, &build) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };

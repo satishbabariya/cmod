@@ -1043,24 +1043,9 @@ fn build_module_graph_from_root(root: &std::path::Path) -> Option<ModuleGraph> {
 
     let pkg_name = &manifest.package.name;
 
-    let src_dirs: Vec<PathBuf> = manifest
-        .build
-        .as_ref()
-        .map(|b| {
-            if b.sources.is_empty() {
-                vec![root.join("src")]
-            } else {
-                b.sources.iter().map(|s| root.join(s)).collect()
-            }
-        })
-        .unwrap_or_else(|| vec![root.join("src")]);
-    let exclude = manifest
-        .build
-        .as_ref()
-        .map(|b| b.exclude.clone())
-        .unwrap_or_default();
-
-    let sources = cmod_build::runner::discover_sources_multi(&src_dirs, &exclude).ok()?;
+    // Outside a build: the default context's settings.
+    let build = manifest.default_build().ok()?;
+    let sources = cmod_build::runner::discover_build_sources(root, &build).ok()?;
 
     let mut graph = ModuleGraph::new();
     for source in &sources {
@@ -1116,24 +1101,11 @@ fn build_status_notification(root: &std::path::Path) -> Option<JsonRpcMessage> {
     let manifest_path = root.join("cmod.toml");
     if let Ok(content) = std::fs::read_to_string(&manifest_path) {
         if let Ok(manifest) = cmod_core::manifest::Manifest::from_str(&content) {
-            let src_dirs: Vec<PathBuf> = manifest
-                .build
-                .as_ref()
-                .map(|b| {
-                    if b.sources.is_empty() {
-                        vec![root.join("src")]
-                    } else {
-                        b.sources.iter().map(|s| root.join(s)).collect()
-                    }
-                })
-                .unwrap_or_else(|| vec![root.join("src")]);
-            let exclude = manifest
-                .build
-                .as_ref()
-                .map(|b| b.exclude.clone())
-                .unwrap_or_default();
-
-            if let Ok(sources) = cmod_build::runner::discover_sources_multi(&src_dirs, &exclude) {
+            // Outside a build: the default context's settings.
+            let sources = manifest
+                .default_build()
+                .and_then(|build| cmod_build::runner::discover_build_sources(root, &build));
+            if let Ok(sources) = sources {
                 for source in &sources {
                     if let Ok(Some(name)) = cmod_build::runner::extract_module_name(source) {
                         total += 1;

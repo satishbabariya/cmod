@@ -39,7 +39,7 @@ struct FmtReport {
 
 /// Format, or with `check` only check, the sources of one package.
 fn fmt_project(config: &Config, check: bool, shell: &Shell) -> Result<FmtReport, CmodError> {
-    let src_dirs = config.format_dirs();
+    let src_dirs = config.format_dirs()?;
     let exclude = config.format_exclude();
     let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
 

@@ -11,9 +11,8 @@ use cmod_core::types::Compiler;
 
 use cmod_workspace::WorkspaceManager;
 
-use super::build::{
-    build_module_graph, member_build, member_include_dirs_of, setup_compiler, SourceScan,
-};
+use super::build::{build_module_graph, member_build, root_package, setup_compiler, SourceScan};
+use super::common::PackageCfg;
 
 /// Run `cmod compile-commands` — generate a compile_commands.json without building.
 pub fn run(shell: &Shell, target_override: Option<String>) -> Result<(), CmodError> {
@@ -24,10 +23,14 @@ pub fn run(shell: &Shell, target_override: Option<String>) -> Result<(), CmodErr
         config.target = Some(t);
     }
 
+    // The context the blocks are evaluated in, as `cmod build` (debug, the
+    // default features) makes it: once, here.
+    let root = root_package(&config, &[], false, shell)?;
+
     let commands = if config.manifest.is_workspace() {
-        workspace_commands(&config)?
+        workspace_commands(&config, &root, shell)?
     } else {
-        match package_commands(&config, shell)? {
+        match package_commands(&config, &root, shell)? {
             Some(commands) => commands,
             None => return Ok(()),
         }
@@ -56,11 +59,11 @@ pub fn run(shell: &Shell, target_override: Option<String>) -> Result<(), CmodErr
 /// no sources.
 fn package_commands(
     config: &Config,
+    root: &PackageCfg,
     shell: &Shell,
 ) -> Result<Option<Vec<CompileCommand>>, CmodError> {
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
-    let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
+    let src_dirs = root.build.source_dirs(&config.root);
+    let sources = runner::discover_build_sources(&config.root, &root.build)?;
 
     if sources.is_empty() {
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
@@ -69,24 +72,21 @@ fn package_commands(
     }
 
     let build_dir = config.build_dir();
-    let build_type = config
-        .manifest
-        .build
-        .as_ref()
-        .and_then(|b| b.build_type)
-        .unwrap_or_default();
+    let build_type = root.build.build_type.unwrap_or_default();
 
     // The build's own flags: the database must describe the commands
     // `cmod build` runs, or clangd sees different headers and macros.
-    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &[]);
+    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, &[]);
     let bmi_ext = make_backend(compiler_kind.clone(), &backend_cfg)?.bmi_extension();
 
     // Dependencies as the build sees them (without building them): path
     // dependencies, and git dependencies when there is a lockfile.
-    let mut dep_artifacts = super::common::collect_path_dep_artifacts(config, bmi_ext)?;
-    if let Ok(lockfile) = cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
+    let lockfile = cmod_core::lockfile::Lockfile::load(&config.lockfile_path).ok();
+    let mut dep_artifacts =
+        super::common::collect_path_dep_artifacts(config, root, lockfile.as_ref(), bmi_ext)?;
+    if let Some(lockfile) = &lockfile {
         dep_artifacts.merge(&super::common::collect_dep_artifacts(
-            config, &lockfile, bmi_ext,
+            config, root, lockfile, bmi_ext,
         )?);
     }
     add_module_files(&mut backend_cfg, &compiler_kind, &dep_artifacts.pcms);
@@ -117,12 +117,16 @@ fn package_commands(
 /// The entries of every workspace member, each described as `cmod build`
 /// compiles it (see [`member_build`]): its flags, the git dependencies'
 /// BMIs and include directories, and those of the members it depends on.
-fn workspace_commands(config: &Config) -> Result<Vec<CompileCommand>, CmodError> {
+fn workspace_commands(
+    config: &Config,
+    root: &PackageCfg,
+    shell: &Shell,
+) -> Result<Vec<CompileCommand>, CmodError> {
     let ws = WorkspaceManager::load(&config.root)?;
-    let (root_cfg, root_compiler, _) = setup_compiler(config, &[]);
+    let (root_cfg, root_compiler, _) = setup_compiler(config, &root.build, &[]);
     let bmi_ext = make_backend(root_compiler, &root_cfg)?.bmi_extension();
     let git_deps = match cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
-        Ok(lockfile) => super::common::collect_dep_artifacts(config, &lockfile, bmi_ext)?,
+        Ok(lockfile) => super::common::collect_dep_artifacts(config, root, &lockfile, bmi_ext)?,
         Err(_) => Default::default(),
     };
 
@@ -132,10 +136,12 @@ fn workspace_commands(config: &Config) -> Result<Vec<CompileCommand>, CmodError>
     for member in ws.build_order()? {
         let Some(mb) = member_build(
             config,
+            root,
             &ws,
             member,
             &git_deps.include_dirs,
             &member_include_dirs,
+            shell,
         )?
         else {
             continue;
@@ -165,7 +171,7 @@ fn workspace_commands(config: &Config) -> Result<Vec<CompileCommand>, CmodError>
         // Where the member's BMIs go, from its plan: a database written
         // before the first build must name them too.
         member_pcms.insert(member.name.clone(), plan.pcm_paths().into_iter().collect());
-        member_include_dirs.insert(member.name.clone(), member_include_dirs_of(member));
+        member_include_dirs.insert(member.name.clone(), mb.include_dirs);
     }
     Ok(commands)
 }

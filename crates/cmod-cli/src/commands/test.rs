@@ -8,7 +8,10 @@ use cmod_build::incremental::{CommandState, HeaderState};
 use cmod_cache::key::{hash_bytes, hash_file};
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
-use cmod_core::shell::Shell;
+use cmod_core::manifest::Build;
+use cmod_core::shell::{Shell, Verbosity};
+
+use super::common::PackageCfg;
 use cmod_core::types::{Compiler, Profile};
 use cmod_workspace::WorkspaceManager;
 
@@ -172,12 +175,16 @@ pub fn run(
         config.target = Some(t.clone());
     }
 
+    // The context the blocks are evaluated in, as the build above made it
+    // (its `--verbose` notes were printed there).
+    let root = super::build::root_package(&config, &[], false, &Shell::new(Verbosity::Quiet))?;
+
     // Workspace support
     if config.manifest.is_workspace() {
-        return test_workspace(&config, shell, &opts);
+        return test_workspace(&config, &root, shell, &opts);
     }
 
-    let summary = test_single_project(&config, shell, &opts)?;
+    let summary = test_single_project(&config, &root, shell, &opts)?;
 
     format_results(&summary, shell, &opts);
 
@@ -196,6 +203,7 @@ pub fn run(
 
 fn test_single_project(
     config: &Config,
+    pkg: &PackageCfg,
     shell: &Shell,
     opts: &TestOptions,
 ) -> Result<TestSummary, CmodError> {
@@ -223,7 +231,7 @@ fn test_single_project(
 
     // Compile all tests. Compile failures count as failed tests, so a run
     // where some or all tests did not build cannot report success.
-    let (compiled, compile_failures) = compile_tests(config, &test_sources, shell, opts)?;
+    let (compiled, compile_failures) = compile_tests(config, pkg, &test_sources, shell, opts)?;
 
     let mut summary = TestSummary::new();
     for failure in compile_failures {
@@ -381,6 +389,7 @@ fn matches_cli_filter(source: &Path, name: &Option<String>, filter: &Option<Stri
 
 fn compile_tests(
     config: &Config,
+    pkg: &PackageCfg,
     test_sources: &[PathBuf],
     shell: &Shell,
     opts: &TestOptions,
@@ -408,15 +417,20 @@ fn compile_tests(
     };
 
     // Collect BMIs and object files from the build
-    let mut bmis = collect_bmis(config, &pcm_dir, backend.bmi_extension());
-    let mut obj_files = collect_obj_files(config, &obj_dir);
+    let mut bmis = collect_bmis(config, &pkg.build, &pcm_dir, backend.bmi_extension());
+    let mut obj_files = collect_obj_files(config, &pkg.build, &obj_dir);
 
     // Collect dependency artifacts (PCMs, objects, include dirs)
     let mut dep_include_flags: Vec<String> = Vec::new();
 
     // Path dependencies
-    let path_dep_artifacts =
-        super::common::collect_path_dep_artifacts(config, backend.bmi_extension())?;
+    let lockfile = cmod_core::lockfile::Lockfile::load(&config.lockfile_path).ok();
+    let path_dep_artifacts = super::common::collect_path_dep_artifacts(
+        config,
+        pkg,
+        lockfile.as_ref(),
+        backend.bmi_extension(),
+    )?;
     for (mod_name, pcm_path) in &path_dep_artifacts.pcms {
         bmis.push((mod_name.clone(), pcm_path.clone()));
     }
@@ -428,9 +442,9 @@ fn compile_tests(
     }
 
     // Git dependencies (from lockfile)
-    if let Ok(lockfile) = cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
+    if let Some(lockfile) = &lockfile {
         let dep_artifacts =
-            super::common::collect_dep_artifacts(config, &lockfile, backend.bmi_extension())?;
+            super::common::collect_dep_artifacts(config, pkg, lockfile, backend.bmi_extension())?;
 
         for (mod_name, pcm_path) in &dep_artifacts.pcms {
             bmis.push((mod_name.clone(), pcm_path.clone()));
@@ -728,16 +742,19 @@ fn test_backend(config: &Config) -> Result<Box<dyn CompilerBackend>, CmodError> 
 
 /// BMIs the build left in `pcm_dir` (files ending in `.<bmi_ext>`), as
 /// `(module name, path)`.
-fn collect_bmis(config: &Config, pcm_dir: &Path, bmi_ext: &str) -> Vec<(String, PathBuf)> {
+fn collect_bmis(
+    config: &Config,
+    build: &Build,
+    pcm_dir: &Path,
+    bmi_ext: &str,
+) -> Vec<(String, PathBuf)> {
     let mut bmis = Vec::new();
     if !pcm_dir.exists() {
         return bmis;
     }
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
     let mut name_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Ok(sources) = cmod_build::runner::discover_sources_multi(&src_dirs, &exclude) {
+    if let Ok(sources) = cmod_build::runner::discover_build_sources(&config.root, build) {
         for source in &sources {
             if let Ok(Some(mod_name)) = cmod_build::runner::extract_module_name(source) {
                 let sanitized = mod_name.replace(['.', ':', '/'], "_");
@@ -766,7 +783,7 @@ fn collect_bmis(config: &Config, pcm_dir: &Path, bmi_ext: &str) -> Vec<(String, 
     bmis
 }
 
-fn collect_obj_files(config: &Config, obj_dir: &Path) -> Vec<PathBuf> {
+fn collect_obj_files(config: &Config, build: &Build, obj_dir: &Path) -> Vec<PathBuf> {
     let mut obj_files = Vec::new();
     if !obj_dir.exists() {
         return obj_files;
@@ -776,9 +793,7 @@ fn collect_obj_files(config: &Config, obj_dir: &Path) -> Vec<PathBuf> {
     let mut main_obj_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
     main_obj_stems.insert("main".to_string());
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
-    if let Ok(sources) = cmod_build::runner::discover_sources_multi(&src_dirs, &exclude) {
+    if let Ok(sources) = cmod_build::runner::discover_build_sources(&config.root, build) {
         for source in &sources {
             let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             if stem == "main" {
@@ -1263,7 +1278,12 @@ fn print_test_result_line(result: &TestResult, shell: &Shell) {
 // Workspace testing
 // ---------------------------------------------------------------------------
 
-fn test_workspace(config: &Config, shell: &Shell, opts: &TestOptions) -> Result<(), CmodError> {
+fn test_workspace(
+    config: &Config,
+    root: &PackageCfg,
+    shell: &Shell,
+    opts: &TestOptions,
+) -> Result<(), CmodError> {
     let ws = WorkspaceManager::load(&config.root)?;
 
     // Validate --package if given
@@ -1306,8 +1326,17 @@ fn test_workspace(config: &Config, shell: &Shell, opts: &TestOptions) -> Result<
 
         // Create a member-scoped config
         let member_config = super::util::create_member_config(config, member)?;
+        // The member's blocks in the build's context with its own features,
+        // as `cmod build` evaluates them.
+        let member_cfg = root
+            .cfg
+            .with_features(member_config.manifest.activated_features(&[], true));
+        let member_pkg = PackageCfg {
+            build: member_config.manifest.effective_build(&member_cfg)?,
+            cfg: member_cfg,
+        };
 
-        match test_single_project(&member_config, shell, opts) {
+        match test_single_project(&member_config, &member_pkg, shell, opts) {
             Ok(summary) => {
                 member_summaries.push((member.name.clone(), summary));
             }

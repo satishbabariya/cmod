@@ -148,8 +148,15 @@ fn validate_module_graph(
         return;
     }
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
+    // Outside a build: the default context's settings.
+    let build = match config.default_build() {
+        Ok(b) => b,
+        Err(e) => {
+            errors.push(e.to_string());
+            return;
+        }
+    };
+    let src_dirs = build.source_dirs(&config.root);
     if !src_dirs.iter().any(|d| d.exists()) {
         return; // No sources — already checked elsewhere
     }
@@ -157,7 +164,7 @@ fn validate_module_graph(
     shell.verbose("Building", "module graph for semantic validation...");
 
     // Discover and classify sources
-    let sources = match runner::discover_sources_multi(&src_dirs, &exclude) {
+    let sources = match runner::discover_build_sources(&config.root, &build) {
         Ok(s) => s,
         Err(e) => {
             warnings.push(format!("could not discover sources: {}", e));

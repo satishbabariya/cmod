@@ -444,24 +444,12 @@ pub fn propagate_diagnostics(
             Ok(m) => m,
             Err(_) => return result,
         };
-        let src_dirs: Vec<PathBuf> = manifest
-            .build
-            .as_ref()
-            .map(|b| {
-                if b.sources.is_empty() {
-                    vec![root.join("src")]
-                } else {
-                    b.sources.iter().map(|s| root.join(s)).collect()
-                }
-            })
-            .unwrap_or_else(|| vec![root.join("src")]);
-        let exclude = manifest
-            .build
-            .as_ref()
-            .map(|b| b.exclude.clone())
-            .unwrap_or_default();
-
-        let sources = match cmod_build::runner::discover_sources_multi(&src_dirs, &exclude) {
+        // Outside a build: the default context's settings.
+        let build = match manifest.default_build() {
+            Ok(b) => b,
+            Err(_) => return result,
+        };
+        let sources = match cmod_build::runner::discover_build_sources(root, &build) {
             Ok(s) => s,
             Err(_) => return result,
         };

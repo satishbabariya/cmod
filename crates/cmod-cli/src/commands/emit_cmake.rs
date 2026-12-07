@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use cmod_build::runner;
+use cmod_core::cfg::CfgContext;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
@@ -92,6 +93,10 @@ enum TargetKind {
 /// where dependencies come first.
 struct PackageGraph<'a> {
     root: &'a Config,
+    /// The context every package's `[target.*.build]` blocks are evaluated
+    /// in: the root's default one (host triple, debug, its compiler), with
+    /// each package's default features.
+    cfg: CfgContext,
     lockfile: Option<&'a Lockfile>,
     packages: Vec<Package>,
     index: HashMap<PathBuf, usize>,
@@ -102,6 +107,7 @@ impl<'a> PackageGraph<'a> {
     fn new(root: &'a Config, lockfile: Option<&'a Lockfile>) -> Self {
         PackageGraph {
             root,
+            cfg: root.manifest.default_cfg_context(),
             lockfile,
             packages: Vec::new(),
             index: HashMap::new(),
@@ -154,6 +160,17 @@ impl<'a> PackageGraph<'a> {
             }
         }
 
+        if let Some(config) = config
+            .as_ref()
+            .filter(|c| c.manifest.has_target_build_blocks())
+        {
+            shell.warn(format!(
+                "{}: [target.*.build] blocks are written as they apply to this host's \
+                 debug build ({}); CMake gets no conditions for them",
+                config.manifest.package.name,
+                self.cfg.triple()
+            ));
+        }
         let package = self.describe(&dir, config.as_ref(), top, deps)?;
         let slot = self.packages.len();
         self.packages.push(package);
@@ -224,7 +241,11 @@ impl<'a> PackageGraph<'a> {
             });
         };
 
-        let found = runner::discover_sources_multi(&config.src_dirs(), &config.exclude_patterns())?;
+        let cfg = self
+            .cfg
+            .with_features(config.manifest.activated_features(&[], true));
+        let build = config.manifest.effective_build(&cfg)?;
+        let found = runner::discover_build_sources(&config.root, &build)?;
         let mut module_units = Vec::new();
         let mut sources = Vec::new();
         for source in runner::filter_included_sources(&found) {
@@ -238,8 +259,7 @@ impl<'a> PackageGraph<'a> {
             }
         }
 
-        let build = config.manifest.build.as_ref();
-        let build_type = build.and_then(|b| b.build_type).unwrap_or_default();
+        let build_type = build.build_type.unwrap_or_default();
         let kind = if module_units.is_empty() && sources.is_empty() {
             TargetKind::Interface
         } else {
@@ -256,8 +276,8 @@ impl<'a> PackageGraph<'a> {
             kind,
             module_units,
             sources,
-            include_dirs: detect_include_dirs(dir, config),
-            extra_flags: build.map(|b| b.extra_flags.clone()).unwrap_or_default(),
+            include_dirs: detect_include_dirs(dir, &build),
+            extra_flags: build.extra_flags.clone(),
             deps,
         })
     }
