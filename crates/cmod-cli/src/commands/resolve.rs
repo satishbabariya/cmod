@@ -7,13 +7,15 @@ use cmod_security::trust::TrustDb;
 use cmod_workspace::WorkspaceManager;
 
 /// Run `cmod resolve` — resolve dependencies and generate the lockfile.
+///
+/// The lockfile covers every target's dependencies (`[dependencies]` and
+/// every `[target.*.dependencies]` block), so `--target` does not change it.
 pub fn run(
     locked: bool,
     offline: bool,
     shell: &Shell,
     features: &[String],
     no_default_features: bool,
-    target: Option<String>,
     untrusted: bool,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
@@ -43,7 +45,6 @@ pub fn run(
             shell,
             features,
             no_default_features,
-            &target,
             untrusted,
         );
     }
@@ -56,14 +57,13 @@ pub fn run(
         .with_trust_db(trust_db)
         .with_untrusted(untrusted);
 
-    let lockfile = resolver.resolve_with_target(
+    let lockfile = resolver.resolve_with_features(
         &config.manifest,
         existing_lock.as_ref(),
         locked,
         offline,
         features,
         no_default_features,
-        target.as_deref(),
     )?;
 
     // Save trust database after successful resolution
@@ -102,7 +102,6 @@ fn resolve_workspace(
     shell: &Shell,
     features: &[String],
     no_default_features: bool,
-    target: &Option<String>,
     untrusted: bool,
 ) -> Result<(), CmodError> {
     let ws = WorkspaceManager::load(&config.root)?;
@@ -120,14 +119,13 @@ fn resolve_workspace(
         .with_trust_db(trust_db)
         .with_untrusted(untrusted);
 
-    let lockfile = resolver.resolve_with_target(
+    let lockfile = resolver.resolve_with_features(
         &combined_manifest,
         existing_lock.as_ref(),
         locked,
         offline,
         features,
         no_default_features,
-        target.as_deref(),
     )?;
 
     resolver.save_trust_db()?;

@@ -175,7 +175,7 @@ fn validate_for_publish(config: &Config, shell: &Shell) -> Result<(), CmodError>
     }
 
     // Check lockfile exists
-    if !config.lockfile_path.exists() && !manifest.dependencies.is_empty() {
+    if !config.lockfile_path.exists() && !manifest.all_dependencies().is_empty() {
         return Err(CmodError::Other(
             "lockfile not found; run `cmod resolve` before publishing".to_string(),
         ));

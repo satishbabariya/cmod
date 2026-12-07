@@ -560,7 +560,6 @@ fn main() {
             &shell,
             &cli.features,
             cli.no_default_features,
-            cli.target.clone(),
             cli.untrusted,
         ),
         Commands::Build {

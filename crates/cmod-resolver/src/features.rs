@@ -42,6 +42,10 @@ pub fn resolve_features(
         enabled.insert(f.clone());
     }
 
+    // Every target's dependencies: an optional one, or one with features,
+    // may sit in a `[target.*.dependencies]` block.
+    let all_deps = manifest.all_dependencies();
+
     // Recursively resolve feature dependencies
     let mut to_process: Vec<String> = enabled.iter().cloned().collect();
     let mut processed = BTreeSet::new();
@@ -76,7 +80,7 @@ pub fn resolve_features(
         }
 
         // Check if feature name matches an optional dependency
-        if let Some(dep) = manifest.dependencies.get(&feature) {
+        if let Some(dep) = all_deps.get(&feature) {
             if matches!(dep, Dependency::Detailed(d) if d.optional) {
                 result.activated_optional_deps.insert(feature.clone());
             }
@@ -84,7 +88,7 @@ pub fn resolve_features(
     }
 
     // Collect features specified directly on dependency declarations
-    for (name, dep) in &manifest.dependencies {
+    for (name, dep) in &all_deps {
         if let Dependency::Detailed(d) = dep {
             if !d.features.is_empty() {
                 let entry = result.dep_features.entry(name.clone()).or_default();
