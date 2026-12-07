@@ -234,8 +234,8 @@ It must look like a triple: two or more `-`-separated parts.
 ### Target dependencies: locked for every target, built for one
 
 `cmod.lock` covers `[dependencies]` and every `[target.*.dependencies]`
-block, matching or not, of the package and of each dependency (ADR 0003,
-section 5; Cargo's rule). The lockfile is therefore the same on every host
+block, matching or not, of the package (or of every workspace member) and
+of each dependency (ADR 0003, section 5; Cargo's rule). The lockfile is therefore the same on every host
 and with or without `--target`, and a lockfile made on one host satisfies
 `--locked` for any target. The lockfile format has no field for this.
 

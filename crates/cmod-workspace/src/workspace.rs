@@ -128,6 +128,11 @@ impl WorkspaceManager {
     }
 
     /// Collect all dependencies across all members (unified).
+    ///
+    /// Each member contributes `[dependencies]` and every
+    /// `[target.*.dependencies]` block, matching or not
+    /// ([`Manifest::all_dependencies`]): the workspace's `cmod.lock` covers
+    /// every target, as a package's does.
     pub fn all_dependencies(&self) -> Result<BTreeMap<String, Dependency>, CmodError> {
         let mut all_deps: BTreeMap<String, Dependency> = BTreeMap::new();
 
@@ -140,7 +145,7 @@ impl WorkspaceManager {
 
         // Add per-member dependencies, checking for conflicts
         for member in &self.members {
-            for (name, dep) in &member.manifest.dependencies {
+            for (name, dep) in &member.manifest.all_dependencies() {
                 if let Some(existing) = all_deps.get(name) {
                     // Check for version conflicts
                     let existing_ver = existing.version_req();
@@ -884,6 +889,24 @@ root = "src/lib.cppm"
         let ws = WorkspaceManager::load(tmp.path()).unwrap();
         let all = ws.all_dependencies().unwrap();
         assert!(all.contains_key("github.com/fmtlib/fmt"));
+    }
+
+    /// A member's `[target.*.dependencies]` blocks count, matching or not:
+    /// the workspace lock covers every target.
+    #[test]
+    fn test_all_dependencies_includes_members_target_blocks() {
+        let tmp = setup_workspace();
+        std::fs::write(
+            tmp.path().join("core/cmod.toml"),
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n\
+             [target.'cfg(unix)'.dependencies]\n\"github.com/acme/unixy\" = \"^1\"\n\n\
+             [target.'cfg(windows)'.dependencies]\n\"github.com/acme/win\" = \"^1\"\n",
+        )
+        .unwrap();
+        let ws = WorkspaceManager::load(tmp.path()).unwrap();
+        let all = ws.all_dependencies().unwrap();
+        assert!(all.contains_key("github.com/acme/unixy"), "{:?}", all);
+        assert!(all.contains_key("github.com/acme/win"), "{:?}", all);
     }
 
     #[test]
