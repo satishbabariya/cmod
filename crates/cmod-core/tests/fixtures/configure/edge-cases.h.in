@@ -50,6 +50,8 @@ int prefix_off; /* #cmakedefine PREFIX_OFF */
 #cmakedefine01 T_off
 #cmakedefine T_No "@T_No@"
 #cmakedefine01 T_No
+#cmakedefine T_no "@T_no@"
+#cmakedefine01 T_no
 #cmakedefine T_N "@T_N@"
 #cmakedefine01 T_N
 #cmakedefine T_n "@T_n@"

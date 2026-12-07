@@ -50,6 +50,8 @@ int prefix_on; #define PREFIX_ON 1
 #define T_off 0
 /* #undef T_No */
 #define T_No 0
+/* #undef T_no */
+#define T_no 0
 /* #undef T_N */
 #define T_N 0
 /* #undef T_n */

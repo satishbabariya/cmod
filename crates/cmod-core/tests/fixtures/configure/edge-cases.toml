@@ -30,6 +30,7 @@ INT_TWO = 2
 T_OFF = "OFF"
 T_off = "off"
 T_No = "No"
+T_no = "no"
 T_N = "N"
 T_n = "n"
 T_Y = "Y"
