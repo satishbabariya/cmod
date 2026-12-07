@@ -69,12 +69,15 @@
 //!   would write for the same template. Like CMake, every output line ends
 //!   with a newline, including a last line that had none.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// The value of a configure variable: `NAME = true | 42 | "text"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Any other TOML value (a float, an array, a table, a date) fails to
+/// deserialize with "expected a boolean, integer or string".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum ConfigValue {
     Bool(bool),
@@ -100,6 +103,55 @@ impl ConfigValue {
             ConfigValue::Bool(b) => *b,
             ConfigValue::Int(n) => *n != 0,
             ConfigValue::Str(s) => !is_off(s),
+        }
+    }
+}
+
+/// What a configure value may be, for error messages.
+pub const CONFIG_VALUE_EXPECTED: &str = "a boolean, integer or string";
+
+impl<'de> Deserialize<'de> for ConfigValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ConfigValue;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(CONFIG_VALUE_EXPECTED)
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<ConfigValue, E> {
+                Ok(ConfigValue::Bool(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<ConfigValue, E> {
+                Ok(ConfigValue::Int(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<ConfigValue, E> {
+                i64::try_from(v)
+                    .map(ConfigValue::Int)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Unsigned(v), &self))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<ConfigValue, E> {
+                Ok(ConfigValue::Str(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<ConfigValue, E> {
+                Ok(ConfigValue::Str(v))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl ConfigValue {
+    /// The configure value a TOML value holds or, when it holds none, what
+    /// kind of value it is ("a float", "an array", ...), for an error.
+    pub fn from_toml(value: &toml::Value) -> Result<Self, &'static str> {
+        match value {
+            toml::Value::Boolean(b) => Ok(ConfigValue::Bool(*b)),
+            toml::Value::Integer(n) => Ok(ConfigValue::Int(*n)),
+            toml::Value::String(s) => Ok(ConfigValue::Str(s.clone())),
+            toml::Value::Float(_) => Err("a float"),
+            toml::Value::Array(_) => Err("an array"),
+            toml::Value::Table(_) => Err("a table"),
+            toml::Value::Datetime(_) => Err("a date-time"),
         }
     }
 }
@@ -748,7 +800,18 @@ mod tests {
                 ("D", (-1i64).into()),
             ])
         );
-        assert!(toml::from_str::<BTreeMap<String, ConfigValue>>("F = 1.5\n").is_err());
-        assert!(toml::from_str::<BTreeMap<String, ConfigValue>>("L = [1]\n").is_err());
+        for bad in [
+            "F = 1.5\n",
+            "L = [1]\n",
+            "T = { a = 1 }\n",
+            "D = 1979-05-27\n",
+        ] {
+            let err = toml::from_str::<BTreeMap<String, ConfigValue>>(bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("expected a boolean, integer or string"),
+                "{bad}: {err}"
+            );
+        }
     }
 }
