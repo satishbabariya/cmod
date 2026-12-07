@@ -80,6 +80,20 @@ github.com/acme/neon-kernels = "^1.0"
 [target.x86_64-pc-windows-msvc.dependencies]  # A literal target triple
 github.com/acme/win-shim = "^1.0"
 
+# === Conditional Build Settings (ADR 0003) ===
+# Appended to [build] when the key matches; see "Target build blocks".
+[target.'cfg(unix)'.build]
+sources = ["src/unix"]              # More source directories
+extra_flags = ["-pthread"]          # More compiler flags
+
+[target.'cfg(windows)'.build]
+sources = ["src/windows"]
+exclude = ["*_posix.cpp"]           # More exclude patterns
+
+[target.'cfg(profile = "debug")'.build]
+extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
+include_dirs = ["debug/include"]    # More include directories
+
 # === Testing Configuration ===
 [test]
 framework = "catch2"                # catch2, gtest, custom
@@ -231,6 +245,59 @@ A literal triple key matches when it names the same target as the build,
 after normalising both (`aarch64-apple-darwin` matches `arm64-apple-darwin`).
 It must look like a triple: two or more `-`-separated parts.
 
+## Target Build Blocks: `[target.*.build]`
+
+A `[target.*]` table may have a `build` block (ADR 0003, section 2). It may
+set only these four lists, each appended to the `[build]` list of the same
+name when the key matches:
+
+| Key | Appended to |
+|---|---|
+| `sources` | `[build] sources` |
+| `exclude` | `[build] exclude` |
+| `include_dirs` | `[build] include_dirs` |
+| `extra_flags` | `[build] extra_flags` |
+
+Any other key (`type`, `optimization`, `lto`, `parallel`, `incremental`,
+`distributed`) is an error when the manifest is loaded, naming the block:
+a predicate never changes what kind of artifact the package is. Platform
+and config keys (`profile`, `compiler`, `feature`) are both allowed in a
+block that has no `dependencies`.
+
+Folding rules:
+
+- Matching blocks are applied in the order of their key strings, not their
+  order in the file: `cfg(profile = "debug")` before `cfg(unix)`.
+- When `[build]` names no `sources` (meaning `src`) and a matching block
+  adds some, `src` is kept and the block's directories follow it.
+- A file is compiled when it is under a base or matching `sources`
+  directory, no base or matching `exclude` pattern matches it, and the
+  deepest `sources` directory holding it is not one that only a
+  non-matching block names. So with the example above, `src/windows/` is
+  not compiled on Linux, although the default `src` holds it.
+- The blocks of a non-matching key add nothing: no sources, excludes,
+  include directories or flags.
+- A dependency's matching `include_dirs` reach the packages that use it,
+  as its base `include_dirs` do.
+
+The context a block is evaluated in:
+
+| | Triple | Profile | Compiler | Features |
+|---|---|---|---|---|
+| `cmod build`, `test`, `run`, `compile-commands`, `plan`, `explain` | `--target`, `[toolchain] target`, or the host's | `--release` or debug | the root package's (ADR 0002) | the root's `--features` and `default` |
+| A dependency (git or path) or workspace member in that build | the build's | the build's | the build's | its own: those resolution recorded in `cmod.lock`, those its consumer's declaration lists, and its `default` unless `default_features = false`; never the root's `--features` |
+| `cmod fmt`, `lint`, `check`, `tidy`, `status`, `verify`, `graph`, `emit-cmake`, the LSP | the host's | debug | `[toolchain] compiler`, or clang | `default` |
+
+A feature counts as active with every feature it enables through
+`[features]`, transitively (`dep:` and `dep/feature` entries aside).
+`cmod build --verbose` lists the blocks that matched for the root and for
+each dependency and member. `cmod emit-cmake` writes the settings of its
+context and warns that the blocks are not translated to CMake conditions.
+
+The blocks enter no cache key themselves: what they select does, through
+the sources, flags and include directories every compile is already keyed
+on. A package without blocks keeps its keys.
+
 ## Validation Rules
 
 1. **Module name must match `[module].name`**: The `export module` declaration must match the configured module name
@@ -239,6 +306,7 @@ It must look like a triple: two or more `-`-separated parts.
 4. **Compatibility constraints must be satisfiable**: Toolchain requirements must be compatible
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
+7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs` and `extra_flags`**: any other key is an error when the manifest is loaded, naming the block.
 
 ## Migration Path
 

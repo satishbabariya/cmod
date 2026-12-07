@@ -1894,6 +1894,21 @@ pub fn discover_sources_multi(
     Ok(sources)
 }
 
+/// Discover the source files of a package rooted at `root` with the
+/// `[build]` settings `build`, as folded for the build's context
+/// (`Manifest::effective_build`): every file under a base or matching
+/// `sources` directory that no base or matching `exclude` pattern matches,
+/// less the files a non-matching block's directory holds more closely (see
+/// `Build::is_active_source`).
+pub fn discover_build_sources(
+    root: &Path,
+    build: &cmod_core::manifest::Build,
+) -> Result<Vec<PathBuf>, CmodError> {
+    let mut sources = discover_sources_multi(&build.source_dirs(root), &build.exclude)?;
+    sources.retain(|s| build.is_active_source(root, s));
+    Ok(sources)
+}
+
 /// Classify a source file as a module interface or implementation based on content.
 ///
 /// Scans the entire file for module declarations, skipping comments and

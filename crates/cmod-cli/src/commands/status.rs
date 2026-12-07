@@ -28,11 +28,12 @@ pub fn run(shell: &Shell) -> Result<(), CmodError> {
     println!("  Profile: {:?}", config.profile);
 
     // Source files
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
+    // Outside a build: the default context's settings.
+    let build = config.default_build()?;
+    let src_dirs = build.source_dirs(&config.root);
     let any_exists = src_dirs.iter().any(|d| d.exists());
     if any_exists {
-        match runner::discover_sources_multi(&src_dirs, &exclude) {
+        match runner::discover_build_sources(&config.root, &build) {
             Ok(sources) => {
                 println!("  Sources: {} files", sources.len());
                 if verbose {

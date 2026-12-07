@@ -277,8 +277,15 @@ fn validate_sources(
 
     shell.verbose("Checking", "source files...");
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
+    // Outside a build: the default context's settings.
+    let build = match config.default_build() {
+        Ok(b) => b,
+        Err(e) => {
+            errors.push(e.to_string());
+            return;
+        }
+    };
+    let src_dirs = build.source_dirs(&config.root);
     let any_exists = src_dirs.iter().any(|d| d.exists());
     if !any_exists {
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
@@ -286,7 +293,7 @@ fn validate_sources(
         return;
     }
 
-    match cmod_build::runner::discover_sources_multi(&src_dirs, &exclude) {
+    match cmod_build::runner::discover_build_sources(&config.root, &build) {
         Ok(sources) => {
             if sources.is_empty() {
                 errors.push("no C++ source files found in source directories".to_string());

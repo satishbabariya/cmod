@@ -13,12 +13,13 @@ pub fn run(apply: bool, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let config = Config::load(&cwd)?;
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
+    // Outside a build: the default context's settings.
+    let build = config.default_build()?;
+    let src_dirs = build.source_dirs(&config.root);
 
     // Try to build a module graph for accurate import analysis.
     // Fall back to text-based scanning if graph construction fails.
-    let imports = match build_import_set(&src_dirs, &exclude, &config.manifest.package.name) {
+    let imports = match build_import_set(&config.root, &build, &config.manifest.package.name) {
         Ok(imports) => {
             shell.verbose("Analysis", "using module graph for import analysis");
             imports
@@ -41,7 +42,7 @@ pub fn run(apply: bool, shell: &Shell) -> Result<(), CmodError> {
     }
 
     // Headers the package includes, to find dependencies used only that way.
-    let includes = collect_included_names(&src_dirs, &own_include_dirs(&config));
+    let includes = collect_included_names(&src_dirs, &own_include_dirs(&config, &build));
 
     // Compare against declared dependencies
     let mut unused = Vec::new();
@@ -115,11 +116,11 @@ pub fn run(apply: bool, shell: &Shell) -> Result<(), CmodError> {
 /// This is more accurate than text scanning because it uses the same
 /// classification and parsing logic as the build system.
 fn build_import_set(
-    src_dirs: &[std::path::PathBuf],
-    exclude: &[String],
+    root: &Path,
+    build: &cmod_core::manifest::Build,
     package_name: &str,
 ) -> Result<BTreeSet<String>, CmodError> {
-    let sources = runner::discover_sources_multi(src_dirs, exclude)?;
+    let sources = runner::discover_build_sources(root, build)?;
     if sources.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -312,9 +313,11 @@ fn dep_is_used(dep_dir: &Path, imports: &BTreeSet<String>, includes: &BTreeSet<S
         .iter()
         .map(|m| m.name.clone())
         .collect();
-    let sources =
-        runner::discover_sources_multi(&dep_config.src_dirs(), &dep_config.exclude_patterns())
-            .unwrap_or_default();
+    // Outside a build: the default context's settings.
+    let Ok(dep_build) = dep_config.default_build() else {
+        return true;
+    };
+    let sources = runner::discover_build_sources(&dep_config.root, &dep_build).unwrap_or_default();
     for source in &sources {
         if runner::classify_source(source).ok()
             == Some(cmod_core::types::ModuleUnitKind::InterfaceUnit)
@@ -333,13 +336,16 @@ fn dep_is_used(dep_dir: &Path, imports: &BTreeSet<String>, includes: &BTreeSet<S
     }) {
         return true;
     }
-    provides_header(&super::common::detect_include_dirs(dep_dir, &dep_config))
+    provides_header(&super::common::detect_include_dirs(dep_dir, &dep_build))
 }
 
 /// The package's own include directories (`include/`, `inc/`, `[build]
 /// include_dirs`): headers there can include dependencies' headers too.
-fn own_include_dirs(config: &Config) -> Vec<std::path::PathBuf> {
-    super::common::detect_include_dirs(&config.root, config)
+fn own_include_dirs(
+    config: &Config,
+    build: &cmod_core::manifest::Build,
+) -> Vec<std::path::PathBuf> {
+    super::common::detect_include_dirs(&config.root, build)
 }
 
 /// Every header named by an `#include` or a header-unit `import` in the

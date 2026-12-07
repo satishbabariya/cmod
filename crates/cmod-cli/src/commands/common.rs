@@ -7,10 +7,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use cmod_build::runner;
+use cmod_core::cfg::CfgContext;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, Lockfile};
-use cmod_core::manifest::Manifest;
+use cmod_core::manifest::{Build, Dependency, Manifest};
 use cmod_core::shell::Shell;
 use cmod_core::types::sanitize_package_name_for_path;
 
@@ -26,6 +27,68 @@ pub fn warn_cfg(shell: &Shell, manifest: &Manifest, manifest_path: &Path) {
     for w in warnings {
         shell.warn(format!("{}: {}", shown.display(), w));
     }
+}
+
+/// One package's view of a build: the context its `[target.*]` blocks are
+/// evaluated in and its `[build]` with the matching blocks folded in
+/// (ADR 0003).
+///
+/// The root's is made once, where the build resolves its compiler
+/// (`build::root_package`), and passed down. A dependency's has the root's
+/// triple, profile and compiler with the dependency's own features (see
+/// [`dependency_cfg_context`]).
+#[derive(Debug, Clone)]
+pub struct PackageCfg {
+    pub cfg: CfgContext,
+    pub build: Build,
+}
+
+/// `manifest`'s `[build]` folded for `cfg` (`Manifest::effective_build`).
+/// Under `--verbose`, lists the `[target.*.build]` blocks that matched.
+pub fn package_build(
+    manifest: &Manifest,
+    cfg: &CfgContext,
+    shell: &Shell,
+) -> Result<Build, CmodError> {
+    for key in manifest.matched_build_blocks(cfg)? {
+        shell.verbose(
+            "Matched",
+            format!("[target.'{}'.build] for {}", key, manifest.package.name),
+        );
+    }
+    manifest.effective_build(cfg)
+}
+
+/// The context a dependency's `[target.*]` blocks are evaluated in: the
+/// consuming build's triple, profile and compiler (`cfg`), with the
+/// dependency's own active features. Those are the features resolution
+/// recorded for it in `lockfile`, the ones `consumer`'s declaration of it
+/// asks for, and its `default` features unless that declaration sets
+/// `default_features = false`, each with the features they enable. The
+/// consumer's `--features` are never among them.
+pub fn dependency_cfg_context(
+    cfg: &CfgContext,
+    consumer: &Manifest,
+    lockfile: Option<&Lockfile>,
+    dep_name: &str,
+    dep_manifest: &Manifest,
+) -> CfgContext {
+    let mut requested: Vec<String> = lockfile
+        .and_then(|l| l.find_package(dep_name))
+        .map(|pkg| pkg.features.clone())
+        .unwrap_or_default();
+    let declared = consumer.dependencies.get(dep_name).or_else(|| {
+        consumer
+            .target
+            .values()
+            .find_map(|t| t.dependencies.get(dep_name))
+    });
+    let mut defaults = true;
+    if let Some(Dependency::Detailed(d)) = declared {
+        requested.extend(d.features.iter().cloned());
+        defaults = d.default_features;
+    }
+    cfg.with_features(dep_manifest.activated_features(&requested, defaults))
 }
 
 /// Collected artifacts from a built dependency.
@@ -432,9 +495,11 @@ pub fn topo_sort_packages(packages: &[LockedPackage]) -> Vec<&LockedPackage> {
 
 /// Auto-detect conventional include directories for a dependency.
 ///
-/// Checks for `include/`, `inc/`, and declared `[build].include_dirs`.
+/// Checks for `include/`, `inc/`, and the `include_dirs` of `build`, the
+/// dependency's `[build]` folded for the build (see [`PackageCfg`]): a
+/// matching block's include directories reach its consumers too.
 /// Returns absolute paths.
-pub fn detect_include_dirs(dep_dir: &Path, config: &Config) -> Vec<PathBuf> {
+pub fn detect_include_dirs(dep_dir: &Path, build: &Build) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
     // Check for conventional include/ directory
@@ -449,13 +514,11 @@ pub fn detect_include_dirs(dep_dir: &Path, config: &Config) -> Vec<PathBuf> {
         dirs.push(inc_dir);
     }
 
-    // Add declared include_dirs from the dep's manifest [build] section
-    if let Some(ref build) = config.manifest.build {
-        for dir in &build.include_dirs {
-            let abs = dep_dir.join(dir);
-            if abs.is_dir() && !dirs.contains(&abs) {
-                dirs.push(abs);
-            }
+    // Add declared include_dirs from the dep's folded [build] section
+    for dir in &build.include_dirs {
+        let abs = dep_dir.join(dir);
+        if abs.is_dir() && !dirs.contains(&abs) {
+            dirs.push(abs);
         }
     }
 
@@ -467,16 +530,21 @@ pub fn detect_include_dirs(dep_dir: &Path, config: &Config) -> Vec<PathBuf> {
 /// Walks `[dependencies]` entries with `path = "..."`, loads their config,
 /// and collects BMIs, static archives, and include dirs. Dependencies are built
 /// with the root's compiler, so `bmi_ext` is the root backend's extension.
+/// Each dependency's `[target.*.build]` blocks are evaluated as the build
+/// evaluates them: in `root`'s context with the dependency's own features
+/// (from `lockfile`, when there is one).
 ///
 /// A dependency without a `cmod.toml` is skipped; one whose `cmod.toml` does
 /// not load is an error, so its artifacts are never dropped silently.
 pub fn collect_path_dep_artifacts(
     config: &Config,
+    root: &PackageCfg,
+    lockfile: Option<&Lockfile>,
     bmi_ext: &str,
 ) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
 
-    for dep in config.manifest.dependencies.values() {
+    for (dep_name, dep) in &config.manifest.dependencies {
         let dep_path = match dep.path() {
             Some(p) => config.root.join(p),
             None => continue,
@@ -488,16 +556,23 @@ pub fn collect_path_dep_artifacts(
 
         let mut dep_config = Config::load(&dep_path)?;
         dep_config.profile = config.profile;
+        let dep_cfg = dependency_cfg_context(
+            &root.cfg,
+            &config.manifest,
+            lockfile,
+            dep_name,
+            &dep_config.manifest,
+        );
+        let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
         // Include directories
-        let inc_dirs = detect_include_dirs(&dep_path, &dep_config);
+        let inc_dirs = detect_include_dirs(&dep_path, &dep_build);
         result.include_dirs.extend(inc_dirs);
 
         // PCM files
         let dep_build_dir = dep_config.build_dir();
         let dep_sources =
-            runner::discover_sources_multi(&dep_config.src_dirs(), &dep_config.exclude_patterns())
-                .unwrap_or_default();
+            runner::discover_build_sources(&dep_config.root, &dep_build).unwrap_or_default();
         result.pcms.extend(collect_module_bmis(
             &dep_build_dir.join("pcm"),
             &dep_sources,
@@ -517,11 +592,13 @@ pub fn collect_path_dep_artifacts(
 /// This is useful for commands like `compile-commands` and `test` that need to
 /// reference dependency artifacts without building them.
 ///
-/// `bmi_ext` is the root backend's BMI extension, as for
+/// `bmi_ext` is the root backend's BMI extension, and each dependency's
+/// blocks are evaluated in `root`'s context with its own features, as for
 /// [`collect_path_dep_artifacts`]. As there, a dependency whose `cmod.toml`
 /// does not load is an error.
 pub fn collect_dep_artifacts(
     config: &Config,
+    root: &PackageCfg,
     lockfile: &Lockfile,
     bmi_ext: &str,
 ) -> Result<DepArtifacts, CmodError> {
@@ -544,16 +621,23 @@ pub fn collect_dep_artifacts(
         // Load dep config to determine build dir and include dirs
         let mut dep_config = Config::load(&dep_dir)?;
         dep_config.profile = config.profile;
+        let dep_cfg = dependency_cfg_context(
+            &root.cfg,
+            &config.manifest,
+            Some(lockfile),
+            &pkg.name,
+            &dep_config.manifest,
+        );
+        let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
         // Collect include directories
-        let inc_dirs = detect_include_dirs(&dep_dir, &dep_config);
+        let inc_dirs = detect_include_dirs(&dep_dir, &dep_build);
         result.include_dirs.extend(inc_dirs);
 
         // Collect PCM files from the dep's build directory
         let dep_build_dir = dep_config.build_dir();
         let dep_sources =
-            runner::discover_sources_multi(&dep_config.src_dirs(), &dep_config.exclude_patterns())
-                .unwrap_or_default();
+            runner::discover_build_sources(&dep_config.root, &dep_build).unwrap_or_default();
         result.pcms.extend(collect_module_bmis(
             &dep_build_dir.join("pcm"),
             &dep_sources,
@@ -768,6 +852,14 @@ mod tests {
         );
     }
 
+    /// The root package in the default context.
+    fn default_pkg(config: &Config) -> PackageCfg {
+        PackageCfg {
+            cfg: config.manifest.default_cfg_context(),
+            build: config.default_build().unwrap(),
+        }
+    }
+
     /// A root package with a path dependency `dep` whose build left one BMI,
     /// `build/debug/pcm/dep_core.<ext>`, for module `dep.core`.
     fn root_with_built_path_dep(ext: &str) -> (TempDir, Config) {
@@ -798,7 +890,8 @@ mod tests {
     #[test]
     fn path_dep_bmis_use_the_backend_extension() {
         let (tmp, config) = root_with_built_path_dep("gcm");
-        let artifacts = collect_path_dep_artifacts(&config, "gcm").unwrap();
+        let artifacts =
+            collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm").unwrap();
         assert_eq!(
             artifacts.pcms.get("dep.core"),
             Some(&tmp.path().join("app/../dep/build/debug/pcm/dep_core.gcm")),
@@ -808,7 +901,8 @@ mod tests {
     #[test]
     fn path_dep_bmis_ignore_other_extensions() {
         let (_tmp, config) = root_with_built_path_dep("pcm");
-        let artifacts = collect_path_dep_artifacts(&config, "gcm").unwrap();
+        let artifacts =
+            collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm").unwrap();
         assert!(artifacts.pcms.is_empty(), "{:?}", artifacts.pcms);
     }
 
@@ -823,7 +917,7 @@ mod tests {
         text.push_str("x = { path = \"../x\" }\n");
         std::fs::write(&manifest, text).unwrap();
 
-        let err = collect_path_dep_artifacts(&config, "gcm")
+        let err = collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm")
             .unwrap_err()
             .to_string();
         assert!(err.contains("taget_os"), "{}", err);

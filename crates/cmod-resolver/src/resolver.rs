@@ -1366,6 +1366,7 @@ mod tests {
             "cfg(target_os = \"linux\")".to_string(),
             cmod_core::manifest::TargetSpec {
                 dependencies: linux_deps,
+                ..Default::default()
             },
         );
 
