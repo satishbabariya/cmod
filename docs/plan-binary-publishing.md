@@ -17,8 +17,8 @@ All extensions use **auto-download**: on first activation (or version mismatch),
 
 | Target Triple | OS | Arch | Runner | Notes |
 |---|---|---|---|---|
-| `x86_64-unknown-linux-gnu` | Linux | x64 | `ubuntu-latest` | Existing |
-| `aarch64-unknown-linux-gnu` | Linux | ARM64 | `ubuntu-latest` | Existing, cross-compiled |
+| `x86_64-unknown-linux-gnu` | Linux | x64 | `ubuntu-24.04` | Existing |
+| `aarch64-unknown-linux-gnu` | Linux | ARM64 | `ubuntu-24.04` | Existing, cross-compiled |
 | `x86_64-unknown-linux-musl` | Linux | x64 | `ubuntu-latest` | **New**, static binary |
 | `x86_64-apple-darwin` | macOS | x64 | `macos-13` | Existing |
 | `aarch64-apple-darwin` | macOS | ARM64 | `macos-14` | Existing |
