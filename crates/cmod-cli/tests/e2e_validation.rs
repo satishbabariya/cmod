@@ -3275,6 +3275,51 @@ fn test_e2e_check_reads_every_platforms_sources() {
     assert!(!err.contains("local.chk.plat"), "{}", err);
 }
 
+/// `cmod check` reports a host file importing a module that only another
+/// platform's sources define: the host's build would not find it. A file of
+/// that other platform may still import it.
+#[test]
+fn test_e2e_check_reports_import_of_another_platforms_module() {
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "chk");
+    let mut manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    manifest.push_str("\n[target.'cfg(all(unix, windows))'.build]\nsources = [\"win\"]\n");
+    fs::write(tmp.path().join("cmod.toml"), manifest).unwrap();
+    fs::create_dir_all(tmp.path().join("win")).unwrap();
+    fs::write(
+        tmp.path().join("win/w.cppm"),
+        "export module app.win;\nexport int winv() { return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("win/user.cpp"),
+        "import app.win;\nint use_win() { return winv(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/host.cpp"),
+        "import app.win;\nint host() { return winv(); }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod(tmp.path(), &["check"]);
+    let err = stderr(&output);
+    assert!(output.status.success(), "{}", err);
+    assert!(
+        err.contains(
+            "import 'app.win' in src/host.cpp names a module only another target's sources define"
+        ),
+        "{}",
+        err
+    );
+    assert!(!err.contains("win/user.cpp"), "{}", err);
+    assert!(
+        !err.contains("import 'app.win' does not match any declared dependency"),
+        "{}",
+        err
+    );
+}
+
 // ─── Group 29: Rebuild Correctness ──────────────────────────────────────────
 //
 // Each of these failed on v0.1.0-alpha.6: the build succeeded and linked a

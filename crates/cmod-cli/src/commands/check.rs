@@ -247,18 +247,46 @@ fn validate_module_graph(
         ),
     );
 
-    // Validate graph: cycles, duplicate interfaces, imports
-    // Filter imports to known modules first (same as build does)
-    let known_modules = graph.module_names();
+    // Imports are classified per scope. A file of the host's default build
+    // sees only the modules that build's files define: a module it imports
+    // that only another platform's files define is not found when building
+    // here, so it is reported. A file only another platform builds is
+    // checked against every platform's modules, as its block's files are not
+    // told apart from other blocks' files here.
+    let default_sources: std::collections::BTreeSet<_> = default_sources.into_iter().collect();
+    let all_modules = graph.module_names();
+    let default_modules: std::collections::BTreeSet<String> = graph
+        .nodes
+        .values()
+        .filter(|node| default_sources.contains(&node.source))
+        .map(|node| node.name.clone())
+        .collect();
 
     // Collect external imports (those NOT in the graph) for dep validation
     let mut external_imports = std::collections::BTreeSet::new();
+    let mut other_target_imports = std::collections::BTreeSet::new();
     for node in graph.nodes.values() {
+        let in_default_build = default_sources.contains(&node.source);
         for import in &node.imports {
-            if !known_modules.contains(import) {
+            if !all_modules.contains(import) {
                 external_imports.insert(import.clone());
+            } else if in_default_build && !default_modules.contains(import) {
+                let file = node
+                    .source
+                    .strip_prefix(&config.root)
+                    .unwrap_or(&node.source)
+                    .display()
+                    .to_string();
+                other_target_imports.insert((import.clone(), file));
             }
         }
+    }
+    for (import, file) in &other_target_imports {
+        warnings.push(format!(
+            "import '{}' in {} names a module only another target's sources define; \
+             building for this host will not find it",
+            import, file
+        ));
     }
 
     // Warn about external imports that don't match any declared dependency:
@@ -307,7 +335,7 @@ fn validate_module_graph(
     graph
         .nodes
         .retain(|_, node| default_sources.contains(&node.source));
-    let known_modules = graph.module_names();
+    let known_modules = default_modules;
 
     // Filter imports for validation (only internal)
     for node in graph.nodes.values_mut() {
