@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cmod_build::runner;
 use cmod_core::cfg::CfgContext;
@@ -30,17 +31,58 @@ pub fn warn_cfg(shell: &Shell, manifest: &Manifest, manifest_path: &Path) {
 }
 
 /// One package's view of a build: the context its `[target.*]` blocks are
-/// evaluated in and its `[build]` with the matching blocks folded in
-/// (ADR 0003).
+/// evaluated in, its `[build]` with the matching blocks folded in
+/// (ADR 0003), and what the build as a whole uses: its packages and their
+/// features.
 ///
 /// The root's is made once, where the build resolves its compiler
-/// (`build::root_package`), and passed down. A dependency's has the root's
+/// ([`PackageCfg::root`]), and passed down. A dependency's has the root's
 /// triple, profile and compiler with the dependency's own features (see
-/// [`dependency_cfg_context`]).
+/// [`dependency_cfg_context`]) and shares the root's [`BuildPackages`] and
+/// [`FeaturePlan`]: neither is worked out again per member or dependency.
 #[derive(Debug, Clone)]
 pub struct PackageCfg {
     pub cfg: CfgContext,
     pub build: Build,
+    pub packages: Arc<BuildPackages>,
+    pub features: Arc<FeaturePlan>,
+}
+
+impl PackageCfg {
+    /// The root package of `config` in `cfg`: its `[build]` folded for
+    /// `cfg`, the packages the build uses (one walk, see
+    /// [`BuildPackages::new`], asking `checkout` for the git packages it
+    /// reaches) and their features, worked out from `cfg`'s over those
+    /// packages (see [`FeaturePlan::new`]).
+    pub fn root(
+        config: &Config,
+        cfg: CfgContext,
+        lockfile: Option<&Lockfile>,
+        checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+        shell: &Shell,
+    ) -> Result<Self, CmodError> {
+        let build = package_build(&config.manifest, &cfg, shell)?;
+        let packages = BuildPackages::new(config, &cfg, lockfile, checkout)?;
+        let features = FeaturePlan::new(config, &cfg, &packages)?;
+        Ok(PackageCfg {
+            cfg,
+            build,
+            packages: Arc::new(packages),
+            features: Arc::new(features),
+        })
+    }
+
+    /// The context the workspace member in `dir` is evaluated in: this
+    /// (the workspace root's) context with the member's features from the
+    /// plan, which are its defaults plus what the members depending on it
+    /// ask for.
+    pub fn member_cfg(&self, dir: &Path, manifest: &Manifest) -> CfgContext {
+        self.cfg.with_features(
+            self.features
+                .features_of(dir, &manifest.package.name, manifest)
+                .unwrap_or_else(|| manifest.activated_features(&[], true)),
+        )
+    }
 }
 
 /// `manifest`'s `[build]` folded for `cfg` (`Manifest::effective_build`).
@@ -61,34 +103,258 @@ pub fn package_build(
 
 /// The context a dependency's `[target.*]` blocks are evaluated in: the
 /// consuming build's triple, profile and compiler (`cfg`), with the
-/// dependency's own active features. Those are the features resolution
-/// recorded for it in `lockfile`, the ones `consumer`'s declaration of it
-/// asks for, and its `default` features unless that declaration sets
-/// `default_features = false`, each with the features they enable. The
+/// dependency's own active features from the build's `plan`. The
 /// consumer's `--features` are never among them.
+///
+/// A dependency the plan did not reach (its manifest was not on disk when
+/// the plan was made) gets what `consumer_manifest`'s declaration of it in
+/// `cfg` asks for, and its defaults unless that declaration sets
+/// `default_features = false`.
 pub fn dependency_cfg_context(
     cfg: &CfgContext,
-    consumer: &Manifest,
-    lockfile: Option<&Lockfile>,
+    plan: &FeaturePlan,
+    consumer_manifest: &Manifest,
     dep_name: &str,
+    dep_dir: &Path,
     dep_manifest: &Manifest,
 ) -> CfgContext {
-    let mut requested: Vec<String> = lockfile
-        .and_then(|l| l.find_package(dep_name))
-        .map(|pkg| pkg.features.clone())
-        .unwrap_or_default();
-    let declared = consumer.dependencies.get(dep_name).or_else(|| {
-        consumer
-            .target
-            .values()
-            .find_map(|t| t.dependencies.get(dep_name))
-    });
-    let mut defaults = true;
-    if let Some(Dependency::Detailed(d)) = declared {
-        requested.extend(d.features.iter().cloned());
-        defaults = d.default_features;
+    let features = plan
+        .features_of(dep_dir, dep_name, dep_manifest)
+        .unwrap_or_else(
+            || match consumer_manifest.dependencies_for(cfg).get(dep_name) {
+                Some(Dependency::Detailed(d)) => {
+                    dep_manifest.activated_features(&d.features, d.default_features)
+                }
+                _ => dep_manifest.activated_features(&[], true),
+            },
+        );
+    cfg.with_features(features)
+}
+
+/// The features each package a build uses is built with (ADR 0003),
+/// worked out once per build from the root's active features. They are
+/// never read from `cmod.lock`, which holds the features of whichever
+/// `cmod resolve` wrote it, not those of this build.
+///
+/// A dependency gets the features every declaration of it in the build's
+/// context asks for (`features = [...]`, in `[dependencies]` and in the
+/// matching `[target.*.dependencies]` blocks), those its consumers' active
+/// features enable through `dep/feature` entries, and its `default`
+/// features unless every declaration sets `default_features = false`;
+/// each of those then enables features further down, as far as the graph
+/// goes. A workspace member is also built on its own, so it keeps its
+/// defaults and adds what the members that depend on it ask for.
+///
+/// The plan covers the packages of the build's one walk
+/// ([`BuildPackages`]) and reads their manifests from it: it fetches
+/// nothing and never reaches a package only another target uses. Path
+/// dependencies and members are keyed by directory, so a path dependency
+/// and the workspace member it points at are one package; git
+/// dependencies by name, as `cmod.lock` holds one package per name,
+/// wherever it is checked out.
+#[derive(Debug, Default)]
+pub struct FeaturePlan {
+    requests: HashMap<PlanKey, FeatureRequest>,
+    /// The canonical checkout directory of each git package the plan
+    /// reached, so a reader that knows a package by its directory alone
+    /// (`cmod emit-cmake`) finds it too.
+    checkouts: HashMap<PathBuf, PlanKey>,
+}
+
+/// How the plan names a package: by its directory (path dependencies and
+/// workspace members) or by its locked name (git dependencies).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PlanKey {
+    Dir(PathBuf),
+    Locked(String),
+}
+
+/// What a package's consumers ask of it.
+#[derive(Debug, Clone, Default)]
+struct FeatureRequest {
+    features: BTreeSet<String>,
+    default_features: bool,
+}
+
+impl FeatureRequest {
+    /// Add `other` to this request; whether that changed it.
+    fn merge(&mut self, other: &FeatureRequest) -> bool {
+        let before = (self.features.len(), self.default_features);
+        self.features.extend(other.features.iter().cloned());
+        self.default_features |= other.default_features;
+        before != (self.features.len(), self.default_features)
     }
-    cfg.with_features(dep_manifest.activated_features(&requested, defaults))
+}
+
+impl FeaturePlan {
+    /// The plan for a build of `config` in `cfg`, over `packages`: `cfg`'s
+    /// features are the root's active ones and its triple selects
+    /// `[target.*.dependencies]`, as it did for the walk. A path
+    /// dependency's manifest that exists but does not load is an error.
+    pub fn new(
+        config: &Config,
+        cfg: &CfgContext,
+        packages: &BuildPackages,
+    ) -> Result<Self, CmodError> {
+        let mut plan = FeaturePlan::default();
+        let mut manifests: HashMap<PlanKey, (Manifest, PathBuf)> = HashMap::new();
+        let mut todo: Vec<PlanKey> = Vec::new();
+
+        let root_active = cfg.features().cloned().unwrap_or_default();
+        plan.request(
+            &config.manifest,
+            &config.root,
+            &root_active,
+            cfg,
+            packages,
+            &mut manifests,
+            &mut todo,
+        )?;
+
+        if config.manifest.is_workspace() {
+            let root_dir = canonical(&config.root);
+            let ws = cmod_workspace::WorkspaceManager::load(&config.root)?;
+            for member in ws.members {
+                let dir = canonical(&member.path);
+                if dir == root_dir {
+                    continue;
+                }
+                let key = PlanKey::Dir(dir);
+                plan.requests
+                    .entry(key.clone())
+                    .or_default()
+                    .merge(&FeatureRequest {
+                        features: BTreeSet::new(),
+                        default_features: true,
+                    });
+                manifests
+                    .entry(key.clone())
+                    .or_insert((member.manifest, member.path));
+                todo.push(key);
+            }
+        }
+
+        while let Some(key) = todo.pop() {
+            let Some((manifest, dir)) = manifests.get(&key).cloned() else {
+                continue;
+            };
+            let request = plan.requests.get(&key).cloned().unwrap_or_default();
+            let requested: Vec<String> = request.features.into_iter().collect();
+            let active = manifest.activated_features(&requested, request.default_features);
+            plan.request(
+                &manifest,
+                &dir,
+                &active,
+                cfg,
+                packages,
+                &mut manifests,
+                &mut todo,
+            )?;
+        }
+        Ok(plan)
+    }
+
+    /// The active features of the package `name` in `dir` (whose manifest
+    /// is `manifest`), or `None` when the plan did not reach it. A git
+    /// package is found by its locked name or by the checkout the build's
+    /// walk found it in.
+    pub fn features_of(
+        &self,
+        dir: &Path,
+        name: &str,
+        manifest: &Manifest,
+    ) -> Option<BTreeSet<String>> {
+        let dir = canonical(dir);
+        self.requests
+            .get(&PlanKey::Dir(dir.clone()))
+            .or_else(|| self.requests.get(self.checkouts.get(&dir)?))
+            .or_else(|| self.requests.get(&PlanKey::Locked(name.to_string())))
+            .map(|request| {
+                let requested: Vec<String> = request.features.iter().cloned().collect();
+                manifest.activated_features(&requested, request.default_features)
+            })
+    }
+
+    /// Record what `manifest` (the package in `dir`, with `active`
+    /// features) asks of each dependency it has in `cfg`, and queue every
+    /// dependency whose request that changed. A git dependency is found
+    /// where the build's walk found it, and only there.
+    #[allow(clippy::too_many_arguments)]
+    fn request(
+        &mut self,
+        manifest: &Manifest,
+        dir: &Path,
+        active: &BTreeSet<String>,
+        cfg: &CfgContext,
+        packages: &BuildPackages,
+        manifests: &mut HashMap<PlanKey, (Manifest, PathBuf)>,
+        todo: &mut Vec<PlanKey>,
+    ) -> Result<(), CmodError> {
+        let deps = manifest.dependencies_for(cfg);
+        let mut requests: BTreeMap<&str, FeatureRequest> = BTreeMap::new();
+        for (name, dep) in &deps {
+            let request = requests.entry(name.as_str()).or_default();
+            match dep {
+                Dependency::Detailed(d) => {
+                    request.features.extend(d.features.iter().cloned());
+                    request.default_features = d.default_features;
+                }
+                Dependency::Simple(_) => request.default_features = true,
+            }
+        }
+        for feature in active {
+            for entry in manifest.features.get(feature).into_iter().flatten() {
+                // The last `/`: a git dependency's name has slashes of its
+                // own (`github.com/acme/lib/fast`), a feature name none.
+                if let Some((dep, dep_feature)) = entry.rsplit_once('/') {
+                    if let Some(request) = requests.get_mut(dep.trim_end_matches('?')) {
+                        request.features.insert(dep_feature.to_string());
+                    }
+                }
+            }
+        }
+
+        for (name, request) in requests {
+            let (key, dep_dir) = match deps[name].path() {
+                Some(path) => {
+                    let dep_dir = dir.join(path);
+                    (PlanKey::Dir(canonical(&dep_dir)), dep_dir)
+                }
+                None => match packages.checkout_of(name) {
+                    Some(dep_dir) => (PlanKey::Locked(name.to_string()), dep_dir.to_path_buf()),
+                    None => continue,
+                },
+            };
+            if !manifests.contains_key(&key) {
+                let Some(dep_manifest) = packages.manifest(&dep_dir)? else {
+                    continue;
+                };
+                if matches!(key, PlanKey::Locked(_)) {
+                    self.checkouts.insert(canonical(&dep_dir), key.clone());
+                }
+                manifests.insert(key.clone(), (dep_manifest, dep_dir));
+            }
+            let changed = match self.requests.entry(key.clone()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(request);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().merge(&request)
+                }
+            };
+            if changed {
+                todo.push(key);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `path` with symlinks and `..` resolved, or as given when it does not
+/// exist.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Collected artifacts from a built dependency.
@@ -451,13 +717,6 @@ fn not_fetched_offline(pkg: &LockedPackage) -> CmodError {
     }
 }
 
-/// The `cfg` context that selects the dependencies of a build for
-/// `config`: its target triple alone ([`CfgContext::platform`]), since a
-/// dependency block may only use platform keys.
-pub fn deps_cfg(config: &Config) -> CfgContext {
-    CfgContext::platform(&super::build::build_triple(config))
-}
-
 /// The manifests a build of `config` starts from, with their directories:
 /// the package, or for a workspace the root and every member.
 fn build_roots(config: &Config) -> Result<Vec<(Manifest, PathBuf)>, CmodError> {
@@ -474,150 +733,242 @@ fn build_roots(config: &Config) -> Result<Vec<(Manifest, PathBuf)>, CmodError> {
     Ok(roots)
 }
 
-/// The locked packages a build in `ctx` leaves out: those it reaches only
-/// through `[target.*.dependencies]` blocks that do not match.
-///
-/// `cmod.lock` covers every target (the resolver locks `[dependencies]` and
-/// every target block), so the build picks its own packages. Starting from
-/// `roots` (each manifest with its directory), it follows the dependencies
-/// each manifest has in `ctx` ([`Manifest::dependencies_for`]), reading the
-/// manifest of each package it reaches: a path dependency from its
-/// directory, a git one from `checkout` (which may fetch it). A package
-/// whose manifest cannot be read keeps every dependency the lockfile lists
-/// for it. The packages left out are those reachable, through the
-/// lockfile's `deps`, from a dependency of a non-matching block, and not
-/// reached by the walk.
-///
-/// Every other locked package stays, including any the walk never sees, so
-/// a manifest without target dependencies builds exactly what it did
-/// before, and nothing left out is ever fetched.
-pub fn inactive_lock_packages(
-    roots: &[(Manifest, PathBuf)],
-    lockfile: &Lockfile,
-    ctx: &CfgContext,
-    mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
-) -> Result<BTreeSet<String>, CmodError> {
-    let mut active = BTreeSet::new();
-    let mut queue: Vec<(String, Option<PathBuf>)> = Vec::new();
-    let mut seeds: Vec<String> = Vec::new();
+/// What one walk of a build's dependency graph found (see
+/// [`DependencyWalk::new`]).
+#[derive(Debug, Default)]
+struct DependencyWalk {
+    /// The dependency names the walk reached: those the build uses.
+    active: BTreeSet<String>,
+    /// Names a manifest the walk read declares only in `[target.*]` blocks
+    /// that do not match.
+    seeds: BTreeSet<String>,
+    /// Every manifest the walk read, the roots' included, by canonical
+    /// directory: the [`FeaturePlan`] reads them from here.
+    manifests: HashMap<PathBuf, Manifest>,
+}
 
-    let follow = |manifest: &Manifest,
-                  dir: &Path,
-                  queue: &mut Vec<(String, Option<PathBuf>)>,
-                  seeds: &mut Vec<String>| {
-        let used = manifest.dependencies_for(ctx);
-        for name in manifest.all_dependencies().keys() {
-            if !used.contains_key(name) {
-                seeds.push(name.clone());
+impl DependencyWalk {
+    /// Walk the dependencies a build in `ctx` uses.
+    ///
+    /// `cmod.lock` covers every target (the resolver locks `[dependencies]`
+    /// and every target block), so the build picks its own packages.
+    /// Starting from `roots` (each manifest with its directory), it follows
+    /// the dependencies each manifest has in `ctx`
+    /// ([`Manifest::dependencies_for`]), reading the manifest of each
+    /// package it reaches: a path dependency from its directory, a git one
+    /// from `checkout` (which may fetch it). `checkout` is only ever asked
+    /// about a package the walk reached, so a package only another target
+    /// uses is never fetched. A package whose manifest cannot be read keeps
+    /// every dependency the lockfile lists for it.
+    fn new(
+        roots: &[(Manifest, PathBuf)],
+        lockfile: Option<&Lockfile>,
+        ctx: &CfgContext,
+        mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+    ) -> Result<Self, CmodError> {
+        let mut walk = DependencyWalk::default();
+        let mut queue: Vec<(String, Option<PathBuf>)> = Vec::new();
+
+        let follow = |manifest: &Manifest,
+                      dir: &Path,
+                      queue: &mut Vec<(String, Option<PathBuf>)>,
+                      seeds: &mut BTreeSet<String>| {
+            let used = manifest.dependencies_for(ctx);
+            for name in manifest.all_dependencies().keys() {
+                if !used.contains_key(name) {
+                    seeds.insert(name.clone());
+                }
             }
-        }
-        // Reversed so the walk pops them in key order.
-        for (name, dep) in used.into_iter().rev() {
-            queue.push((name, dep.path().map(|p| dir.join(p))));
-        }
-    };
-
-    for (manifest, dir) in roots {
-        follow(manifest, dir, &mut queue, &mut seeds);
-    }
-
-    while let Some((name, path_dir)) = queue.pop() {
-        if !active.insert(name.clone()) {
-            continue;
-        }
-        let pkg = lockfile.find_package(&name);
-        let dir = match (path_dir, pkg) {
-            (Some(dir), _) => Some(dir),
-            (None, Some(pkg)) if is_fetched(pkg) => checkout(pkg)?,
-            (None, _) => None,
+            // Reversed so the walk pops them in key order.
+            for (name, dep) in used.into_iter().rev() {
+                queue.push((name, dep.path().map(|p| dir.join(p))));
+            }
         };
-        match dir.filter(|d| d.join("cmod.toml").is_file()) {
-            Some(dir) => {
-                let manifest = Manifest::load(&dir.join("cmod.toml"))?;
-                follow(&manifest, &dir, &mut queue, &mut seeds);
+
+        for (manifest, dir) in roots {
+            follow(manifest, dir, &mut queue, &mut walk.seeds);
+            walk.manifests.insert(canonical(dir), manifest.clone());
+        }
+
+        while let Some((name, path_dir)) = queue.pop() {
+            if !walk.active.insert(name.clone()) {
+                continue;
             }
-            // Without its manifest, every locked dependency counts.
-            None => {
-                if let Some(pkg) = pkg {
-                    for dep in pkg.deps.iter().rev() {
-                        queue.push((dep.clone(), None));
+            let pkg = lockfile.and_then(|lock| lock.find_package(&name));
+            let dir = match (path_dir, pkg) {
+                (Some(dir), _) => Some(dir),
+                (None, Some(pkg)) if is_fetched(pkg) => checkout(pkg)?,
+                (None, _) => None,
+            };
+            match dir.filter(|d| d.join("cmod.toml").is_file()) {
+                Some(dir) => {
+                    let key = canonical(&dir);
+                    let manifest = match walk.manifests.get(&key) {
+                        Some(manifest) => manifest.clone(),
+                        None => Manifest::load(&dir.join("cmod.toml"))?,
+                    };
+                    follow(&manifest, &dir, &mut queue, &mut walk.seeds);
+                    walk.manifests.insert(key, manifest);
+                }
+                // Without its manifest, every locked dependency counts.
+                None => {
+                    if let Some(pkg) = pkg {
+                        for dep in pkg.deps.iter().rev() {
+                            queue.push((dep.clone(), None));
+                        }
                     }
                 }
             }
         }
+        Ok(walk)
     }
 
-    // What the non-matching blocks pull in, through the lockfile alone:
-    // nothing of it is fetched.
-    let mut inactive = BTreeSet::new();
-    while let Some(name) = seeds.pop() {
-        let Some(pkg) = lockfile.find_package(&name) else {
-            continue;
-        };
-        if active.contains(&name) || !inactive.insert(name) {
-            continue;
+    /// The packages of `lockfile` the build leaves out: those reachable,
+    /// through the lockfile's `deps`, from a dependency of a non-matching
+    /// block, and not reached by the walk. Nothing is read or fetched, so
+    /// this holds for any lockfile the build meets (a path dependency's own
+    /// too), not only the one the walk followed.
+    ///
+    /// Every other locked package stays, including any the walk never
+    /// sees, so a manifest without target dependencies builds exactly what
+    /// it did before.
+    fn inactive(&self, lockfile: &Lockfile) -> BTreeSet<String> {
+        let mut inactive = BTreeSet::new();
+        let mut todo: Vec<String> = self.seeds.iter().cloned().collect();
+        while let Some(name) = todo.pop() {
+            let Some(pkg) = lockfile.find_package(&name) else {
+                continue;
+            };
+            if self.active.contains(&name) || !inactive.insert(name) {
+                continue;
+            }
+            todo.extend(pkg.deps.iter().cloned());
         }
-        seeds.extend(pkg.deps.iter().cloned());
+        inactive
     }
-    Ok(inactive)
 }
 
-/// The locked packages a build uses ([`packages_for_build`]), with the
-/// directories `checkout` found for them while they were picked.
-pub struct BuildPackages<'a> {
-    /// The packages, dependencies first.
-    pub packages: Vec<&'a LockedPackage>,
+/// The locked packages a build in `ctx` leaves out: those it reaches only
+/// through `[target.*.dependencies]` blocks that do not match (see
+/// [`DependencyWalk::new`] and [`DependencyWalk::inactive`]).
+#[cfg(test)]
+fn inactive_lock_packages(
+    roots: &[(Manifest, PathBuf)],
+    lockfile: &Lockfile,
+    ctx: &CfgContext,
+    checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+) -> Result<BTreeSet<String>, CmodError> {
+    Ok(DependencyWalk::new(roots, Some(lockfile), ctx, checkout)?.inactive(lockfile))
+}
+
+/// The packages a build uses, worked out once per build by one walk of its
+/// dependency graph ([`BuildPackages::new`]), and the directories that
+/// walk found for them.
+///
+/// Every command that builds or describes a build (`cmod build`, `test`,
+/// `run`, `plan`, `compile-commands`) picks its packages here, and the
+/// build's [`FeaturePlan`] is worked out over the same packages, from the
+/// manifests the walk read.
+#[derive(Debug, Default)]
+pub struct BuildPackages {
+    /// The directory of the package the walk started from.
+    root: PathBuf,
+    walk: DependencyWalk,
     /// What `checkout` returned, for each package it was asked about.
     checkouts: HashMap<String, Option<PathBuf>>,
 }
 
-impl BuildPackages<'_> {
-    /// `pkg`'s directory: the one `checkout` found while the packages were
-    /// picked, so it is not looked for (and a vendored copy not verified)
-    /// twice, or `find`'s for a package the pick did not ask about.
+impl BuildPackages {
+    /// Walk the dependencies of a build of `config` in `cfg` (only its
+    /// triple matters: dependency blocks may only use platform keys): the
+    /// package, or the workspace root and every member, and what they use,
+    /// through `lockfile` for git dependencies.
+    ///
+    /// `checkout` finds (or fetches) a git package's directory, for its
+    /// manifest: only packages the build uses reach it, each at most once,
+    /// and [`BuildPackages::checkout`] gives back what it found.
+    pub fn new(
+        config: &Config,
+        cfg: &CfgContext,
+        lockfile: Option<&Lockfile>,
+        mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+    ) -> Result<Self, CmodError> {
+        let mut checkouts = HashMap::new();
+        let walk = DependencyWalk::new(&build_roots(config)?, lockfile, cfg, |pkg| {
+            let dir = checkout(pkg)?;
+            checkouts.insert(pkg.name.clone(), dir.clone());
+            Ok(dir)
+        })?;
+        Ok(BuildPackages {
+            root: config.root.clone(),
+            walk,
+            checkouts,
+        })
+    }
+
+    /// The packages of `lockfile` the build uses, dependencies first: every
+    /// package but those only another target needs
+    /// ([`DependencyWalk::inactive`]). `lockfile` is the build's, or a path
+    /// dependency's own, which is filtered by the same walk.
+    pub fn packages<'a>(&self, lockfile: &'a Lockfile) -> Vec<&'a LockedPackage> {
+        let inactive = self.walk.inactive(lockfile);
+        topo_sort_packages(&lockfile.packages)
+            .into_iter()
+            .filter(|pkg| !inactive.contains(&pkg.name))
+            .collect()
+    }
+
+    /// The directory of `pkg`, a package of `config`'s lockfile: the one
+    /// the walk found when `config` is the package the walk started from,
+    /// so it is not looked for (and a vendored copy not verified) twice,
+    /// or else `find`'s (a path dependency looks in its own `build/deps/`).
     pub fn checkout(
         &self,
+        config: &Config,
         pkg: &LockedPackage,
         find: impl FnOnce() -> Result<Option<PathBuf>, CmodError>,
     ) -> Result<Option<PathBuf>, CmodError> {
         match self.checkouts.get(&pkg.name) {
-            Some(dir) => Ok(dir.clone()),
-            None => find(),
+            Some(dir) if config.root == self.root => Ok(dir.clone()),
+            _ => find(),
         }
     }
-}
 
-/// The locked packages a build of `config` uses, dependencies first: every
-/// package in `lockfile` but those only another target needs (see
-/// [`inactive_lock_packages`]). `cmod build`, `cmod test`, `cmod run`,
-/// `cmod plan` and `cmod compile-commands` all pick their packages here.
-///
-/// `checkout` finds (or fetches) a git package's directory, for its
-/// manifest: only packages the build uses reach it, each at most once, and
-/// [`BuildPackages::checkout`] gives back what it found.
-pub fn packages_for_build<'a>(
-    config: &Config,
-    lockfile: &'a Lockfile,
-    mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
-) -> Result<BuildPackages<'a>, CmodError> {
-    let mut checkouts = HashMap::new();
-    let inactive = if lockfile.packages.is_empty() {
-        BTreeSet::new()
-    } else {
-        inactive_lock_packages(&build_roots(config)?, lockfile, &deps_cfg(config), |pkg| {
-            let dir = checkout(pkg)?;
-            checkouts.insert(pkg.name.clone(), dir.clone());
-            Ok(dir)
-        })?
-    };
-    let packages = topo_sort_packages(&lockfile.packages)
-        .into_iter()
-        .filter(|pkg| !inactive.contains(&pkg.name))
-        .collect();
-    Ok(BuildPackages {
-        packages,
-        checkouts,
-    })
+    /// The packages a command that reads a build without running it
+    /// (`cmod graph`, `emit-cmake`) sees in `cfg`: the walk reads git
+    /// dependencies where they already are in `vendor/` or `build/deps/`,
+    /// and fetches nothing.
+    pub fn on_disk(
+        config: &Config,
+        cfg: &CfgContext,
+        lockfile: Option<&Lockfile>,
+    ) -> Result<Self, CmodError> {
+        let vendor_dir = config.root.join("vendor");
+        let deps_dir = config.deps_dir();
+        BuildPackages::new(config, cfg, lockfile, |pkg| {
+            Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name))
+        })
+    }
+
+    /// The directory the walk found for the locked package `name`, if it
+    /// asked for one and got one.
+    fn checkout_of(&self, name: &str) -> Option<&Path> {
+        self.checkouts.get(name)?.as_deref()
+    }
+
+    /// The manifest in `dir`, as the walk read it, or read now when the
+    /// walk did not (a path dependency); `None` when there is none.
+    fn manifest(&self, dir: &Path) -> Result<Option<Manifest>, CmodError> {
+        if let Some(manifest) = self.walk.manifests.get(&canonical(dir)) {
+            return Ok(Some(manifest.clone()));
+        }
+        let path = dir.join("cmod.toml");
+        if path.is_file() {
+            Manifest::load(&path).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// Topologically sort lockfile packages so dependencies are built before dependents.
@@ -697,24 +1048,23 @@ pub fn detect_include_dirs(dep_dir: &Path, build: &Build) -> Vec<PathBuf> {
 /// Collect already-built artifacts (PCMs, objects, include dirs) from path dependencies.
 ///
 /// Walks the build's dependencies with `path = "..."` (`[dependencies]` and
-/// the matching `[target.*.dependencies]`, see [`deps_cfg`]), loads their
+/// the `[target.*.dependencies]` blocks that match `root`'s context), loads their
 /// config, and collects BMIs, static archives, and include dirs.
 /// Dependencies are built with the root's compiler, so `bmi_ext` is the root
 /// backend's extension. Each dependency's `[target.*.build]` blocks are
 /// evaluated as the build evaluates them: in `root`'s context with the
-/// dependency's own features (from `lockfile`, when there is one).
+/// dependency's own features from the build's [`FeaturePlan`].
 ///
 /// A dependency without a `cmod.toml` is skipped; one whose `cmod.toml` does
 /// not load is an error, so its artifacts are never dropped silently.
 pub fn collect_path_dep_artifacts(
     config: &Config,
     root: &PackageCfg,
-    lockfile: Option<&Lockfile>,
     bmi_ext: &str,
 ) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
 
-    for (dep_name, dep) in &config.manifest.dependencies_for(&deps_cfg(config)) {
+    for (dep_name, dep) in &config.manifest.dependencies_for(&root.cfg) {
         let dep_path = match dep.path() {
             Some(p) => config.root.join(p),
             None => continue,
@@ -728,9 +1078,10 @@ pub fn collect_path_dep_artifacts(
         dep_config.profile = config.profile;
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
+            &root.features,
             &config.manifest,
-            lockfile,
             dep_name,
+            &dep_path,
             &dep_config.manifest,
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
@@ -757,7 +1108,7 @@ pub fn collect_path_dep_artifacts(
 }
 
 /// Collect already-built artifacts (PCMs, objects, include dirs) for the
-/// lockfile git dependencies the build uses ([`packages_for_build`]),
+/// lockfile git dependencies the build uses (`root`'s [`BuildPackages`]),
 /// without triggering a build or a fetch.
 ///
 /// This is useful for commands like `compile-commands` and `test` that need to
@@ -777,15 +1128,13 @@ pub fn collect_dep_artifacts(
 
     let vendor_dir = config.root.join("vendor");
     let deps_dir = config.deps_dir();
-    let find = |pkg: &LockedPackage| Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name));
-    let picked = packages_for_build(config, lockfile, find)?;
-
-    for pkg in &picked.packages {
+    for pkg in root.packages.packages(lockfile) {
         if pkg.source.as_deref() != Some("git") {
             continue;
         }
 
-        let dep_dir = match picked.checkout(pkg, || find(pkg))? {
+        let find = || Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name));
+        let dep_dir = match root.packages.checkout(config, pkg, find)? {
             Some(d) if d.join("cmod.toml").exists() => d,
             _ => continue,
         };
@@ -795,9 +1144,10 @@ pub fn collect_dep_artifacts(
         dep_config.profile = config.profile;
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
+            &root.features,
             &config.manifest,
-            Some(lockfile),
             &pkg.name,
+            &dep_dir,
             &dep_config.manifest,
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
@@ -1024,11 +1374,14 @@ mod tests {
         );
     }
 
-    /// The root package in the default context.
+    /// The root package in the default context, with an empty feature plan
+    /// (dependencies get what the root's declarations ask for).
     fn default_pkg(config: &Config) -> PackageCfg {
         PackageCfg {
             cfg: config.manifest.default_cfg_context(),
             build: config.default_build().unwrap(),
+            packages: Default::default(),
+            features: Default::default(),
         }
     }
 
@@ -1062,8 +1415,7 @@ mod tests {
     #[test]
     fn path_dep_bmis_use_the_backend_extension() {
         let (tmp, config) = root_with_built_path_dep("gcm");
-        let artifacts =
-            collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm").unwrap();
+        let artifacts = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm").unwrap();
         assert_eq!(
             artifacts.pcms.get("dep.core"),
             Some(&tmp.path().join("app/../dep/build/debug/pcm/dep_core.gcm")),
@@ -1073,8 +1425,7 @@ mod tests {
     #[test]
     fn path_dep_bmis_ignore_other_extensions() {
         let (_tmp, config) = root_with_built_path_dep("pcm");
-        let artifacts =
-            collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm").unwrap();
+        let artifacts = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm").unwrap();
         assert!(artifacts.pcms.is_empty(), "{:?}", artifacts.pcms);
     }
 
@@ -1089,7 +1440,7 @@ mod tests {
         text.push_str("x = { path = \"../x\" }\n");
         std::fs::write(&manifest, text).unwrap();
 
-        let err = collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm")
+        let err = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm")
             .unwrap_err()
             .to_string();
         assert!(err.contains("taget_os"), "{}", err);
@@ -1280,11 +1631,12 @@ mod tests {
         }
     }
 
-    /// Picking the packages finds each used package's checkout once, and
-    /// the build reuses it rather than looking (and verifying a vendored
-    /// copy) again; a package the pick never asked about is looked for.
+    /// The walk finds each used package's checkout once, and the build
+    /// reuses it rather than looking (and verifying a vendored copy) again;
+    /// a package the walk never asked about is looked for, and a path
+    /// dependency's own lockfile is filtered by the same walk.
     #[test]
-    fn packages_for_build_remembers_the_checkouts_it_found() {
+    fn build_packages_remember_the_checkouts_the_walk_found() {
         let tmp = TempDir::new().unwrap();
         let app = tmp.path().join("app");
         manifest(
@@ -1295,32 +1647,245 @@ mod tests {
         let config = Config::load(&app).unwrap();
         let lock = lock_of(vec![
             locked("base", &[]),
-            locked("never", &[]),
+            locked("never", &["neverdep"]),
+            locked("neverdep", &[]),
             locked("orphan", &[]),
         ]);
         let base_dir = tmp.path().join("checkouts/base");
 
         let mut asked = Vec::new();
-        let picked = packages_for_build(&config, &lock, |pkg| {
-            asked.push(pkg.name.clone());
-            Ok(Some(base_dir.clone()))
-        })
-        .unwrap();
+        let picked =
+            BuildPackages::new(&config, &CfgContext::platform(LINUX), Some(&lock), |pkg| {
+                asked.push(pkg.name.clone());
+                Ok(Some(base_dir.clone()))
+            })
+            .unwrap();
         assert_eq!(asked, ["github.com/acme/base"]);
-        let mut names: Vec<&str> = picked
-            .packages
-            .iter()
-            .map(|p| p.name.strip_prefix("github.com/acme/").unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["base", "orphan"]);
+        let short = |pkgs: Vec<&LockedPackage>| {
+            let mut names: Vec<String> = pkgs
+                .iter()
+                .map(|p| p.name.strip_prefix("github.com/acme/").unwrap().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(short(picked.packages(&lock)), ["base", "orphan"]);
 
         let base = lock.find_package("github.com/acme/base").unwrap();
         let found = picked
-            .checkout(base, || panic!("base was looked for twice"))
+            .checkout(&config, base, || panic!("base was looked for twice"))
             .unwrap();
-        assert_eq!(found, Some(base_dir));
+        assert_eq!(found, Some(base_dir.clone()));
         let orphan = lock.find_package("github.com/acme/orphan").unwrap();
-        assert_eq!(picked.checkout(orphan, || Ok(None)).unwrap(), None);
+        assert_eq!(picked.checkout(&config, orphan, || Ok(None)).unwrap(), None);
+
+        // Another package's lockfile (a path dependency's own) is filtered
+        // by the same walk, and its checkouts are its own.
+        let other_lock = lock_of(vec![
+            locked("never", &["neverdep"]),
+            locked("neverdep", &[]),
+        ]);
+        assert!(picked.packages(&other_lock).is_empty());
+        let other = Config::load(&tmp.path().join("app")).map(|mut c| {
+            c.root = tmp.path().join("elsewhere");
+            c
+        });
+        assert_eq!(
+            picked.checkout(&other.unwrap(), base, || Ok(None)).unwrap(),
+            None
+        );
+    }
+
+    /// Write `dir/cmod.toml` for package `name` with `body` after
+    /// `[package]`.
+    fn write_manifest(dir: &Path, name: &str, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{body}"),
+        )
+        .unwrap();
+    }
+
+    /// The features the plan gives the package in `dir`, named `name` (a
+    /// git package is known by its locked name, a path one by its
+    /// directory).
+    fn planned_as(plan: &FeaturePlan, dir: &Path, name: &str) -> Vec<String> {
+        let manifest = Manifest::load(&dir.join("cmod.toml")).unwrap();
+        plan.features_of(dir, name, &manifest)
+            .unwrap_or_else(|| panic!("{} not planned", dir.display()))
+            .into_iter()
+            .collect()
+    }
+
+    /// The features the plan gives the path package in `dir`.
+    fn planned(plan: &FeaturePlan, dir: &Path) -> Vec<String> {
+        planned_as(plan, dir, "")
+    }
+
+    /// The plan for a build of `config` in `cfg`, over the packages its walk
+    /// finds on disk with `lockfile`.
+    fn plan_for(config: &Config, cfg: &CfgContext, lockfile: Option<&Lockfile>) -> FeaturePlan {
+        let packages = BuildPackages::on_disk(config, cfg, lockfile).unwrap();
+        FeaturePlan::new(config, cfg, &packages).unwrap()
+    }
+
+    /// `app` → `a` (path) → `b` (path), `c` (path, no defaults) and a git
+    /// dependency checked out in `app/build/deps`.
+    fn feature_graph() -> (TempDir, Config, Lockfile) {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write_manifest(
+            &t.join("app"),
+            "app",
+            "[features]\nturbo = [\"a/x\"]\n\n[dependencies]\na = { path = \"../a\" }\n",
+        );
+        write_manifest(
+            &t.join("a"),
+            "a",
+            "[features]\nx = [\"b/fast\"]\n\n[dependencies]\n\
+             b = { path = \"../b\" }\n\
+             c = { path = \"../c\", default_features = false }\n\
+             \"github.com/acme/g\" = { version = \"1\", features = [\"gf\"] }\n",
+        );
+        write_manifest(
+            &t.join("b"),
+            "b",
+            "[features]\ndefault = [\"slow\"]\nfast = []\nslow = []\n",
+        );
+        write_manifest(
+            &t.join("c"),
+            "c",
+            "[features]\ndefault = [\"d1\"]\nd1 = []\n",
+        );
+        write_manifest(
+            &t.join("app/build/deps/github.com_acme_g"),
+            "g",
+            "[features]\ngf = []\n",
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        (tmp, config, lock_of(vec![locked("g", &[])]))
+    }
+
+    #[test]
+    fn feature_plan_follows_the_builds_features_down_the_graph() {
+        let (tmp, config, lock) = feature_graph();
+        let t = tmp.path();
+        let cfg = CfgContext::platform(LINUX)
+            .with_features(config.manifest.activated_features(&["turbo".into()], true));
+        let plan = plan_for(&config, &cfg, Some(&lock));
+        assert_eq!(planned(&plan, &t.join("a")), ["x"]);
+        assert_eq!(planned(&plan, &t.join("b")), ["default", "fast", "slow"]);
+        assert!(planned(&plan, &t.join("c")).is_empty());
+        assert_eq!(
+            planned_as(
+                &plan,
+                &t.join("app/build/deps/github.com_acme_g"),
+                "github.com/acme/g"
+            ),
+            ["gf"]
+        );
+
+        // Without `turbo`, nothing asks for `x`, so nothing asks for `fast`.
+        let cfg = CfgContext::platform(LINUX)
+            .with_features(config.manifest.activated_features(&[], true));
+        let plan = plan_for(&config, &cfg, Some(&lock));
+        assert!(planned(&plan, &t.join("a")).is_empty());
+        assert_eq!(planned(&plan, &t.join("b")), ["default", "slow"]);
+    }
+
+    #[test]
+    fn feature_plan_keeps_defaults_when_any_declaration_wants_them() {
+        let (tmp, _, lock) = feature_graph();
+        let t = tmp.path();
+        // The root also depends on `c`, with its defaults.
+        write_manifest(
+            &t.join("app"),
+            "app",
+            "[dependencies]\na = { path = \"../a\" }\nc = { path = \"../c\" }\n",
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        let plan = plan_for(&config, &config.manifest.default_cfg_context(), Some(&lock));
+        assert_eq!(planned(&plan, &t.join("c")), ["d1", "default"]);
+    }
+
+    #[test]
+    fn feature_plan_gives_a_member_what_its_dependents_ask_for() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write_manifest(t, "ws", "[workspace]\nmembers = [\"lib\", \"app\"]\n");
+        write_manifest(
+            &t.join("lib"),
+            "lib",
+            "[features]\ndefault = [\"base\"]\nbase = []\nfast = []\n",
+        );
+        write_manifest(
+            &t.join("app"),
+            "app",
+            "[dependencies]\nlib = { path = \"../lib\", features = [\"fast\"], \
+             default_features = false }\n",
+        );
+        let config = Config::load(t).unwrap();
+        let plan = plan_for(&config, &config.manifest.default_cfg_context(), None);
+        // A member is built on its own too, so it keeps its defaults.
+        assert_eq!(planned(&plan, &t.join("lib")), ["base", "default", "fast"]);
+        assert!(planned(&plan, &t.join("app")).is_empty());
+    }
+
+    /// The plan covers the packages of the build's walk only: a git
+    /// dependency of a block that does not match is never asked for (so
+    /// never fetched) and gets no features, while the features a matching
+    /// block's declaration asks for (`features = [...]` and `dep/feature`)
+    /// reach its dependency.
+    #[test]
+    fn feature_plan_follows_matching_target_blocks_only() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write_manifest(
+            &t.join("app"),
+            "app",
+            "[features]\nturbo = [\"github.com/acme/u/fast\", \"github.com/acme/w/fast\"]\n\n\
+             [target.'cfg(unix)'.dependencies]\n\
+             \"github.com/acme/u\" = { version = \"1\", features = [\"posix\"] }\n\n\
+             [target.'cfg(windows)'.dependencies]\n\
+             \"github.com/acme/w\" = { version = \"1\", features = [\"win32\"] }\n",
+        );
+        for name in ["u", "w"] {
+            write_manifest(
+                &t.join(format!("app/build/deps/github.com_acme_{name}")),
+                name,
+                "[features]\nfast = []\nposix = []\nwin32 = []\n",
+            );
+        }
+        let config = Config::load(&t.join("app")).unwrap();
+        let lock = lock_of(vec![locked("u", &[]), locked("w", &[])]);
+        let cfg = CfgContext::platform(LINUX)
+            .with_features(config.manifest.activated_features(&["turbo".into()], true));
+
+        let mut asked = Vec::new();
+        let deps = t.join("app/build/deps");
+        let packages = BuildPackages::new(&config, &cfg, Some(&lock), |pkg| {
+            asked.push(pkg.name.clone());
+            Ok(find_dep_on_disk(&t.join("app/vendor"), &deps, &pkg.name))
+        })
+        .unwrap();
+        let plan = FeaturePlan::new(&config, &cfg, &packages).unwrap();
+        assert_eq!(
+            asked,
+            ["github.com/acme/u"],
+            "only the matching block's package"
+        );
+        assert_eq!(
+            planned_as(&plan, &deps.join("github.com_acme_u"), "github.com/acme/u"),
+            ["fast", "posix"]
+        );
+        // Known by its checkout alone, as `cmod emit-cmake` knows it.
+        assert_eq!(
+            planned_as(&plan, &deps.join("github.com_acme_u"), "u"),
+            ["fast", "posix"]
+        );
+        let w = deps.join("github.com_acme_w");
+        let w_manifest = Manifest::load(&w.join("cmod.toml")).unwrap();
+        assert_eq!(plan.features_of(&w, "github.com/acme/w", &w_manifest), None);
     }
 }
