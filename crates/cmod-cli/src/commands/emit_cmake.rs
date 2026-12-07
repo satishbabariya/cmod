@@ -93,9 +93,12 @@ enum TargetKind {
 /// where dependencies come first.
 struct PackageGraph<'a> {
     root: &'a Config,
-    /// The context every package's `[target.*.build]` blocks are evaluated
-    /// in: the root's default one (host triple, debug, its compiler), with
-    /// each package's own features from `features`.
+    /// The context every package's `[target.*]` blocks are evaluated in: a
+    /// debug build of the root with its default features, for the triple
+    /// `cmod build` compiles for (`build_triple`: `--target`, else
+    /// `[toolchain] target`, else the host), with each package's own
+    /// features from `features`. The dependencies are picked in it as the
+    /// build picks them.
     cfg: CfgContext,
     /// The features of every package reached from the root, as `cmod build`
     /// works them out in `cfg`: what its consumers ask for, and its
@@ -109,7 +112,7 @@ struct PackageGraph<'a> {
 
 impl<'a> PackageGraph<'a> {
     fn new(root: &'a Config, lockfile: Option<&'a Lockfile>) -> Result<Self, CmodError> {
-        let cfg = root.manifest.default_cfg_context();
+        let cfg = super::build::build_cfg_context(root, &[], false);
         let packages = BuildPackages::on_disk(root, &cfg, lockfile)?;
         let features = FeaturePlan::new(root, &cfg, &packages)?;
         Ok(PackageGraph {
