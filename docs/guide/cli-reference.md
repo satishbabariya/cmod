@@ -38,15 +38,16 @@ These flags can be used with any command:
 Initialize a new module or workspace.
 
 ```
-cmod init [--workspace] [--name <NAME>]
+cmod init [--workspace] [--name <NAME>] [--vcs <git|none>]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--workspace` | Initialize as a workspace instead of a single module |
 | `--name <NAME>` | Project name (defaults to the current directory name) |
+| `--vcs <git\|none>` | `git` (default): a git repository, unless the directory is already in one, and a `.gitignore` ignoring `/build/`; `none`: neither |
 
-Creates a `cmod.toml` manifest and a `src/` directory with a placeholder module interface.
+Creates a `cmod.toml` manifest, a module interface (`src/lib.cppm`) exporting a greeting, a `src/main.cpp` printing it, and a test (`tests/main.cpp`): `cmod run` prints `Hello from local.<name>!` (with `-` in the name as `_`) and `cmod test` passes. The name, with `-` as `_`, must be a C++ identifier: not a keyword, `std`, or starting with a digit. With `git`, the repository is made first, so a failure leaves nothing behind; a directory an enclosing repository ignores gets its own. A package created inside a workspace is added to its `[workspace] members`, unless a member pattern already matches it or `exclude` covers it. Only `[workspace] members` changes in the root `cmod.toml`: its comments and layout are kept. A name another member of that workspace has is refused before anything is written.
 
 **Examples:**
 
@@ -75,11 +76,13 @@ cmod build [OPTIONS]
 | `--timings` | | Display per-module compile timings |
 | `--distributed` | | Enable distributed build across remote workers |
 | `--workers <URLS>` | | Worker endpoints for distributed builds (comma-separated) |
+| `--dry-run` | `-n` | Print each build step and whether it would run, and why; build and write nothing |
 
 **Examples:**
 
 ```bash
 cmod build                     # Debug build
+cmod build --dry-run           # What would rebuild, and why
 cmod build --release           # Release build
 cmod build -j 8                # Limit to 8 parallel jobs
 cmod build --force             # Force full rebuild
@@ -99,7 +102,7 @@ cmod test [TESTNAME] [OPTIONS]
 | `[TESTNAME]` | | Positional filter: run only tests whose name contains this string |
 | `--release` | | Build tests in release mode |
 | `--filter <GLOB>` | | Filter test files by glob pattern |
-| `--jobs <N>` | `-j` | Number of test binaries to run in parallel (0 = auto) |
+| `--jobs <N>` | `-j` | Number of test binaries to compile and run in parallel (0 = auto) |
 | `--no-fail-fast` | | Continue running after a failure |
 | `--timeout <SECS>` | | Per-test timeout in seconds (overrides `[test].timeout`) |
 | `--package <NAME>` | `-p` | Run tests for a specific workspace member |
@@ -267,6 +270,8 @@ Detect and optionally remove unused dependencies.
 cmod tidy [--apply]
 ```
 
+A dependency is used when a source imports a module it provides (its manifest's `[module] name`, or a module one of its interfaces declares), or when a source or one of the package's own headers includes a header from its include directories (`#include <fmt/format.h>`). A git dependency that is not checked out cannot be checked: tidy warns about it and never removes it, so run `cmod build` first.
+
 | Option | Description |
 |--------|-------------|
 | `--apply` | Actually remove unused dependencies (default is dry run) |
@@ -280,7 +285,7 @@ cmod tidy --apply              # Remove unused dependencies
 
 ### `cmod vendor`
 
-Vendor dependencies for offline builds.
+Vendor dependencies for offline builds: each git dependency's files at its locked commit, with their checksums, under `vendor/` (see [Vendoring](dependencies.md#vendoring)).
 
 ```
 cmod vendor [--sync]
@@ -309,16 +314,26 @@ cmod search <QUERY> [--local-only]
 
 ### `cmod graph`
 
-Visualize the module dependency graph.
+Visualize the module dependency graph: each source of the package and what it imports. Interfaces and partitions are named by their module, other units by their path; modules of dependencies are shown with the dependency providing them.
 
 ```
 cmod graph [OPTIONS]
 ```
 
+```
+app
+└── src/main.cpp
+    └── app
+        ├── app:parts
+        └── shapes (dependency shapes)
+```
+
+The tree starts from the units nothing else imports (sources with `main`, implementation units, exported interfaces); a unit already shown is marked `(*)`. `--format dot` draws the same edges, with dependency modules dashed; `--format json` keys each unit by the same name.
+
 | Option | Description |
 |--------|-------------|
 | `--format <FORMAT>` | Output format: `ascii` (default), `dot`, `json` |
-| `--filter <PATTERN>` | Filter modules matching a pattern |
+| `--filter <PATTERN>` | Start from the units whose name contains the pattern |
 | `--status` | Show build status annotations (up-to-date, needs-rebuild, never-built) |
 | `--critical-path` | Highlight the critical path (longest compile chain) |
 | `--timing` | Annotate nodes with build timing (color-coded by duration) |
@@ -335,7 +350,7 @@ cmod graph --format dot | dot -Tpng -o graph.png  # Generate image
 
 ### `cmod explain`
 
-Explain why a specific module would be rebuilt.
+Explain why a specific module would be rebuilt. Runs `cmod build --dry-run`, so the answer is the decision the build itself would make (source, included headers, imported BMIs including dependencies', flags, missing outputs), and nothing is built or written. `--verbose` also prints the whole dry run.
 
 ```
 cmod explain <MODULE>
@@ -345,6 +360,17 @@ cmod explain <MODULE>
 
 ```bash
 cmod explain local.math            # Why would local.math rebuild?
+```
+
+```
+Module: local.math
+Source: /work/app/src/math.cppm
+Kind:   InterfaceUnit
+
+  Status: NEEDS REBUILD
+  Profile: debug
+  Reasons:
+    1. src/math.cppm: included header changed: /work/app/include/config.h
 ```
 
 ### `cmod compile-commands`
@@ -365,7 +391,7 @@ cmod plan
 
 ### `cmod emit-cmake`
 
-Export a `CMakeLists.txt` for interop with CMake-based projects.
+Export a `CMakeLists.txt` for interop with CMake-based projects: a target per package (the package or each workspace member, its path dependencies and its git dependencies checked out at their locked commits), with module units in `CXX_MODULES` file sets. Build it with CMake 3.28+ and Ninja. See [CMake Interop](building.md#cmake-interop).
 
 ```
 cmod emit-cmake
@@ -579,7 +605,11 @@ cmod workspace add <NAME> [--scaffold]
 Without flags, behavior is inferred: an existing directory with a
 `cmod.toml` is registered as-is; a missing directory is scaffolded with a
 starter `cmod.toml` and `src/lib.cppm`; an existing directory without a
-manifest is rejected.
+manifest is rejected. `<NAME>` is the member's directory, relative to the
+workspace root (`libs/util`); the member is named by its `[package] name`
+(`util` when scaffolded, which must be usable as a C++ module name). Adding
+a member drops an `exclude` entry naming its directory, and adds no `members`
+entry when a glob already matches it.
 
 | Option | Description |
 |--------|-------------|
@@ -592,6 +622,9 @@ Remove a member from the workspace.
 ```
 cmod workspace remove <NAME>
 ```
+
+`<NAME>` is the member's name or directory. The `members` entry naming the
+directory is dropped; a member a glob matches is added to `exclude` instead.
 
 ---
 
@@ -631,6 +664,31 @@ cmod sbom [-o <FILE>]
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--output <FILE>` | `-o` | Output file path (prints to stdout if not specified) |
+
+---
+
+## Migration
+
+### `cmod migrate cmake`
+
+Generate a `cmod.toml` from the `CMakeLists.txt` in the current directory (or `[PATH]`). It fails if a `cmod.toml` already exists.
+
+```
+cmod migrate cmake [PATH]
+```
+
+The package is made from one target: an executable named after the `project()`, else a library named after it, else the first library, else the first executable. It takes the sources of that target and of the targets it links (`add_executable`, `add_library`, `target_sources`, including `FILE_SET ... FILES`), with their include directories, compile options and definitions (as `-D` flags), plus the directory-wide `include_directories`, `add_compile_options` and `add_compile_definitions`. Tests, examples and other targets are left out.
+
+| Detected | Written to |
+|----------|------------|
+| The module a primary interface among those sources exports (`export module geo;`), preferring one named after the project | `[module] name` and `root` (omitted when there is none) |
+| Directories holding the sources, unless that is `src/` | `[build] sources` |
+| Sources of other targets inside those directories | `[build] exclude` |
+| `find_package()` calls and linked libraries the file does not define | TODO comments to map to `[dependencies]` |
+
+Compile options and definitions set under `if()`, `foreach()` or `while()` are listed in TODO comments rather than applied, and `function()`/`macro()` bodies are skipped. A package with a module gets at least C++20.
+
+Paths may be written relative to the project or with `${CMAKE_CURRENT_SOURCE_DIR}`, `${PROJECT_SOURCE_DIR}` and `$<BUILD_INTERFACE:...>`; other variables, generator expressions and `add_subdirectory()` contents are not followed. When CMake lists no sources (a `file(GLOB)`), the module is looked for in `src/`.
 
 ---
 

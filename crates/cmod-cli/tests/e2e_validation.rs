@@ -1,8 +1,9 @@
 //! Comprehensive end-to-end validation tests for the cmod CLI.
 //!
 //! Tests are grouped by command/feature area. Tests requiring LLVM Clang
-//! (for actual C++20 module compilation) check for `/opt/homebrew/opt/llvm/bin/clang++`
-//! and skip gracefully if it is not available.
+//! (for actual C++20 module compilation) look for `/opt/homebrew/opt/llvm/bin/clang++`
+//! on macOS and `clang++` on PATH on Linux, and skip gracefully if neither
+//! is available.
 //!
 //! Run all tests:
 //!   cargo test --test e2e_validation
@@ -43,12 +44,17 @@ fn run_cmod_with_llvm(dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("failed to run cmod")
 }
 
-/// Check if Homebrew LLVM Clang is available.
+/// Check if a Clang that builds C++20 modules is available: Homebrew LLVM,
+/// or on Linux any `clang++` on PATH (Apple's clang cannot build modules).
 fn has_llvm_clang() -> bool {
-    let llvm_clang = Path::new("/opt/homebrew/opt/llvm/bin/clang++");
-    if !llvm_clang.exists() {
+    let homebrew = Path::new("/opt/homebrew/opt/llvm/bin/clang++");
+    let llvm_clang = if homebrew.exists() {
+        homebrew
+    } else if cfg!(target_os = "linux") {
+        Path::new("clang++")
+    } else {
         return false;
-    }
+    };
     Command::new(llvm_clang)
         .arg("--version")
         .stdout(std::process::Stdio::null())
@@ -219,6 +225,201 @@ fn test_e2e_init_test_file_content() {
     assert!(test.contains("int main()"));
 }
 
+/// `cmod init` makes a git repository with the build directory ignored,
+/// except inside an existing repository (no nested one) or with
+/// `--vcs none`.
+#[test]
+fn test_e2e_init_sets_up_git() {
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "vcs");
+    assert!(tmp.path().join(".git").is_dir());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
+        "/build/\n"
+    );
+
+    // A member inside that repository gets no repository of its own, and
+    // an existing .gitignore is extended, not replaced.
+    let member = tmp.path().join("member");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(member.join(".gitignore"), "*.log").unwrap();
+    let output = run_cmod(&member, &["init", "--name", "member"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!member.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(member.join(".gitignore")).unwrap(),
+        "*.log\n/build/\n"
+    );
+
+    // A directory the repository ignores gets its own: the outer one would
+    // not track it.
+    fs::write(tmp.path().join(".gitignore"), "/build/\nscratch/\n").unwrap();
+    let scratch = tmp.path().join("scratch/pkg");
+    fs::create_dir_all(&scratch).unwrap();
+    let output = run_cmod(&scratch, &["init", "--name", "pkg"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(scratch.join(".git").is_dir());
+
+    let plain = TempDir::new().unwrap();
+    let output = run_cmod(plain.path(), &["init", "--name", "plain", "--vcs", "none"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!plain.path().join(".git").exists());
+    assert!(!plain.path().join(".gitignore").exists());
+
+    // A .gitignore that is not UTF-8 is appended to, not replaced.
+    let latin = TempDir::new().unwrap();
+    fs::write(latin.path().join(".gitignore"), b"# caf\xe9\n*.o").unwrap();
+    let output = run_cmod(latin.path(), &["init", "--name", "latin"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read(latin.path().join(".gitignore")).unwrap(),
+        b"# caf\xe9\n*.o\n/build/\n"
+    );
+}
+
+/// A package created inside a workspace joins its members, unless a
+/// member pattern already covers it or an exclude pattern names it.
+#[test]
+fn test_e2e_init_joins_the_enclosing_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let output = run_cmod(root, &["init", "--workspace", "--name", "ws"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let manifest = fs::read_to_string(root.join("cmod.toml"))
+        .unwrap()
+        .replace("exclude = []", "exclude = [\"scratch\"] # not ours");
+    fs::write(root.join("cmod.toml"), manifest).unwrap();
+
+    for dir in ["core", "libs/util", "scratch"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        let name = dir.rsplit('/').next().unwrap();
+        let output = run_cmod(&root.join(dir), &["init", "--name", name]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let err = stderr(&output);
+        if dir == "scratch" {
+            assert!(
+                err.contains("[workspace] exclude covers scratch"),
+                "{}",
+                err
+            );
+        } else {
+            assert!(err.contains("to [workspace] members in"), "{}", err);
+        }
+    }
+    // Members get no repository of their own: they are in the workspace's.
+    assert!(!root.join("core/.git").exists());
+
+    let output = run_cmod(root, &["workspace", "list"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("2 member(s)"), "{}", err);
+    assert!(err.contains("core") && err.contains("util"), "{}", err);
+    let text = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    assert!(
+        text.contains("exclude = [\"scratch\"] # not ours"),
+        "{}",
+        text
+    );
+    let manifest: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(
+        manifest["workspace"]["members"],
+        toml::Value::Array(vec!["core".into(), "libs/util".into()])
+    );
+
+    // A member pattern that already covers the package is left alone.
+    let globbed = TempDir::new().unwrap();
+    let written =
+        "[package]\nname = \"g\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"crates/*\"]\n";
+    fs::write(globbed.path().join("cmod.toml"), written).unwrap();
+    fs::create_dir_all(globbed.path().join("crates/a")).unwrap();
+    let output = run_cmod(&globbed.path().join("crates/a"), &["init", "--name", "a"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("'a' of the workspace"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(globbed.path().join("cmod.toml")).unwrap(),
+        written
+    );
+
+    // A name another member has is refused before anything is written:
+    // the glob would make it a second 'a'.
+    fs::create_dir_all(globbed.path().join("crates/b")).unwrap();
+    let output = run_cmod(&globbed.path().join("crates/b"), &["init", "--name", "a"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("already has a member named 'a' (crates/a)"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!globbed.path().join("crates/b/cmod.toml").exists());
+    let output = run_cmod(globbed.path(), &["workspace", "list"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // A cmod.toml on the way that cannot be read stops the search.
+    fs::create_dir_all(globbed.path().join("broken/pkg")).unwrap();
+    fs::write(globbed.path().join("broken/cmod.toml"), "not toml [").unwrap();
+    let output = run_cmod(
+        &globbed.path().join("broken/pkg"),
+        &["init", "--name", "pkg"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("not looking for a workspace past"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(globbed.path().join("cmod.toml")).unwrap(),
+        written
+    );
+}
+
+/// A name that cannot be the module's and namespace's C++ identifier is
+/// refused before anything is written.
+#[test]
+fn test_e2e_init_refuses_names_that_are_not_cpp_identifiers() {
+    for name in ["std", "1st", "new", "my.app", "_Foo"] {
+        let tmp = TempDir::new().unwrap();
+        let output = run_cmod(tmp.path(), &["init", "--name", name]);
+        assert!(!output.status.success(), "{} was accepted", name);
+        assert!(
+            stderr(&output).contains("is not a usable C++ identifier"),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "{} left files",
+            name
+        );
+    }
+}
+
+/// The generated package builds, runs, says hello, and passes its test.
+#[test]
+fn test_e2e_init_runs_and_tests() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "greeter");
+    let output = run_cmod_with_llvm(tmp.path(), &["run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "Hello from local.greeter!");
+    let output = run_cmod_with_llvm(tmp.path(), &["test"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // The generated sources follow the .clang-format generated with them.
+    if has_clang_format() {
+        let output = run_cmod(tmp.path(), &["fmt", "--check"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+}
+
 // ─── Group 2: Dependency Management ─────────────────────────────────────────
 
 #[test]
@@ -266,6 +467,49 @@ fn test_e2e_remove_dependency() {
 
     let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
     assert!(!manifest.contains("mylib"));
+}
+
+/// `cmod add` and `cmod remove` change `[dependencies]` only: they used to
+/// write the whole manifest anew, dropping its comments and adding every
+/// empty table.
+#[test]
+fn test_e2e_add_and_remove_keep_the_manifest_as_written() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let written = "# The app.\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                   [build]\ntype = \"binary\" # for now\n";
+    fs::write(root.join("cmod.toml"), written).unwrap();
+    fs::create_dir_all(root.join("libs/mylib")).unwrap();
+    fs::write(
+        root.join("libs/mylib/cmod.toml"),
+        "[package]\nname = \"mylib\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+
+    let output = run_cmod(root, &["add", "mylib", "--path", "./libs/mylib"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(root.join("cmod.toml")).unwrap(),
+        format!("{written}\n[dependencies]\nmylib = {{ path = \"./libs/mylib\" }}\n")
+    );
+
+    // A new version keeps the dependency's source and settings.
+    let output = run_cmod(root, &["add", "mylib@^1", "--features", "fast"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(root.join("cmod.toml")).unwrap(),
+        format!(
+            "{written}\n[dependencies]\n\
+             mylib = {{ version = \"^1\", path = \"./libs/mylib\", features = [\"fast\"] }}\n"
+        )
+    );
+
+    let output = run_cmod(root, &["remove", "mylib"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(root.join("cmod.toml")).unwrap(),
+        format!("{written}\n[dependencies]\n")
+    );
 }
 
 #[test]
@@ -462,6 +706,73 @@ fn test_e2e_build_compile_error() {
     assert!(
         !output.status.success(),
         "build should have failed for broken source"
+    );
+}
+
+/// A module that fails to compile stops the build there: its importers are
+/// not compiled. Idle workers used to pick them up, and each failed again,
+/// reporting the module as not found.
+#[test]
+fn test_e2e_build_compile_error_stops_at_the_module() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "broken");
+    fs::write(
+        tmp.path().join("src/lib.cppm"),
+        "export module local.broken;\nexport int broken() { return not_declared; }\n",
+    )
+    .unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(
+            tmp.path().join(format!("src/{name}.cpp")),
+            format!("import local.broken;\nint {name}() {{ return broken(); }}\n"),
+        )
+        .unwrap();
+    }
+
+    let output = run_cmod_with_llvm(tmp.path(), &["build", "--jobs", "4"]);
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(err.contains("not_declared"), "{}", err);
+    assert!(!err.contains("not found"), "{}", err);
+}
+
+/// Compiling an interface's PCM to an object does not preprocess, so the
+/// include paths on its command line went unused, and clang warned about
+/// each one for every interface of any package with an `include/` directory
+/// or dependencies.
+#[test]
+fn test_e2e_build_has_no_unused_argument_warnings() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "quiet");
+    fs::create_dir_all(tmp.path().join("include")).unwrap();
+    fs::write(tmp.path().join("include/answer.h"), "#define ANSWER 42\n").unwrap();
+    fs::write(
+        tmp.path().join("src/lib.cppm"),
+        "module;\n#include <answer.h>\nexport module local.quiet;\n\
+         export int answer() { return ANSWER; }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/main.cpp"),
+        "import local.quiet;\nint main() { return answer() == 42 ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["build", "--no-cache"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("unused during compilation"),
+        "{}",
+        stderr(&output)
     );
 }
 
@@ -735,6 +1046,97 @@ fn test_e2e_test_partial_compile_failure_fails() {
     );
 }
 
+/// A second `cmod test` compiles only the tests whose inputs changed:
+/// the test source, a header it includes, or the package it links.
+#[test]
+fn test_e2e_test_recompiles_only_changed_tests() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    init_project_with_source(tmp.path(), "incr");
+    let header = tmp.path().join("tests/value.h");
+    fs::write(&header, "#define VALUE 1\n").unwrap();
+    fs::write(
+        tmp.path().join("tests/uses_header.cpp"),
+        "#include \"value.h\"\nint main() { return VALUE == 2 ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    let compiled = |output: &std::process::Output| -> Vec<String> {
+        stderr(output)
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("Compiling test: "))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // VALUE is 1: uses_header fails.
+    let output = run_cmod_with_llvm(tmp.path(), &["-v", "test"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let mut first = compiled(&output);
+    first.sort();
+    assert_eq!(first, ["main", "uses_header"], "{}", stderr(&output));
+
+    // Nothing changed: nothing compiles, and the failure is still reported.
+    let output = run_cmod_with_llvm(tmp.path(), &["-v", "test"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(compiled(&output).is_empty(), "{}", stderr(&output));
+
+    // The header changes: only its includer is rebuilt, and now passes.
+    rewrite(&header, "#define VALUE 2\n");
+    let output = run_cmod_with_llvm(tmp.path(), &["-v", "test"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(compiled(&output), ["uses_header"], "{}", stderr(&output));
+
+    // A test that fails to compile is compiled again once fixed.
+    let broken = tmp.path().join("tests/broken.cpp");
+    fs::write(&broken, "int main() { return not_declared; }\n").unwrap();
+    let output = run_cmod_with_llvm(tmp.path(), &["-v", "test"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    rewrite(&broken, "int main() { return 0; }\n");
+    let output = run_cmod_with_llvm(tmp.path(), &["-v", "test"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(compiled(&output), ["broken"], "{}", stderr(&output));
+}
+
+/// Tests with the same file name in different directories are built to
+/// different binaries. They used to share `test_<stem>`, so both ran
+/// whichever was compiled last.
+#[test]
+fn test_e2e_tests_with_the_same_name_run_separately() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    init_project_with_source(tmp.path(), "samename");
+    for (dir, code) in [("a", 0), ("b", 3)] {
+        let dir = tmp.path().join("tests").join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("check.cpp"),
+            format!("int main() {{ return {code}; }}\n"),
+        )
+        .unwrap();
+    }
+
+    // --no-fail-fast: tests run in parallel, and without it the failing
+    // test can stop the run before `main` runs.
+    let output = run_cmod_with_llvm(tmp.path(), &["test", "--no-fail-fast"]);
+    let err = stderr(&output);
+    assert!(!output.status.success(), "{}", err);
+    assert!(
+        err.contains("test result: FAILED. 2 passed, 1 failed"),
+        "{}",
+        err
+    );
+    assert!(err.contains("tests/b/check"), "{}", err);
+}
+
 #[test]
 fn test_e2e_test_no_tests_dir() {
     if !has_llvm_clang() {
@@ -853,6 +1255,120 @@ fn test_e2e_workspace_build() {
     );
 }
 
+/// A workspace whose members `crates/*` match: `b`, a binary, imports
+/// `local.a` from the static library `a` through a dependency keyed `alib`.
+fn write_glob_workspace(root: &Path) {
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+         [workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    for dir in ["crates/a/src", "crates/b/src"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("crates/a/cmod.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+         [module]\nname = \"local.a\"\nroot = \"src/lib.cppm\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/a/src/lib.cppm"),
+        "export module local.a;\nexport int answer() { return 42; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/b/cmod.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n\
+         [dependencies]\nalib = { path = \"../a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/b/src/main.cpp"),
+        "import local.a;\nint main() { return answer() == 42 ? 0 : 1; }\n",
+    )
+    .unwrap();
+}
+
+/// Members a glob matches are named by their package, and a path
+/// dependency on one, whatever its key, builds it first. They were named
+/// `crates/a`, so a dependency keyed `a` matched nothing: `b` built before
+/// `a`, without its interface.
+#[test]
+fn test_e2e_workspace_glob_members_link_through_path_dependencies() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+
+    let output = run_cmod(root, &["-v", "workspace", "list"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("Build order a -> b"), "{}", err);
+
+    if !has_llvm_clang() {
+        eprintln!("Skipping the build: LLVM Clang not found");
+        return;
+    }
+    let output = run_cmod_with_llvm(root, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(root.join("build/debug/a/liba.a").exists());
+    let run = Command::new(root.join("build/debug/b/b"))
+        .status()
+        .expect("failed to run built binary");
+    assert!(run.success());
+}
+
+/// Removing a member a glob matches excludes it: dropping a `members` entry
+/// would not.
+#[test]
+fn test_e2e_workspace_remove_excludes_a_glob_member() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+
+    let output = run_cmod(root, &["workspace", "remove", "b"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("added to [workspace] exclude"));
+    let manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    assert!(
+        manifest.contains("members = [\"crates/*\"]"),
+        "{}",
+        manifest
+    );
+    assert!(
+        manifest.contains("exclude = [\"crates/b\"]"),
+        "{}",
+        manifest
+    );
+    let output = run_cmod(root, &["workspace", "list"]);
+    assert!(
+        stderr(&output).contains("1 member(s)"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Adding it back undoes the exclude; removing it by its directory
+    // excludes it again.
+    let output = run_cmod(root, &["workspace", "add", "crates/b"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod(root, &["workspace", "list"]);
+    assert!(
+        stderr(&output).contains("2 member(s)"),
+        "{}",
+        stderr(&output)
+    );
+    let output = run_cmod(root, &["workspace", "remove", "./crates/b"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod(root, &["workspace", "list"]);
+    assert!(
+        stderr(&output).contains("1 member(s)"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 // ─── Group 7: Clean Command ─────────────────────────────────────────────────
 
 #[test]
@@ -960,6 +1476,208 @@ fn test_e2e_emit_cmake_content() {
     assert!(cmake.contains("CXX_STANDARD 20"));
     assert!(cmake.contains("add_executable") || cmake.contains("add_library"));
     assert!(cmake.contains("lib.cppm") || cmake.contains("main.cpp"));
+}
+
+/// CMake 3.28+ (C++20 module support) and Ninja, with the PATH
+/// `run_cmod_with_llvm` uses.
+fn has_cmake_for_modules() -> bool {
+    let path = format!(
+        "/opt/homebrew/opt/llvm/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let cmake_ok = Command::new("cmake")
+        .arg("--version")
+        .env("PATH", &path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let version = stdout(&o).split_whitespace().nth(2)?.to_string();
+            let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+            Some((parts.next()?, parts.next()?))
+        })
+        .is_some_and(|v| v >= (3, 28));
+    let ninja_ok = Command::new("ninja")
+        .arg("--version")
+        .env("PATH", &path)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    cmake_ok && ninja_ok
+}
+
+/// The generated CMakeLists.txt builds: module interfaces and partitions
+/// in a `CXX_MODULES` file set, the include directory, and a path
+/// dependency's module as a linked target. It used to list every source in
+/// one target and nothing else, so CMake rejected every module.
+#[test]
+fn test_e2e_emit_cmake_builds_with_cmake() {
+    if !has_llvm_clang() || !has_cmake_for_modules() {
+        eprintln!("Skipping: LLVM Clang, CMake 3.28+ or Ninja not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(
+        tmp.path(),
+        "cmk",
+        "\n[dependencies]\ndep = { path = \"libs/dep\" }\n",
+    );
+    let src = tmp.path().join("src");
+    fs::create_dir_all(tmp.path().join("include")).unwrap();
+    fs::write(tmp.path().join("include/answer.h"), "#define ANSWER 21\n").unwrap();
+    fs::write(
+        src.join("lib.cppm"),
+        "export module local.cmk;\nexport import :part;\nexport int twice(int x);\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("part.cppm"),
+        "module;\n#include <answer.h>\nexport module local.cmk:part;\n\
+         export int answer() { return ANSWER; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("impl.cpp"),
+        "module local.cmk;\nint twice(int x) { return 2 * x; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.cpp"),
+        "import local.cmk;\nimport local.dep;\n#include <cstdio>\n\
+         int main() { std::printf(\"%d\\n\", twice(answer()) + offset()); }\n",
+    )
+    .unwrap();
+    let dep = tmp.path().join("libs/dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+         [module]\nname = \"local.dep\"\nroot = \"src/lib.cppm\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.cppm"),
+        "export module local.dep;\nexport int offset() { return 100; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["emit-cmake"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let path = format!(
+        "/opt/homebrew/opt/llvm/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let cmake = |args: &[&str]| {
+        let output = Command::new("cmake")
+            .args(args)
+            .current_dir(tmp.path())
+            .env("PATH", &path)
+            .env("CXX", "clang++")
+            .output()
+            .expect("failed to run cmake");
+        let cmakelists = fs::read_to_string(tmp.path().join("CMakeLists.txt")).unwrap();
+        assert!(
+            output.status.success(),
+            "cmake {:?} failed:\n{}\n{}\n{}",
+            args,
+            stdout(&output),
+            stderr(&output),
+            cmakelists
+        );
+    };
+    cmake(&["-S", ".", "-B", "cmake-build", "-G", "Ninja"]);
+    cmake(&["--build", "cmake-build"]);
+    let run = Command::new(tmp.path().join("cmake-build/cmk"))
+        .output()
+        .expect("failed to run the CMake-built binary");
+    assert_eq!(stdout(&run).trim(), "142");
+}
+
+/// A CMake C++20-modules project whose sources are outside `src/`, with an
+/// example among the library's sources and a test target, migrates to a
+/// package that builds the project's executable as is.
+#[test]
+fn test_e2e_migrate_cmake_modules_project_builds() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for dir in ["lib/core", "app", "tests", "inc"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.28)\n\
+         project(geo-kit VERSION 0.4.0 LANGUAGES CXX)\n\
+         set(CMAKE_CXX_STANDARD 20)\n\
+         add_compile_definitions(GEO_LOG=0)\n\
+         add_library(geo_core)\n\
+         add_library(geo::core ALIAS geo_core)\n\
+         target_sources(geo_core\n\
+           PUBLIC FILE_SET CXX_MODULES BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/lib\n\
+             FILES ${CMAKE_CURRENT_SOURCE_DIR}/lib/core/geo.cppm lib/core/vec.cppm\n\
+           PRIVATE lib/core/geo_impl.cpp)\n\
+         target_include_directories(geo_core PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/inc>)\n\
+         target_compile_definitions(geo_core PUBLIC GEO_SCALE=3)\n\
+         add_executable(geo-kit app/main.cpp)\n\
+         target_link_libraries(geo-kit PRIVATE geo::core)\n\
+         add_executable(geo_example lib/core/example.cpp)\n\
+         target_link_libraries(geo_example PRIVATE geo::core)\n\
+         add_executable(geo_tests tests/test.cpp)\n\
+         target_compile_options(geo_tests PRIVATE -fsanitize=address)\n\
+         target_link_libraries(geo_tests PRIVATE geo::core GTest::gtest_main)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("lib/core/geo.cppm"),
+        "export module geo;\nexport import geo.vec;\nexport int area(int w, int h);\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("lib/core/vec.cppm"),
+        "export module geo.vec;\nexport struct Vec { int x, y; };\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("lib/core/geo_impl.cpp"),
+        "module;\n#include \"geo_cfg.h\"\nmodule geo;\n\
+         int area(int w, int h) { return w * h * GEO_SCALE + GEO_LOG + GEO_BIAS; }\n",
+    )
+    .unwrap();
+    fs::write(root.join("inc/geo_cfg.h"), "#define GEO_BIAS 1\n").unwrap();
+    fs::write(
+        root.join("lib/core/example.cpp"),
+        "import geo;\nint main() { return area(1, 1); }\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/test.cpp"), "int main() {}\n").unwrap();
+    fs::write(
+        root.join("app/main.cpp"),
+        "#include <cstdio>\nimport geo;\n\
+         int main() { Vec v{2, 3}; std::printf(\"%d\\n\", area(v.x, v.y)); }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod(root, &["migrate", "cmake"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    assert!(
+        manifest.contains("name = \"geo\"\nroot = \"lib/core/geo.cppm\""),
+        "{}",
+        manifest
+    );
+    assert!(!manifest.contains("-fsanitize"), "{}", manifest);
+    assert!(!manifest.contains("geo_core"), "{}", manifest);
+
+    let output = run_cmod_with_llvm(root, &["build"]);
+    assert!(output.status.success(), "{}\n{}", stderr(&output), manifest);
+    let run = Command::new(root.join("build/debug/geo-kit"))
+        .output()
+        .expect("failed to run the migrated binary");
+    assert_eq!(stdout(&run).trim(), "19");
 }
 
 // ─── Group 10: Compile Commands ─────────────────────────────────────────────
@@ -1330,6 +2048,60 @@ fn test_e2e_fmt_check_mode() {
     let _ = output.status;
 }
 
+/// `fmt --check` names the files to format by path, without calling it a
+/// build failure, and adds up a workspace's members.
+#[test]
+fn test_e2e_fmt_check_reports_unformatted_files() {
+    if !has_clang_format() {
+        eprintln!("Skipping: clang-format not available");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+         [workspace]\nmembers = [\"a\", \"b\"]\n",
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2023\"\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("src/ok.cpp"), "int ok() { return 0; }\n").unwrap();
+        fs::write(dir.join("src/main.cpp"), "int  main( ){return 0;}\n").unwrap();
+    }
+
+    let output = run_cmod(root, &["fmt", "--check"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains(
+            "2 file(s) need formatting across 2 member(s): a/src/main.cpp, b/src/main.cpp"
+        ),
+        "{}",
+        err
+    );
+    assert!(!err.contains("build failed"), "{}", err);
+
+    let output = run_cmod(&root.join("a"), &["fmt", "--check"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("1 file(s) need formatting: src/main.cpp"),
+        "{}",
+        stderr(&output)
+    );
+
+    let output = run_cmod(root, &["fmt"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod(root, &["fmt", "--check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
 #[test]
 fn test_e2e_fmt_no_clang_format() {
     let tmp = TempDir::new().unwrap();
@@ -1387,6 +2159,156 @@ fn test_e2e_tidy_detects_unused() {
     assert!(output.status.success());
     let err = stderr(&output);
     assert!(err.contains("Unused") || err.contains("unused_lib"));
+}
+
+/// A dependency used only through its headers, or through a module its
+/// interface declares under another name than its manifest's, is used:
+/// `cmod tidy --apply` used to delete both, and break the build.
+#[test]
+fn test_e2e_tidy_keeps_dependencies_used_by_header_or_module() {
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "tidyused");
+
+    let headers = tmp.path().join("libs/headers");
+    fs::create_dir_all(headers.join("include/hdr")).unwrap();
+    fs::write(
+        headers.join("cmod.toml"),
+        "[package]\nname = \"headers\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        headers.join("include/hdr/util.h"),
+        "inline int util() { return 1; }\n",
+    )
+    .unwrap();
+
+    let renamed = tmp.path().join("libs/renamed");
+    fs::create_dir_all(renamed.join("src")).unwrap();
+    fs::write(
+        renamed.join("cmod.toml"),
+        "[package]\nname = \"renamed\"\nversion = \"1.0.0\"\n\n\
+         [module]\nname = \"local.renamed\"\nroot = \"src/lib.cppm\"\n",
+    )
+    .unwrap();
+    fs::write(
+        renamed.join("src/lib.cppm"),
+        "export module vendor.actual;\nexport int actual() { return 2; }\n",
+    )
+    .unwrap();
+
+    let unused = tmp.path().join("libs/unused");
+    fs::create_dir_all(unused.join("include/other")).unwrap();
+    fs::write(
+        unused.join("cmod.toml"),
+        "[package]\nname = \"unused\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    fs::write(unused.join("include/other/x.h"), "\n").unwrap();
+
+    for (name, path) in [
+        ("headers", "./libs/headers"),
+        ("renamed", "./libs/renamed"),
+        ("unused", "./libs/unused"),
+    ] {
+        let output = run_cmod(tmp.path(), &["add", name, "--path", path]);
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+    fs::write(
+        tmp.path().join("src/main.cpp"),
+        "#include <hdr/util.h>\nimport vendor.actual;\nint main() { return util() + actual(); }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod(tmp.path(), &["tidy", "--apply"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    assert!(
+        manifest.contains("headers"),
+        "{}\n{}",
+        stderr(&output),
+        manifest
+    );
+    assert!(
+        manifest.contains("renamed"),
+        "{}\n{}",
+        stderr(&output),
+        manifest
+    );
+    assert!(
+        !manifest.contains("libs/unused"),
+        "{}\n{}",
+        stderr(&output),
+        manifest
+    );
+}
+
+/// A git dependency that is not checked out cannot be checked: tidy says
+/// so, and `--apply` keeps it.
+#[test]
+fn test_e2e_tidy_keeps_unfetched_dependencies() {
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "tidyunfetched");
+    let manifest_path = tmp.path().join("cmod.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(
+        &manifest_path,
+        manifest.replace(
+            "[dependencies]\n",
+            "[dependencies]\n\"github.com/example/absent\" = \"^1.0\"\n",
+        ),
+    )
+    .unwrap();
+
+    let output = run_cmod(tmp.path(), &["tidy", "--apply"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("not checked out"),
+        "{}",
+        stderr(&output)
+    );
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        manifest.contains("github.com/example/absent"),
+        "{}",
+        manifest
+    );
+}
+
+/// A lockfile any command saves verifies: `cmod remove` kept the hash of
+/// the lockfile it loaded, so `cmod build --verify` rejected the lockfile
+/// it had just written.
+#[test]
+fn test_e2e_lockfile_verifies_after_remove() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "lockverify");
+    let lib_dir = tmp.path().join("libs/extra");
+    fs::create_dir_all(&lib_dir).unwrap();
+    fs::write(
+        lib_dir.join("cmod.toml"),
+        "[package]\nname = \"extra\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let output = run_cmod(tmp.path(), &["add", "extra", "--path", "./libs/extra"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod(tmp.path(), &["resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(tmp.path().join("cmod.lock")).unwrap();
+    assert!(
+        lock.contains("extra") && lock.contains("integrity"),
+        "{}",
+        lock
+    );
+
+    let output = run_cmod(tmp.path(), &["remove", "extra"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(tmp.path().join("cmod.lock")).unwrap();
+    assert!(lock.contains("integrity"), "{}", lock);
+    let output = run_cmod_with_llvm(tmp.path(), &["build", "--verify"]);
+    assert!(output.status.success(), "{}", stderr(&output));
 }
 
 #[test]
@@ -1634,6 +2556,114 @@ fn test_e2e_vendor_sync() {
         "vendor --sync failed: {}",
         stderr(&output)
     );
+}
+
+/// `cmod vendor` writes the locked commit's files, which an `--offline`
+/// build then uses without fetching anything; a vendored file changed
+/// afterwards stops the build until `cmod vendor` restores it.
+#[test]
+fn test_e2e_vendored_dependency_builds_offline() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+
+    // The dependency's repository, with one commit.
+    let upstream = tmp.path().join("upstream");
+    fs::create_dir_all(upstream.join("src")).unwrap();
+    fs::write(
+        upstream.join("cmod.toml"),
+        "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2023\"\n\n\
+         [module]\nname = \"vend.dep\"\nroot = \"src/lib.cppm\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        upstream.join("src/lib.cppm"),
+        "export module vend.dep;\nexport int answer() { return 42; }\n",
+    )
+    .unwrap();
+    let repo = git2::Repository::init(&upstream).unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("t", "t@example.com").unwrap();
+    let commit = repo
+        .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+
+    let root = tmp.path().join("app");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+         [dependencies]\n\"github.com/test/dep\" = \"^1.0\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"binary\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.cpp"),
+        "import vend.dep;\nint main() { return answer() == 42 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cmod.lock"),
+        format!(
+            "version = 1\n\n[[package]]\nname = \"github.com/test/dep\"\nversion = \"1.0.0\"\n\
+             source = \"git\"\nrepo = \"{}\"\ncommit = \"{}\"\n",
+            upstream.display().to_string().replace('\\', "/"),
+            commit
+        ),
+    )
+    .unwrap();
+
+    let output = run_cmod(&root, &["vendor"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let vendored = root.join("vendor/github.com_test_dep");
+    assert!(vendored.join("src/lib.cppm").is_file());
+    assert!(
+        !vendored.join(".git").exists(),
+        "vendored with its repository"
+    );
+
+    // Offline, from vendor/ alone: nothing is fetched into build/deps.
+    let output = run_cmod_with_llvm(&root, &["--offline", "build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!root.join("build/deps").exists());
+    let run = Command::new(root.join("build/debug/app")).status().unwrap();
+    assert!(run.success());
+
+    fs::write(
+        vendored.join("src/lib.cppm"),
+        "export module vend.dep;\nexport int answer() { return 7; }\n",
+    )
+    .unwrap();
+    let output = run_cmod_with_llvm(&root, &["--offline", "build"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("src/lib.cppm changed"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Restoring it needs the commit: --offline, there is no copy to take
+    // it from; online, it is cloned again.
+    let output = run_cmod(&root, &["--offline", "vendor"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("--offline does not fetch"),
+        "{}",
+        stderr(&output)
+    );
+    let output = run_cmod(&root, &["vendor"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod_with_llvm(&root, &["--offline", "build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
 }
 
 // ─── Group 22: Cache Operations ─────────────────────────────────────────────
@@ -2059,4 +3089,1007 @@ fn test_e2e_resolve_with_path_dep() {
 
     let lockfile = fs::read_to_string(tmp.path().join("cmod.lock")).unwrap();
     assert!(lockfile.contains("pathlib"));
+}
+
+// ─── Group 29: Rebuild Correctness ──────────────────────────────────────────
+//
+// Each of these failed on v0.1.0-alpha.6: the build succeeded and linked a
+// binary built from old inputs.
+
+/// Write a manifest for a binary package with its own cache directory, so
+/// cache hits come only from this test's builds.
+fn write_rebuild_manifest(dir: &Path, name: &str, extra: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let cache = dir.join(".test-cache");
+    fs::write(
+        dir.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+             [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+             [build]\ntype = \"binary\"\n{extra}\n\
+             [cache]\nlocal_path = {cache:?}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Build with `args`, then run the binary and return its stdout.
+fn build_and_run(dir: &Path, name: &str, args: &[&str]) -> String {
+    let output = run_cmod_with_llvm(dir, args);
+    assert!(
+        output.status.success(),
+        "{:?} failed: {}",
+        args,
+        stderr(&output)
+    );
+    let run = Command::new(dir.join("build/debug").join(name))
+        .output()
+        .expect("failed to run built binary");
+    assert!(run.status.success(), "binary failed: {}", stderr(&run));
+    stdout(&run).trim().to_string()
+}
+
+/// A module interface and a plain TU that both include `include/value.h`.
+fn write_header_project(dir: &Path) {
+    write_rebuild_manifest(dir, "hdr", "include_dirs = [\"include\"]\n");
+    fs::create_dir_all(dir.join("include")).unwrap();
+    fs::write(dir.join("include/value.h"), "#define VALUE 1\n").unwrap();
+    fs::write(
+        dir.join("src/lib.cppm"),
+        "module;\n#include \"value.h\"\nexport module local.hdr;\n\
+         export int module_value() { return VALUE; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/plain.cpp"),
+        "#include \"value.h\"\nint plain_value() { return VALUE * 10; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.cpp"),
+        "import local.hdr;\n#include <cstdio>\nint plain_value();\n\
+         int main() { std::printf(\"%d %d\\n\", module_value(), plain_value()); }\n",
+    )
+    .unwrap();
+}
+
+/// Rewrite a file so its mtime moves even on coarse-grained filesystems.
+fn rewrite(path: &Path, content: &str) {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(path, content).unwrap();
+}
+
+#[test]
+fn test_e2e_header_change_rebuilds_includers() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_header_project(tmp.path());
+    assert_eq!(build_and_run(tmp.path(), "hdr", &["build"]), "1 10");
+
+    rewrite(&tmp.path().join("include/value.h"), "#define VALUE 2\n");
+    assert_eq!(build_and_run(tmp.path(), "hdr", &["build"]), "2 20");
+
+    // Touching a header without changing it rebuilds nothing.
+    rewrite(&tmp.path().join("include/value.h"), "#define VALUE 2\n");
+    let output = run_cmod_with_llvm(tmp.path(), &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("compiled"),
+        "touch should not recompile: {}",
+        stderr(&output)
+    );
+}
+
+/// `--force` skips build state and goes to the cache, whose keys used to
+/// cover only the source file: it handed back the object built with the old
+/// header.
+#[test]
+fn test_e2e_cache_key_covers_included_headers() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_header_project(tmp.path());
+    assert_eq!(build_and_run(tmp.path(), "hdr", &["build"]), "1 10");
+
+    rewrite(&tmp.path().join("include/value.h"), "#define VALUE 2\n");
+    assert_eq!(
+        build_and_run(tmp.path(), "hdr", &["build", "--force"]),
+        "2 20"
+    );
+
+    // Back to the first header: every object comes from the cache.
+    rewrite(&tmp.path().join("include/value.h"), "#define VALUE 1\n");
+    fs::remove_dir_all(tmp.path().join("build")).unwrap();
+    let output = run_cmod_with_llvm(tmp.path(), &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("3 cached"),
+        "expected all cache hits: {}",
+        stderr(&output)
+    );
+    let run = Command::new(tmp.path().join("build/debug/hdr"))
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&run).trim(), "1 10");
+}
+
+/// A TU that imports a module rebuilt earlier in the same build was checked
+/// against the previous build's state, so it stayed "up-to-date" and kept
+/// the old inlined body until the next build.
+#[test]
+fn test_e2e_module_change_rebuilds_importer_in_same_build() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(tmp.path(), "inl", "");
+    let lib = tmp.path().join("src/lib.cppm");
+    fs::write(
+        &lib,
+        "export module local.inl;\n\nexport inline int f() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/main.cpp"),
+        "import local.inl;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", f()); }\n",
+    )
+    .unwrap();
+    assert_eq!(build_and_run(tmp.path(), "inl", &["build"]), "1");
+
+    rewrite(
+        &lib,
+        "export module local.inl;\n\nexport inline int f() { return 2; }\n",
+    );
+    assert_eq!(build_and_run(tmp.path(), "inl", &["build"]), "2");
+}
+
+/// A path dependency's BMI was not an input of the TUs importing it: after
+/// the dependency changed, they stayed "up-to-date" for good.
+#[test]
+fn test_e2e_path_dependency_change_rebuilds_importer() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(
+        tmp.path(),
+        "pd",
+        "\n[dependencies]\ndep = { path = \"libs/dep\" }\n",
+    );
+    let dep = tmp.path().join("libs/dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+         [module]\nname = \"local.dep\"\nroot = \"src/lib.cppm\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    let lib = dep.join("src/lib.cppm");
+    fs::write(
+        &lib,
+        "export module local.dep;\n\nexport inline int f() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/main.cpp"),
+        "import local.dep;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", f()); }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(build_and_run(tmp.path(), "pd", &["build"]), "1");
+
+    rewrite(
+        &lib,
+        "export module local.dep;\n\nexport inline int f() { return 2; }\n",
+    );
+    assert_eq!(build_and_run(tmp.path(), "pd", &["build"]), "2");
+}
+
+// ─── Group 30: Incremental Dependencies and Links ───────────────────────────
+
+/// A root binary with a path dependency whose module has a separate
+/// implementation unit, so an implementation change reaches the root only
+/// through the dependency's archive.
+fn write_impl_dep_project(dir: &Path) -> std::path::PathBuf {
+    write_rebuild_manifest(
+        dir,
+        "app",
+        "\n[dependencies]\ndep = { path = \"libs/dep\" }\n",
+    );
+    let dep = dir.join("libs/dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+         [module]\nname = \"local.dep\"\nroot = \"src/lib.cppm\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.cppm"),
+        "export module local.dep;\n\nexport int f();\n",
+    )
+    .unwrap();
+    let imp = dep.join("src/impl.cpp");
+    fs::write(&imp, "module local.dep;\n\nint f() { return 1; }\n").unwrap();
+    fs::write(
+        dir.join("src/main.cpp"),
+        "import local.dep;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", f()); }\n",
+    )
+    .unwrap();
+    let output = run_cmod_with_llvm(dir, &["resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    imp
+}
+
+/// A build with nothing changed compiles and links nothing, including the
+/// dependency, whose objects used to be deleted before every build.
+#[test]
+fn test_e2e_noop_build_compiles_and_links_nothing() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_impl_dep_project(tmp.path());
+    assert_eq!(build_and_run(tmp.path(), "app", &["build"]), "1");
+
+    let output = run_cmod_with_llvm(tmp.path(), &["-v", "build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    for word in ["Compiled", "Cached", "Linked"] {
+        assert!(!err.contains(word), "no-op build {}: {}", word, err);
+    }
+}
+
+/// Only the dependency's archive changes; the root's objects do not. The
+/// root binary must still be relinked.
+#[test]
+fn test_e2e_dependency_implementation_change_relinks_root() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let imp = write_impl_dep_project(tmp.path());
+    assert_eq!(build_and_run(tmp.path(), "app", &["build"]), "1");
+
+    rewrite(&imp, "module local.dep;\n\nint f() { return 2; }\n");
+    assert_eq!(build_and_run(tmp.path(), "app", &["build"]), "2");
+}
+
+/// Object names encode the source path, so a moved checkout leaves the old
+/// location's objects in the dependency's obj/ directory. They must not be
+/// linked in (duplicate symbols) or survive the build.
+#[test]
+fn test_e2e_moved_checkout_prunes_stale_objects() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let first = tmp.path().join("first");
+    fs::create_dir_all(&first).unwrap();
+    write_impl_dep_project(&first);
+    assert_eq!(build_and_run(&first, "app", &["build"]), "1");
+
+    let moved = tmp.path().join("moved");
+    fs::rename(&first, &moved).unwrap();
+    assert_eq!(build_and_run(&moved, "app", &["build"]), "1");
+
+    let obj_dir = moved.join("libs/dep/build/debug/obj");
+    for entry in fs::read_dir(&obj_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains("first"),
+            "stale object from the old location survived: {}",
+            name
+        );
+    }
+}
+
+// ─── Group 31: Dry Run and Explain ──────────────────────────────────────────
+
+/// `build --dry-run` names what would rebuild and why, and builds nothing.
+#[test]
+fn test_e2e_dry_run_reports_without_building() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_header_project(tmp.path());
+    assert_eq!(build_and_run(tmp.path(), "hdr", &["build"]), "1 10");
+
+    let output = run_cmod_with_llvm(tmp.path(), &["build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("0 of 4 build steps would run"),
+        "{}",
+        stdout(&output)
+    );
+
+    rewrite(&tmp.path().join("include/value.h"), "#define VALUE 2\n");
+    let state = tmp.path().join("build/debug/.cmod-build-state.json");
+    let state_before = fs::read(&state).unwrap();
+    let output = run_cmod_with_llvm(tmp.path(), &["build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("included header changed"), "{}", out);
+    assert!(out.contains("4 of 4 build steps would run"), "{}", out);
+
+    // Nothing was built or recorded.
+    assert_eq!(fs::read(&state).unwrap(), state_before);
+    let run = Command::new(tmp.path().join("build/debug/hdr"))
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&run).trim(), "1 10");
+}
+
+/// A dry run of a project never built writes nothing at all.
+#[test]
+fn test_e2e_dry_run_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    init_project_with_source(tmp.path(), "dry");
+    let output = run_cmod(tmp.path(), &["build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("no previous build state"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(!tmp.path().join("build").exists());
+    assert!(!tmp.path().join("cmod.lock").exists());
+}
+
+/// `explain` reports the reason the build would act on, not a cache-key
+/// guess.
+#[test]
+fn test_e2e_explain_reports_header_change() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_header_project(tmp.path());
+    assert_eq!(build_and_run(tmp.path(), "hdr", &["build"]), "1 10");
+
+    let output = run_cmod_with_llvm(tmp.path(), &["explain", "local.hdr"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("UP TO DATE"),
+        "{}",
+        stdout(&output)
+    );
+
+    rewrite(&tmp.path().join("include/value.h"), "#define VALUE 2\n");
+    let output = run_cmod_with_llvm(tmp.path(), &["explain", "local.hdr"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("NEEDS REBUILD"), "{}", out);
+    assert!(out.contains("included header changed"), "{}", out);
+}
+
+/// A dry run never resolves: without `cmod.lock` it still examines path
+/// dependencies (a locked-mode dry run used to fail here), and it does not
+/// write a lockfile.
+#[test]
+fn test_e2e_dry_run_without_lockfile_examines_path_deps() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let imp = write_impl_dep_project(tmp.path());
+    assert_eq!(build_and_run(tmp.path(), "app", &["build"]), "1");
+    fs::remove_file(tmp.path().join("cmod.lock")).unwrap();
+
+    rewrite(&imp, "module local.dep;\n\nint f() { return 2; }\n");
+    let output = run_cmod_with_llvm(tmp.path(), &["build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("impl.cpp): source file changed"), "{}", out);
+    assert!(
+        out.contains("link build/debug/app: link inputs changed"),
+        "{}",
+        out
+    );
+    assert!(!tmp.path().join("cmod.lock").exists());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["explain", "main"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+/// With a lockfile, a dry run of an up-to-date project with a path
+/// dependency reports nothing to do. It used to report the dependency as
+/// "not checked out at the locked commit", as if it were a git dependency.
+#[test]
+fn test_e2e_dry_run_with_lockfile_skips_path_deps() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_impl_dep_project(tmp.path());
+    assert_eq!(build_and_run(tmp.path(), "app", &["build"]), "1");
+
+    let output = run_cmod_with_llvm(tmp.path(), &["build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(!out.contains("not checked out"), "{}", out);
+    assert!(out.contains("\n0 of "), "{}", out);
+}
+
+/// A workspace member that depends on several members is not relinked by a
+/// no-op build. The members' objects were passed to the link in hash-set
+/// order, which differs between runs, so the link key changed every time.
+#[test]
+fn test_e2e_workspace_noop_build_links_nothing() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_three_member_workspace(root);
+
+    let output = run_cmod_with_llvm(root, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // Three members give six possible orders: one rebuild can match by luck.
+    for _ in 0..3 {
+        let output = run_cmod_with_llvm(root, &["-v", "build"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let err = stderr(&output);
+        assert!(
+            !err.contains("Linked"),
+            "no-op workspace build relinked: {}",
+            err
+        );
+    }
+    let run = Command::new(root.join("build/debug/app/app"))
+        .status()
+        .expect("failed to run built binary");
+    assert!(run.success());
+}
+
+/// Whether `clang-scan-deps` runs, with the PATH `run_cmod_with_llvm` uses.
+fn has_clang_scan_deps() -> bool {
+    let path = format!(
+        "/opt/homebrew/opt/llvm/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let scanner = std::env::var_os("SCAN_DEPS").unwrap_or_else(|| "clang-scan-deps".into());
+    Command::new(scanner)
+        .arg("--version")
+        .env("PATH", path)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Imports come from the preprocessed source: an `import` inside `#if 0`
+/// is not one. The source-text extractor saw it, and with it a cycle
+/// between `local.a` and `local.b`. Every clang-scan-deps run used to fail
+/// (the compiler was missing from its command line), so it was never used.
+/// Results are kept until the source changes.
+#[test]
+fn test_e2e_scan_follows_the_preprocessor_and_is_cached() {
+    if !has_llvm_clang() || !has_clang_scan_deps() {
+        eprintln!("Skipping: LLVM Clang or clang-scan-deps not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(tmp.path(), "scan", "");
+    let src = tmp.path().join("src");
+    fs::write(
+        src.join("a.cppm"),
+        "export module local.a;\n#if 0\nimport local.b;\n#endif\nexport int a() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("b.cppm"),
+        "export module local.b;\nimport local.a;\nexport int b() { return a() + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.cpp"),
+        "import local.b;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", b()); }\n",
+    )
+    .unwrap();
+
+    // Scan through a wrapper that fails once `scan-off` exists. The second
+    // build can only succeed from cached results: falling back to the
+    // source text would see the `#if 0` cycle.
+    let build = |scanner: &Path| {
+        let path = format!(
+            "/opt/homebrew/opt/llvm/bin:{}",
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(["-v", "build"])
+            .current_dir(tmp.path())
+            .env("PATH", path)
+            .env("SCAN_DEPS", scanner)
+            .output()
+            .expect("failed to run cmod")
+    };
+    let scanner = tmp.path().join("scan-wrapper.sh");
+    let real = std::env::var_os("SCAN_DEPS").unwrap_or_else(|| "clang-scan-deps".into());
+    fs::write(
+        &scanner,
+        format!(
+            "#!/bin/sh\n[ -e {off:?} ] && [ \"$1\" != --version ] && exit 97\nexec {real:?} \"$@\"\n",
+            off = tmp.path().join("scan-off"),
+            real = real,
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&scanner, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let scanner = std::path::PathBuf::from(&real);
+
+    let output = build(&scanner);
+    assert!(output.status.success(), "{}", stderr(&output));
+    if cfg!(unix) {
+        fs::write(tmp.path().join("scan-off"), "").unwrap();
+        let output = build(&scanner);
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+    let run = Command::new(tmp.path().join("build/debug/scan"))
+        .output()
+        .expect("failed to run built binary");
+    assert_eq!(stdout(&run).trim(), "2");
+
+    let state: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join("build/debug/.cmod-scan-state.json")).unwrap(),
+    )
+    .unwrap();
+    let records = state["outputs"].as_object().unwrap();
+    assert_eq!(records.len(), 3, "{:#}", state);
+    let main = records
+        .iter()
+        .find(|(path, _)| path.ends_with("main.cpp"))
+        .map(|(_, record)| record)
+        .unwrap();
+    assert_eq!(main["data"], serde_json::json!(["local.b"]), "{:#}", state);
+}
+
+/// An interface not named `.cppm` is compiled with `-x c++-module`, and
+/// scanned the same way. Scanned as plain C++, its scan failed on every
+/// build and was never cached.
+#[test]
+fn test_e2e_scan_handles_ixx_interfaces() {
+    if !has_llvm_clang() || !has_clang_scan_deps() {
+        eprintln!("Skipping: LLVM Clang or clang-scan-deps not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(tmp.path(), "ixx", "");
+    fs::write(
+        tmp.path().join("src/lib.ixx"),
+        "export module local.ixx;\nexport int v() { return 7; }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/main.cpp"),
+        "import local.ixx;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", v()); }\n",
+    )
+    .unwrap();
+    assert_eq!(build_and_run(tmp.path(), "ixx", &["build"]), "7");
+
+    let state: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join("build/debug/.cmod-scan-state.json")).unwrap(),
+    )
+    .unwrap();
+    let records = state["outputs"].as_object().unwrap();
+    assert!(
+        records.keys().any(|path| path.ends_with("lib.ixx")),
+        "{:#}",
+        state
+    );
+}
+
+/// A g++ that writes P1689 (`-fdeps-*`, GCC 14+): `g++-14`, or `g++`.
+#[cfg(target_os = "linux")]
+fn gcc_with_scanner() -> Option<&'static str> {
+    ["g++-14", "g++"].into_iter().find(|gxx| {
+        Command::new(gxx)
+            .arg("-dumpversion")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| stdout(&o).trim().split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 14)
+    })
+}
+
+/// A fresh GCC build records every unit's headers, so the next build has
+/// nothing to do. g++ lists the module mapper cmod writes just before each
+/// compile, whose mtime often fell in the compile's first millisecond:
+/// headers went unrecorded, and every unit compiled twice.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_e2e_gcc_first_build_is_complete() {
+    let Some(gxx) = gcc_with_scanner() else {
+        eprintln!("Skipping: no g++ 14+ found");
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(tmp.path(), "gfirst", "");
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        manifest.replace("compiler = \"clang\"", "compiler = \"gcc\""),
+    )
+    .unwrap();
+    let src = tmp.path().join("src");
+    for i in 0..4 {
+        fs::write(
+            src.join(format!("m{i}.cppm")),
+            format!("export module local.m{i};\nexport int f{i}() {{ return {i}; }}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        src.join("main.cpp"),
+        "import local.m0;\nimport local.m1;\nimport local.m2;\nimport local.m3;\n\
+         int main() { return f0() + f1() + f2() + f3() == 6 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    let cmod = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(args)
+            .current_dir(tmp.path())
+            .env("CXX", gxx)
+            .output()
+            .expect("failed to run cmod")
+    };
+
+    let output = cmod(&["build", "--no-cache"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = cmod(&["build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        report.contains("0 of 6 build steps would run"),
+        "{}",
+        report
+    );
+}
+
+/// A shared library is compiled as position-independent code, and so are
+/// the dependencies linked into it. g++ compiles PIE objects by default,
+/// which cannot go into a shared object: every shared library with an
+/// object referring to external data failed to link.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_e2e_gcc_shared_lib_with_a_dependency_links() {
+    let Some(gxx) = gcc_with_scanner() else {
+        eprintln!("Skipping: no g++ 14+ found");
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(
+        tmp.path(),
+        "shared",
+        "\n[dependencies]\ndep = { path = \"libs/dep\" }\n",
+    );
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        manifest
+            .replace("compiler = \"clang\"", "compiler = \"gcc\"")
+            .replace("type = \"binary\"", "type = \"shared-lib\""),
+    )
+    .unwrap();
+    let dep = tmp.path().join("libs/dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+         [module]\nname = \"local.dep\"\nroot = \"src/lib.cppm\"\n\n\
+         [toolchain]\ncompiler = \"gcc\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    // Both refer to `stdout`, data defined outside the library.
+    fs::write(
+        dep.join("src/lib.cppm"),
+        "module;\n#include <cstdio>\nexport module local.dep;\n\
+         export void say(const char* s) { std::fputs(s, stdout); }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/lib.cppm"),
+        "module;\n#include <cstdio>\nexport module local.shared;\nimport local.dep;\n\
+         export void hello() { say(\"hello\\n\"); std::fflush(stdout); }\n",
+    )
+    .unwrap();
+    let cmod = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(args)
+            .current_dir(tmp.path())
+            .env("CXX", gxx)
+            .output()
+            .expect("failed to run cmod")
+    };
+    let output = cmod(&["resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = cmod(&["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(tmp.path().join("build/debug/libshared.so").exists());
+}
+
+/// GCC packages are scanned by g++ itself: the `#if 0` import is not one,
+/// and results are kept until the source changes, as with clang-scan-deps.
+/// Linux only: CI covers the GCC backend there.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_e2e_gcc_scan_follows_the_preprocessor_and_is_cached() {
+    let Some(gxx) = gcc_with_scanner() else {
+        eprintln!("Skipping: no g++ 14+ found");
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(tmp.path(), "gscan", "");
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        manifest.replace("compiler = \"clang\"", "compiler = \"gcc\""),
+    )
+    .unwrap();
+    let src = tmp.path().join("src");
+    fs::write(src.join("config.h"), "#define USE_B 0\n").unwrap();
+    fs::write(
+        src.join("a.cppm"),
+        "module;\n#include \"config.h\"\nexport module local.a;\n\
+         #if USE_B\nimport local.b;\n#endif\nexport int a() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("b.cppm"),
+        "export module local.b;\nimport local.a;\nexport int b() { return a() + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.cpp"),
+        "import local.b;\nint main() { return b() == 2 ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    // Compile through a wrapper whose scans fail once `scan-off` exists:
+    // the second build can only succeed from cached results.
+    let wrapper = tmp.path().join("gxx-wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ -e {off:?} ]; then\n  for arg; do\n    \
+             case \"$arg\" in -fdeps-format=*) exit 97;; esac\n  done\nfi\n\
+             exec {gxx} \"$@\"\n",
+            off = tmp.path().join("scan-off"),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(["-v", "build"])
+            .current_dir(tmp.path())
+            .env("CXX", &wrapper)
+            .output()
+            .expect("failed to run cmod")
+    };
+
+    let output = build();
+    assert!(output.status.success(), "{}", stderr(&output));
+    fs::write(tmp.path().join("scan-off"), "").unwrap();
+    let output = build();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let run = Command::new(tmp.path().join("build/debug/gscan"))
+        .status()
+        .expect("failed to run built binary");
+    assert!(run.success());
+
+    // The header the scan read decides the imports: turning the import on
+    // scans again (and finds the cycle).
+    fs::remove_file(tmp.path().join("scan-off")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(src.join("config.h"), "#define USE_B 1\n").unwrap();
+    let output = build();
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("circular"), "{}", stderr(&output));
+}
+
+/// Every entry of `compile_commands.json` compiles, after a build, for a
+/// package with a partition and a path dependency. Entries lacked the
+/// partition's BMI (`:part` imports were not resolved) and every path
+/// dependency's, so clangd reported "module not found" on code that built.
+#[test]
+fn test_e2e_compile_commands_entries_compile() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_impl_dep_project(tmp.path());
+    let src = tmp.path().join("src");
+    fs::write(
+        src.join("lib.cppm"),
+        "export module local.app;\nexport import :part;\nexport int app() { return part() + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("part.cppm"),
+        "export module local.app:part;\nexport int part() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.cpp"),
+        "import local.app;\nimport local.dep;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", app() + f()); }\n",
+    )
+    .unwrap();
+    assert_eq!(build_and_run(tmp.path(), "app", &["build"]), "3");
+
+    let output = run_cmod_with_llvm(tmp.path(), &["compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let db: Vec<serde_json::Value> = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join("compile_commands.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.len(), 3, "{:#?}", db);
+    assert_entries_compile(&db, &tmp.path().join("entry.o"));
+}
+
+/// A workspace of library members `a`, `b` and `c`, and a binary member
+/// `app` that imports all three and returns 0 when they add up to 3.
+fn write_three_member_workspace(root: &Path) {
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+         [workspace]\nmembers = [\"a\", \"b\", \"c\", \"app\"]\n",
+    )
+    .unwrap();
+    let member = |name: &str, build_type: &str, deps: &str| {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+                 [module]\nname = \"local.{name}\"\nroot = \"src/lib.cppm\"\n\n\
+                 [dependencies]\n{deps}\n\
+                 [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+                 [build]\ntype = \"{build_type}\"\n"
+            ),
+        )
+        .unwrap();
+        dir
+    };
+    for name in ["a", "b", "c"] {
+        let dir = member(name, "static-lib", "");
+        fs::write(
+            dir.join("src/lib.cppm"),
+            format!("export module local.{name};\n\nexport int {name}() {{ return 1; }}\n"),
+        )
+        .unwrap();
+    }
+    let app = member(
+        "app",
+        "binary",
+        "a = { path = \"../a\" }\nb = { path = \"../b\" }\nc = { path = \"../c\" }\n",
+    );
+    fs::write(
+        app.join("src/lib.cppm"),
+        "export module local.app;\nimport local.a;\nimport local.b;\nimport local.c;\n\n\
+         export int total() { return a() + b() + c(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.cpp"),
+        "import local.app;\n\nint main() { return total() == 3 ? 0 : 1; }\n",
+    )
+    .unwrap();
+}
+
+/// Run every entry of a `compile_commands.json`, writing to `out`, and
+/// fail with the compiler's error if one does not compile.
+fn assert_entries_compile(db: &[serde_json::Value], out: &Path) {
+    for entry in db {
+        let mut args: Vec<String> = entry["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect();
+        let o = args.iter().position(|a| a == "-o").unwrap();
+        args[o + 1] = out.display().to_string();
+        let path = format!(
+            "/opt/homebrew/opt/llvm/bin:{}",
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = Command::new(&args[0])
+            .args(&args[1..])
+            .current_dir(entry["directory"].as_str().unwrap())
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}: {}",
+            entry["file"],
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
+
+/// A workspace root gets one database with every member's entries, each
+/// compiling with the upstream members' BMIs. It used to warn "no source
+/// files" and write nothing.
+#[test]
+fn test_e2e_workspace_compile_commands() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_three_member_workspace(tmp.path());
+
+    // Before any build, members already get the upstream members' BMIs,
+    // at the paths the build will write them to.
+    let output = run_cmod_with_llvm(tmp.path(), &["compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let db = fs::read_to_string(tmp.path().join("compile_commands.json")).unwrap();
+    for module in ["local.a", "local.b", "local.c"] {
+        assert!(db.contains(&format!("-fmodule-file={module}=")), "{}", db);
+    }
+
+    let output = run_cmod_with_llvm(tmp.path(), &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = run_cmod_with_llvm(tmp.path(), &["compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let db: Vec<serde_json::Value> = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join("compile_commands.json")).unwrap(),
+    )
+    .unwrap();
+    let mut files: Vec<String> = db
+        .iter()
+        .map(|e| {
+            let file = Path::new(e["file"].as_str().unwrap());
+            let member = file.parent().unwrap().parent().unwrap();
+            format!(
+                "{}/{}",
+                member.file_name().unwrap().to_string_lossy(),
+                file.file_name().unwrap().to_string_lossy()
+            )
+        })
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "a/lib.cppm",
+            "app/lib.cppm",
+            "app/main.cpp",
+            "b/lib.cppm",
+            "c/lib.cppm"
+        ]
+    );
+    assert_entries_compile(&db, &tmp.path().join("entry.o"));
 }

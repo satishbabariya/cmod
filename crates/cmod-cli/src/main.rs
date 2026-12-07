@@ -74,6 +74,11 @@ enum Commands {
         /// Project name (defaults to directory name)
         #[arg(long)]
         name: Option<String>,
+
+        /// Version control: a git repository and a .gitignore for build/
+        /// (`git`, the default), or none
+        #[arg(long, value_enum, default_value = "git")]
+        vcs: commands::init::Vcs,
     },
 
     /// Add a dependency
@@ -148,6 +153,10 @@ enum Commands {
         /// Worker endpoints for distributed builds (comma-separated URLs)
         #[arg(long, value_delimiter = ',')]
         workers: Vec<String>,
+
+        /// Print what would be rebuilt and why, without building
+        #[arg(long, short = 'n')]
+        dry_run: bool,
     },
 
     /// Run module tests
@@ -164,7 +173,7 @@ enum Commands {
         #[arg(long, short = 'f')]
         filter: Option<String>,
 
-        /// Maximum parallel test execution jobs (0 = auto)
+        /// Test binaries to compile and run in parallel (0 = auto)
         #[arg(long, short, default_value = "0")]
         jobs: usize,
 
@@ -521,7 +530,11 @@ fn main() {
     let shell = Shell::new(cli.verbosity());
 
     let result = match cli.command {
-        Commands::Init { workspace, name } => commands::init::run(workspace, name, &shell),
+        Commands::Init {
+            workspace,
+            name,
+            vcs,
+        } => commands::init::run(workspace, name, vcs, &shell),
         Commands::Add {
             dep,
             git,
@@ -560,24 +573,34 @@ fn main() {
             timings,
             distributed,
             workers,
-        } => commands::build::run(
-            release,
-            cli.locked,
-            cli.offline,
-            &shell,
-            cli.target,
-            jobs,
-            force,
-            remote_cache,
-            no_hooks,
-            verify,
-            timings,
-            &cli.features,
-            cli.no_default_features,
-            cli.no_cache,
-            distributed,
-            workers,
-        ),
+            dry_run,
+        } => {
+            let report = dry_run.then(|| std::sync::Arc::new(Default::default()));
+            commands::build::run(
+                release,
+                cli.locked,
+                cli.offline,
+                &shell,
+                cli.target,
+                jobs,
+                force,
+                remote_cache,
+                no_hooks,
+                verify,
+                timings,
+                &cli.features,
+                cli.no_default_features,
+                cli.no_cache,
+                distributed,
+                workers,
+                report.clone(),
+            )
+            .map(|()| {
+                if let Some(report) = &report {
+                    commands::build::print_dry_run(report);
+                }
+            })
+        }
         Commands::Test {
             release,
             name,
@@ -637,12 +660,23 @@ fn main() {
         } => commands::graph::run(format, filter, status, critical_path, timing, &shell),
         Commands::Audit => commands::audit::run(&shell),
         Commands::Status => commands::status::run(&shell),
-        Commands::Explain { module } => commands::explain::run(module, &shell),
+        Commands::Explain { module } => commands::explain::run(
+            module,
+            &shell,
+            &commands::explain::BuildFlags {
+                locked: cli.locked,
+                offline: cli.offline,
+                target: cli.target.clone(),
+                features: cli.features.clone(),
+                no_default_features: cli.no_default_features,
+                no_cache: cli.no_cache,
+            },
+        ),
         Commands::Toolchain { action } => match action {
             ToolchainAction::Show => commands::toolchain::show(&shell),
             ToolchainAction::Check => commands::toolchain::check(&shell),
         },
-        Commands::Vendor { sync } => commands::vendor::run(sync, &shell),
+        Commands::Vendor { sync } => commands::vendor::run(sync, cli.offline, &shell),
         Commands::Lint {
             deny_warnings,
             package,
@@ -680,7 +714,7 @@ fn main() {
             PluginAction::Run { name, args } => commands::plugin::run_plugin(&name, &args, &shell),
         },
         Commands::Plan => commands::build::plan(&shell, cli.target.clone()),
-        Commands::EmitCmake => commands::build::emit_cmake(&shell),
+        Commands::EmitCmake => commands::emit_cmake::run(&shell),
         Commands::Migrate { from } => match from {
             MigrateFrom::Cmake { path } => commands::migrate::run(path, &shell),
         },
@@ -721,7 +755,7 @@ fn error_hint(e: &cmod_core::error::CmodError) -> Option<&'static str> {
         }
         CmodError::GitRepoNotFound { .. } => Some("check the Git URL and your network connection"),
         CmodError::CircularDependency { .. } => {
-            Some("review your dependency graph with `cmod deps --tree`")
+            Some("each one imports the next (workspace members: depends on it by path); remove one of those edges")
         }
         _ => None,
     }

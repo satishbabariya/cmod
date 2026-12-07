@@ -32,7 +32,8 @@ cmod/
 │   │   │   ├── main.rs                    # Entry point, clap parsing, subcommand dispatch
 │   │   │   └── commands/                  # One file per subcommand, plus:
 │   │   │       ├── common.rs              # Shared helpers: dep clone, topo sort, artifact collection
-│   │   │       ├── build.rs               # cmod build + plan + emit-cmake + lifecycle hooks
+│   │   │       ├── build.rs               # cmod build + plan + lifecycle hooks
+│   │   │       ├── emit_cmake.rs          # cmod emit-cmake (CMake 3.28+ CXX_MODULES targets)
 │   │   │       ├── migrate.rs             # cmod migrate (from CMake)
 │   │   │       ├── plugin.rs              # cmod plugin
 │   │   │       ├── plugin_sandbox.rs      # Plugin sandbox enforcement
@@ -61,9 +62,10 @@ cmod/
 │   ├── cmod-build/                        # Build orchestration
 │   │   └── src/
 │   │       ├── compiler.rs                # CompilerBackend trait + Clang/GCC/MSVC backends + factory
+│   │       ├── depfile.rs                 # Compiler-reported header deps (-MD depfiles, MSVC /sourceDependencies)
 │   │       ├── distributed.rs             # Remote worker pool for distributed builds
 │   │       ├── graph.rs                   # ModuleGraph DAG + topological/critical-path sort
-│   │       ├── incremental.rs             # BuildState + rebuild detection (powers cmod explain)
+│   │       ├── incremental.rs             # BuildState + rebuild detection (sources, headers, dep BMIs)
 │   │       ├── plan.rs                    # BuildPlan IR + compile_commands generation
 │   │       └── runner.rs                  # Parallel build execution + source discovery/classification
 │   ├── cmod-cache/                        # Artifact caching
@@ -71,7 +73,7 @@ cmod/
 │   │       ├── bmi.rs                     # BMI package export/import + compatibility keys
 │   │       ├── cache.rs                   # ArtifactCache (store/get/evict, zstd, TTL/size eviction)
 │   │       ├── distribution.rs            # BMI variant index + HTTP distributor
-│   │       ├── key.rs                     # CacheKey computation (SHA-256, incl. compiler version)
+│   │       ├── key.rs                     # CacheKey computation (SHA-256, incl. compiler version, header sets)
 │   │       └── remote.rs                  # RemoteCache trait + HTTP client
 │   ├── cmod-workspace/                    # Workspace management
 │   │   └── src/

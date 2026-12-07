@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,10 @@ pub struct BuildNode {
     pub dependencies: Vec<String>,
     /// Output artifact paths.
     pub outputs: Vec<PathBuf>,
+    /// Modules this node imports that this plan does not build (those of
+    /// git, path and workspace dependencies). Their BMIs are inputs too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_imports: Vec<String>,
 }
 
 /// A complete build plan — an ordered sequence of build nodes.
@@ -91,6 +95,11 @@ impl BuildPlan {
                         source: Some(graph_node.source.clone()),
                         dependencies: deps,
                         outputs: vec![pcm_path.clone(), obj_path.clone()],
+                        external_imports: graph
+                            .external_imports
+                            .get(node_id)
+                            .cloned()
+                            .unwrap_or_default(),
                     };
 
                     pcm_paths.insert(module_name.clone(), pcm_path);
@@ -125,6 +134,11 @@ impl BuildPlan {
                         source: Some(graph_node.source.clone()),
                         dependencies: deps,
                         outputs: vec![obj_path.clone()],
+                        external_imports: graph
+                            .external_imports
+                            .get(node_id)
+                            .cloned()
+                            .unwrap_or_default(),
                     };
 
                     obj_paths.push(obj_path);
@@ -149,6 +163,11 @@ impl BuildPlan {
                         source: Some(graph_node.source.clone()),
                         dependencies: deps,
                         outputs: vec![obj_path.clone()],
+                        external_imports: graph
+                            .external_imports
+                            .get(node_id)
+                            .cloned()
+                            .unwrap_or_default(),
                     };
 
                     obj_paths.push(obj_path);
@@ -186,6 +205,7 @@ impl BuildPlan {
                 source: None,
                 dependencies: link_deps,
                 outputs: vec![link_output],
+                external_imports: Vec::new(),
             });
         }
 
@@ -214,6 +234,52 @@ impl BuildPlan {
         map
     }
 
+    /// Remove files in `obj/` and `pcm/` that no node of this plan outputs:
+    /// objects and BMIs of sources since deleted or renamed, or from a
+    /// checkout that was elsewhere (output names encode the source path).
+    /// A node's sidecars (`<output>.d`, `.json`, `.map`) are kept with it.
+    /// Returns how many files were removed.
+    ///
+    /// This replaces clearing both directories before every dependency
+    /// build, which kept stale objects out of the `obj/` listing but also
+    /// made every dependency rebuild or restore every object.
+    pub fn prune_stale_outputs(&self) -> usize {
+        let outputs: std::collections::HashSet<std::ffi::OsString> = self
+            .nodes
+            .iter()
+            .filter(|n| n.kind != NodeKind::Link)
+            .flat_map(|n| n.outputs.iter())
+            .filter_map(|o| o.file_name().map(|f| f.to_os_string()))
+            .collect();
+        let belongs = |name: &std::ffi::OsStr| {
+            let name = name.to_string_lossy();
+            outputs.iter().any(|output| {
+                let output = output.to_string_lossy();
+                name == output
+                    || name
+                        .strip_prefix(output.as_ref())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+        };
+
+        let mut removed = 0;
+        for dir in [self.build_dir.join("obj"), self.build_dir.join("pcm")] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+                if is_file
+                    && !belongs(&entry.file_name())
+                    && std::fs::remove_file(entry.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     /// Get all object file paths for linking.
     pub fn object_paths(&self) -> Vec<PathBuf> {
         let mut objs = Vec::new();
@@ -234,6 +300,28 @@ impl BuildPlan {
             }
         }
         objs
+    }
+
+    /// Module names of the interfaces `node` depends on, directly or
+    /// transitively, in sorted order.
+    fn interface_closure(&self, node: &BuildNode) -> BTreeSet<String> {
+        let by_id: HashMap<&str, &BuildNode> =
+            self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut seen = HashSet::new();
+        let mut names = BTreeSet::new();
+        let mut stack: Vec<&str> = node.dependencies.iter().map(String::as_str).collect();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(name) = id.strip_prefix("interface:") {
+                names.insert(name.to_string());
+            }
+            if let Some(dep) = by_id.get(id) {
+                stack.extend(dep.dependencies.iter().map(String::as_str));
+            }
+        }
+        names
     }
 
     /// Generate a compile_commands.json-compatible list from this build plan.
@@ -261,12 +349,12 @@ impl BuildPlan {
             let mut arguments = vec![backend.compiler_path().display().to_string()];
             arguments.extend(backend.common_flags());
 
-            // Add dependency PCM references
-            for dep_id in &node.dependencies {
-                if let Some(name) = dep_id.strip_prefix("interface:") {
-                    if let Some(pcm_path) = pcm_paths.get(name) {
-                        arguments.push(format!("-fmodule-file={}={}", name, pcm_path.display()));
-                    }
+            // Add the BMIs of every interface the node depends on, directly
+            // or through one: importing a module that re-exports another
+            // (`export import :part;`) needs that one's BMI too.
+            for name in self.interface_closure(node) {
+                if let Some(pcm_path) = pcm_paths.get(&name) {
+                    arguments.push(format!("-fmodule-file={}={}", name, pcm_path.display()));
                 }
             }
 
@@ -339,6 +427,64 @@ mod tests {
     use super::*;
     use crate::graph::{ModuleGraph, ModuleNode};
     use cmod_core::types::ModuleUnitKind;
+
+    #[test]
+    fn test_prune_stale_outputs_keeps_plan_outputs_and_sidecars() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut graph = ModuleGraph::new();
+        graph.add_node(ModuleNode {
+            id: "m".to_string(),
+            name: "local.m".to_string(),
+            kind: ModuleUnitKind::InterfaceUnit,
+            source: PathBuf::from("src/m.cppm"),
+            package: "test".to_string(),
+            imports: vec![],
+            partition_of: None,
+        });
+        let plan = BuildPlan::from_graph(
+            &graph,
+            tmp.path(),
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::StaticLib,
+            Some("test"),
+            "pcm",
+        )
+        .unwrap();
+
+        let obj = tmp.path().join("obj");
+        let pcm = tmp.path().join("pcm");
+        std::fs::create_dir_all(&obj).unwrap();
+        std::fs::create_dir_all(&pcm).unwrap();
+        for keep in [
+            obj.join("local_m.o"),
+            obj.join("local_m.o.d"),
+            pcm.join("local_m.pcm"),
+            pcm.join("local_m.pcm.map"),
+        ] {
+            std::fs::write(&keep, "").unwrap();
+        }
+        for stale in [
+            obj.join("_old_checkout_src_gone_cpp.o"),
+            obj.join("_old_checkout_src_gone_cpp.o.d"),
+            obj.join("local_m.obj"),
+            pcm.join("local_old.pcm"),
+        ] {
+            std::fs::write(&stale, "").unwrap();
+        }
+
+        assert_eq!(plan.prune_stale_outputs(), 4);
+        let mut left: Vec<String> = std::fs::read_dir(&obj)
+            .unwrap()
+            .chain(std::fs::read_dir(&pcm).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec!["local_m.o", "local_m.o.d", "local_m.pcm", "local_m.pcm.map"]
+        );
+    }
 
     #[test]
     fn test_build_plan_bmi_extension_flows_into_outputs() {
@@ -821,6 +967,53 @@ mod tests {
         assert!(commands[0].arguments.contains(&"--precompile".to_string()));
         assert_eq!(commands[1].file, "src/app.cpp");
         assert!(commands[1].arguments.contains(&"-c".to_string()));
+    }
+
+    /// A TU importing `mid`, which imports `base`, gets both BMIs: clang
+    /// needs the BMIs of re-exported modules too.
+    #[test]
+    fn test_compile_commands_pass_transitive_bmis() {
+        let mut graph = ModuleGraph::new();
+        for (name, kind, imports) in [
+            ("base", ModuleUnitKind::InterfaceUnit, vec![]),
+            (
+                "mid",
+                ModuleUnitKind::InterfaceUnit,
+                vec!["base".to_string()],
+            ),
+            ("app", ModuleUnitKind::LegacyUnit, vec!["mid".to_string()]),
+        ] {
+            graph.add_node(ModuleNode {
+                id: name.to_string(),
+                name: name.to_string(),
+                kind,
+                source: PathBuf::from(format!("src/{}.cppm", name)),
+                package: "test".to_string(),
+                imports,
+                partition_of: None,
+            });
+        }
+        let plan = BuildPlan::from_graph(
+            &graph,
+            &PathBuf::from("/tmp/build"),
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::Binary,
+            None,
+            "pcm",
+        )
+        .unwrap();
+        let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
+        let commands = plan.compile_commands(&backend, Path::new("/project"));
+        let app = commands.iter().find(|c| c.file == "src/app.cppm").unwrap();
+        let module_files: Vec<&String> = app
+            .arguments
+            .iter()
+            .filter(|a| a.starts_with("-fmodule-file="))
+            .collect();
+        assert_eq!(module_files.len(), 2, "{:?}", app.arguments);
+        assert!(module_files[0].starts_with("-fmodule-file=base="));
+        assert!(module_files[1].starts_with("-fmodule-file=mid="));
     }
 
     #[test]

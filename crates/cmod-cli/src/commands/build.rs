@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use cmod_build::compiler::BackendConfig;
 use cmod_build::graph::{ModuleGraph, ModuleNode};
-use cmod_build::runner::{self, BuildRunner, BuildStats};
+use cmod_build::incremental::HeaderState;
+use cmod_build::runner::{self, BuildRunner, BuildStats, DryRunReport};
 use cmod_cache::{ArtifactCache, RemoteCacheMode};
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
@@ -31,6 +32,7 @@ pub fn run(
     no_cache: bool,
     distributed: bool,
     workers: Vec<String>,
+    dry_run: Option<Arc<DryRunReport>>,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let mut config = Config::load(&cwd)?;
@@ -41,6 +43,13 @@ pub fn run(
         Profile::Debug
     };
     config.locked = locked;
+    let no_hooks = no_hooks || dry_run.is_some();
+    // Present tense for what a dry run does instead of building.
+    let building = if dry_run.is_some() {
+        "Checking"
+    } else {
+        "Building"
+    };
     config.offline = offline;
     if let Some(t) = target_override {
         config.target = Some(t);
@@ -70,16 +79,17 @@ pub fn run(
             &effective_remote_url,
             timings,
             no_cache,
+            &dry_run,
         );
     }
 
     shell.status(
-        "Building",
+        building,
         format!("{} ({})", config.manifest.package.name, profile_name),
     );
 
     // Step 1: Ensure dependencies are resolved (with target-specific filtering)
-    let lockfile = ensure_resolved(&config, shell)?;
+    let lockfile = resolved_lockfile(&config, shell, dry_run.is_some())?;
 
     // Step 1.5: Verify lockfile integrity if --verify is set
     if verify {
@@ -93,6 +103,35 @@ pub fn run(
                     reason: format!(
                         "package '{}' has no content hash in lockfile; re-run `cmod resolve` to compute hashes",
                         pkg.name
+                    ),
+                });
+            }
+        }
+
+        // A checkout the build would use must not have been changed: a
+        // vendored copy is checked against its checksums when it is used,
+        // a checkout in build/deps/ against its commit here.
+        let deps_dir = config.deps_dir();
+        for pkg in &lockfile.packages {
+            if pkg.source.as_deref() != Some("git") {
+                continue;
+            }
+            let Some(dir) =
+                super::common::find_dep_on_disk(&config.root.join("vendor"), &deps_dir, &pkg.name)
+            else {
+                continue;
+            };
+            if !dir.starts_with(&deps_dir) || !dir.join(".git").exists() {
+                continue;
+            }
+            let modified = super::common::modified_tracked_files(&dir)?;
+            if !modified.is_empty() {
+                return Err(CmodError::SecurityViolation {
+                    reason: format!(
+                        "the checkout of '{}' in {} has local changes ({}); delete it to fetch the locked commit again",
+                        pkg.name,
+                        dir.display(),
+                        modified.join(", ")
                     ),
                 });
             }
@@ -138,6 +177,7 @@ pub fn run(
         distributed,
         &workers,
         Some(&lockfile),
+        &dry_run,
     );
 
     // Step 4: Run post-build hook (only on success)
@@ -155,6 +195,40 @@ pub fn run(
     }
 
     result
+}
+
+/// Print a dry run's findings to stdout, one line per build step in build
+/// order: what would be rebuilt or relinked and why, and what is up to date.
+pub fn print_dry_run(report: &DryRunReport) {
+    let entries = report.entries();
+    for entry in &entries {
+        let what = match (&entry.source, entry.kind, entry.outputs.first()) {
+            (Some(source), _, _) => format!(
+                "{} ({})",
+                entry.module.as_deref().unwrap_or("?"),
+                display_relative(source)
+            ),
+            (None, cmod_core::types::NodeKind::Link, Some(output)) => {
+                format!("link {}", display_relative(output))
+            }
+            _ => entry.node_id.clone(),
+        };
+        match &entry.reason {
+            Some(reason) => println!("rebuild     {}: {}", what, reason),
+            None => println!("up-to-date  {}", what),
+        }
+    }
+    let stale = entries.iter().filter(|e| e.reason.is_some()).count();
+    println!("{} of {} build steps would run", stale, entries.len());
+}
+
+/// `path` relative to the current directory when inside it, for output.
+pub fn display_relative(path: &std::path::Path) -> String {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    path.strip_prefix(&cwd)
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
 /// Create a remote cache instance from a URL, if provided, honoring the
@@ -187,15 +261,16 @@ fn build_module(
     distributed: bool,
     workers: &[String],
     lockfile: Option<&Lockfile>,
+    dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<(), CmodError> {
     // Build path dependencies first and collect their artifacts
     let mut dep_artifacts =
-        build_path_dependencies(config, shell, jobs, force, remote_url, no_cache)?;
+        build_path_dependencies(config, shell, jobs, force, remote_url, no_cache, dry_run)?;
 
     // Build vendored/resolved git dependencies and collect their artifacts
     if let Some(lockfile) = lockfile {
         let ven_artifacts = build_vendored_dependencies(
-            config, lockfile, shell, jobs, force, remote_url, no_cache,
+            config, lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
         )?;
         dep_artifacts.merge(&ven_artifacts);
     }
@@ -218,17 +293,6 @@ fn build_module(
         shell.verbose("Source", format!("{}", s.display()));
     }
 
-    // Build the module graph
-    let graph = build_module_graph(&sources, &config.manifest.package.name)?;
-
-    // Validate the module graph (imports, cycles, duplicates)
-    graph.validate()?;
-
-    if shell.verbosity() == Verbosity::Verbose {
-        let order = graph.topological_order()?;
-        shell.verbose("Build order", order.join(" -> "));
-    }
-
     // Set up the compiler backend (with feature flags as -D defines)
     let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, activated_features);
 
@@ -239,12 +303,35 @@ fn build_module(
             .push(format!("-I{}", inc_dir.display()));
     }
     let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
+    let build_dir = config.build_dir();
+
+    // A compiler other than the one `[toolchain] version` asks for still
+    // builds, with a warning; `cmod toolchain check` fails on it.
+    let wants_version = config
+        .manifest
+        .toolchain
+        .as_ref()
+        .is_some_and(|tc| tc.version.is_some());
+    if wants_version {
+        if let Some(problem) = super::toolchain::unmet_version(config, &backend.version()) {
+            shell.warn(problem);
+        }
+    }
+
+    // Build the module graph, scanning with the compile flags
+    let scan = SourceScan::for_backend(backend.as_ref(), &build_dir, dry_run.is_none());
+    let graph = build_module_graph(&sources, &config.manifest.package.name, scan.as_ref())?;
+
+    // Validate the module graph (imports, cycles, duplicates)
+    graph.validate()?;
+
+    if shell.verbosity() == Verbosity::Verbose {
+        let order = graph.topological_order()?;
+        shell.verbose("Build order", order.join(" -> "));
+    }
 
     // Set up cache
     let cache = ArtifactCache::new(config.cache_dir());
-
-    // Execute the build
-    let build_dir = config.build_dir();
 
     let build_type = config
         .manifest
@@ -259,7 +346,8 @@ fn build_module(
         .with_no_cache(no_cache)
         .with_extra_pcm_paths(dep_artifacts.pcms)
         .with_extra_obj_paths(dep_artifacts.objs)
-        .with_shell(Arc::new(Shell::new(shell.verbosity())));
+        .with_shell(Arc::new(Shell::new(shell.verbosity())))
+        .with_dry_run(dry_run.clone());
 
     if let Some(remote) = make_remote_cache(config, remote_url, shell) {
         runner = runner.with_remote_cache(remote);
@@ -320,8 +408,10 @@ fn build_module(
         Some(&config.manifest.package.name),
     )?;
 
-    print_build_stats(&stats, shell, timings);
-    shell.status("Finished", format!("{}", output.display()));
+    if dry_run.is_none() {
+        print_build_stats(&stats, shell, timings);
+        shell.status("Finished", format!("{}", output.display()));
+    }
     Ok(())
 }
 
@@ -336,6 +426,7 @@ fn build_path_dependencies(
     force: bool,
     remote_url: &Option<String>,
     no_cache: bool,
+    dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<super::common::DepArtifacts, CmodError> {
     let mut artifacts = super::common::DepArtifacts::default();
 
@@ -396,6 +487,7 @@ fn build_path_dependencies(
                 false,
                 &[],
                 dep_lockfile.as_ref(),
+                dry_run,
             )?;
         } else {
             shell.verbose(
@@ -416,35 +508,11 @@ fn build_path_dependencies(
             bmi_ext,
         ));
 
-        // Collect linkable artifacts: prefer .a archives over individual .o files
-        // to avoid duplicate symbols from stale path-encoded objects.
-        let mut has_archive = false;
-        if dep_build_dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&dep_build_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("a") {
-                        artifacts.objs.push(path);
-                        has_archive = true;
-                    }
-                }
-            }
-        }
-
-        // Only collect individual .o files if no archive was produced
-        if !has_archive {
-            let obj_dir = dep_build_dir.join("obj");
-            if obj_dir.exists() {
-                if let Ok(entries) = std::fs::read_dir(&obj_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) == Some("o") {
-                            artifacts.objs.push(path);
-                        }
-                    }
-                }
-            }
-        }
+        // Prefer .a archives over individual .o files, to avoid duplicate
+        // symbols from stale path-encoded objects.
+        artifacts
+            .objs
+            .extend(super::common::linkable_artifacts(&dep_build_dir));
     }
 
     if !artifacts.pcms.is_empty() || !artifacts.objs.is_empty() {
@@ -477,6 +545,7 @@ fn build_vendored_dependencies(
     force: bool,
     remote_url: &Option<String>,
     no_cache: bool,
+    dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<super::common::DepArtifacts, CmodError> {
     let mut artifacts = super::common::DepArtifacts::default();
 
@@ -492,11 +561,38 @@ fn build_vendored_dependencies(
             continue;
         }
 
-        // Find (or fetch) the dependency on disk
-        let dep_dir = match super::common::ensure_dep_on_disk(pkg, &vendor_dir, &deps_dir, shell) {
-            Ok(Some(d)) => d,
-            Ok(None) => continue,
-            Err(e) => return Err(e),
+        // Find (or fetch) the dependency on disk. A dry run only looks: a
+        // missing or stale checkout is reported, never cloned or removed.
+        let dep_dir = if let Some(report) = dry_run {
+            match super::common::locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir) {
+                Some(d) => d,
+                // Path dependencies are built from their own directory, not
+                // fetched; the build skips them here too.
+                None if !super::common::is_fetched(pkg) => continue,
+                None => {
+                    report.push(cmod_build::runner::DryRunEntry {
+                        node_id: pkg.name.clone(),
+                        kind: cmod_core::types::NodeKind::Link,
+                        module: None,
+                        source: None,
+                        outputs: vec![],
+                        reason: Some(cmod_build::incremental::RebuildReason::DependencyNotFetched),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            match super::common::ensure_dep_on_disk(
+                pkg,
+                &vendor_dir,
+                &deps_dir,
+                config.offline,
+                shell,
+            ) {
+                Ok(Some(d)) => d,
+                Ok(None) => continue,
+                Err(e) => return Err(e),
+            }
         };
 
         shell.verbose(
@@ -535,10 +631,6 @@ fn build_vendored_dependencies(
             format!("{} sources in {}", sources.len(), pkg.name),
         );
 
-        // Build the module graph for this dependency
-        let graph = build_module_graph(&sources, &dep_config.manifest.package.name)?;
-        graph.validate()?;
-
         // Set up compiler from the dependency's toolchain config, which now
         // names the root's compiler
         let (mut backend_cfg, compiler_kind, target) = setup_compiler(&dep_config, &[]);
@@ -560,11 +652,15 @@ fn build_vendored_dependencies(
         }
         let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
         let bmi_ext = backend.bmi_extension();
+        let build_dir = dep_config.build_dir();
+
+        // Build the module graph for this dependency
+        let scan = SourceScan::for_backend(backend.as_ref(), &build_dir, dry_run.is_none());
+        let graph = build_module_graph(&sources, &dep_config.manifest.package.name, scan.as_ref())?;
+        graph.validate()?;
 
         // Set up cache
         let cache = ArtifactCache::new(dep_config.cache_dir());
-
-        let build_dir = dep_config.build_dir();
         let build_type = dep_config
             .manifest
             .build
@@ -572,12 +668,11 @@ fn build_vendored_dependencies(
             .and_then(|b| b.build_type)
             .unwrap_or_default();
 
-        // Clean stale build artifacts from the dep's output dirs.
-        // Object file names encode the full source path, so builds from a
-        // different project location leave behind stale .o files that cause
-        // duplicate-symbol errors at link time.
-        let _ = std::fs::remove_dir_all(build_dir.join("obj"));
-        let _ = std::fs::remove_dir_all(build_dir.join("pcm"));
+        // Object file names encode the full source path, so a checkout that
+        // moved leaves stale .o files behind. The runner prunes outputs the
+        // plan does not produce before building (BuildPlan::prune_stale_outputs),
+        // so the obj/ listing below only sees this build's objects, and
+        // unchanged dependency objects stay up to date.
 
         // Build with accumulated PCMs from already-built dependencies.
         // Only pass .o files (not .a archives) as extra objects for intermediate
@@ -594,7 +689,8 @@ fn build_vendored_dependencies(
             .with_no_cache(no_cache)
             .with_extra_pcm_paths(artifacts.pcms.clone())
             .with_extra_obj_paths(extra_objs)
-            .with_shell(Arc::new(Shell::new(shell.verbosity())));
+            .with_shell(Arc::new(Shell::new(shell.verbosity())))
+            .with_dry_run(dry_run.clone());
 
         if let Some(remote) = make_remote_cache(config, remote_url, shell) {
             runner = runner.with_remote_cache(remote);
@@ -617,32 +713,9 @@ fn build_vendored_dependencies(
         ));
 
         // Collect linkable artifacts: prefer .a archives over individual .o files
-        let mut has_archive = false;
-        if build_dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&build_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("a") {
-                        artifacts.objs.push(path);
-                        has_archive = true;
-                    }
-                }
-            }
-        }
-
-        if !has_archive {
-            let obj_dir = build_dir.join("obj");
-            if obj_dir.exists() {
-                if let Ok(entries) = std::fs::read_dir(&obj_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) == Some("o") {
-                            artifacts.objs.push(path);
-                        }
-                    }
-                }
-            }
-        }
+        artifacts
+            .objs
+            .extend(super::common::linkable_artifacts(&build_dir));
 
         shell.verbose(
             "Built",
@@ -671,6 +744,137 @@ fn build_vendored_dependencies(
 }
 
 /// Build all members of a workspace.
+/// What a workspace member is built from, as `cmod build` sees it:
+/// shared by the build and `cmod compile-commands`.
+pub(crate) struct MemberBuild {
+    pub sources: Vec<std::path::PathBuf>,
+    pub backend_cfg: BackendConfig,
+    pub compiler_kind: Compiler,
+    pub target: String,
+    pub build_dir: std::path::PathBuf,
+    pub build_type: cmod_core::types::BuildType,
+    /// Workspace members it depends on, directly or not, sorted: the
+    /// order reaches its link command.
+    pub transitive_deps: Vec<String>,
+}
+
+/// The sources and compiler configuration of `member`, or `None` when it
+/// has no sources. `git_include_dirs` are the git dependencies' include
+/// directories; `upstream_include_dirs` the include directories of the
+/// members already set up (see [`member_include_dirs_of`]).
+pub(crate) fn member_build(
+    config: &Config,
+    ws: &WorkspaceManager,
+    member: &cmod_workspace::workspace::WorkspaceMember,
+    git_include_dirs: &[std::path::PathBuf],
+    upstream_include_dirs: &std::collections::HashMap<String, Vec<std::path::PathBuf>>,
+) -> Result<Option<MemberBuild>, CmodError> {
+    let member_src_dirs: Vec<std::path::PathBuf> = match member
+        .manifest
+        .build
+        .as_ref()
+        .map(|b| &b.sources)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dirs) => dirs.iter().map(|s| member.path.join(s)).collect(),
+        None => vec![member.path.join("src")],
+    };
+    let member_exclude: Vec<String> = member
+        .manifest
+        .build
+        .as_ref()
+        .map(|b| b.exclude.clone())
+        .unwrap_or_default();
+    let sources = runner::discover_sources_multi(&member_src_dirs, &member_exclude)?;
+    let sources = runner::filter_included_sources(&sources);
+    if sources.is_empty() {
+        return Ok(None);
+    }
+
+    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &[]);
+
+    // Member-specific include dirs and extra flags from its [build] section
+    if let Some(ref build) = member.manifest.build {
+        for dir in &build.include_dirs {
+            let abs = member.path.join(dir);
+            backend_cfg.extra_flags.push(format!("-I{}", abs.display()));
+        }
+        backend_cfg.extra_flags.extend(build.extra_flags.clone());
+    }
+    if wants_pic(member.manifest.build.as_ref()) && pic_capable(config) {
+        add_pic_flag(&mut backend_cfg.extra_flags);
+    }
+
+    // Auto-detect include/ directory for this member
+    let member_include = member.path.join("include");
+    if member_include.is_dir() {
+        let flag = format!("-I{}", member_include.display());
+        if !backend_cfg.extra_flags.contains(&flag) {
+            backend_cfg.extra_flags.push(flag);
+        }
+    }
+
+    for inc_dir in git_include_dirs {
+        backend_cfg
+            .extra_flags
+            .push(format!("-I{}", inc_dir.display()));
+    }
+
+    // Sorted: the order sets the link command, and with it the link key.
+    let mut transitive_deps: Vec<String> = ws
+        .transitive_member_deps(&member.name)
+        .into_iter()
+        .collect();
+    transitive_deps.sort();
+    for dep_name in &transitive_deps {
+        for inc_dir in upstream_include_dirs.get(dep_name).into_iter().flatten() {
+            let flag = format!("-I{}", inc_dir.display());
+            if !backend_cfg.extra_flags.contains(&flag) {
+                backend_cfg.extra_flags.push(flag);
+            }
+        }
+    }
+
+    let build_type = member
+        .manifest
+        .build
+        .as_ref()
+        .and_then(|b| b.build_type)
+        .unwrap_or_default();
+
+    Ok(Some(MemberBuild {
+        sources,
+        backend_cfg,
+        compiler_kind,
+        target,
+        build_dir: config.build_dir().join(&member.name),
+        build_type,
+        transitive_deps,
+    }))
+}
+
+/// Include directories a member offers the members that depend on it:
+/// its `include/` and its `[build] include_dirs` that exist.
+pub(crate) fn member_include_dirs_of(
+    member: &cmod_workspace::workspace::WorkspaceMember,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let inc = member.path.join("include");
+    if inc.is_dir() {
+        dirs.push(inc);
+    }
+    if let Some(ref build) = member.manifest.build {
+        for dir in &build.include_dirs {
+            let abs = member.path.join(dir);
+            if abs.is_dir() && !dirs.contains(&abs) {
+                dirs.push(abs);
+            }
+        }
+    }
+    dirs
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_workspace(
     config: &Config,
     shell: &Shell,
@@ -679,11 +883,16 @@ fn build_workspace(
     remote_url: &Option<String>,
     timings: bool,
     no_cache: bool,
+    dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<(), CmodError> {
     let ws = WorkspaceManager::load(&config.root)?;
 
     shell.status(
-        "Building",
+        if dry_run.is_some() {
+            "Checking"
+        } else {
+            "Building"
+        },
         format!(
             "workspace ({} members, {})",
             ws.members.len(),
@@ -695,11 +904,13 @@ fn build_workspace(
     );
 
     // Ensure dependencies are resolved
-    let lockfile = ensure_resolved(config, shell)?;
+    let lockfile = resolved_lockfile(config, shell, dry_run.is_some())?;
 
     // Build external git dependencies first (shared across all workspace members)
     let git_dep_artifacts = if !lockfile.packages.is_empty() {
-        build_vendored_dependencies(config, &lockfile, shell, jobs, force, remote_url, no_cache)?
+        build_vendored_dependencies(
+            config, &lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
+        )?
     } else {
         super::common::DepArtifacts::default()
     };
@@ -721,95 +932,47 @@ fn build_workspace(
     let mut failed = Vec::new();
 
     for member in &ordered_members {
-        shell.status("Compiling", &member.name);
+        shell.status(
+            if dry_run.is_some() {
+                "Checking"
+            } else {
+                "Compiling"
+            },
+            &member.name,
+        );
 
-        let member_src_dirs: Vec<std::path::PathBuf> = {
-            let srcs = member
-                .manifest
-                .build
-                .as_ref()
-                .map(|b| &b.sources)
-                .filter(|s| !s.is_empty());
-            match srcs {
-                Some(dirs) => dirs.iter().map(|s| member.path.join(s)).collect(),
-                None => vec![member.path.join("src")],
-            }
-        };
-        let member_exclude: Vec<String> = member
-            .manifest
-            .build
-            .as_ref()
-            .map(|b| b.exclude.clone())
-            .unwrap_or_default();
-        let sources = runner::discover_sources_multi(&member_src_dirs, &member_exclude)?;
-        let sources = runner::filter_included_sources(&sources);
-
-        if sources.is_empty() {
+        let Some(MemberBuild {
+            sources,
+            backend_cfg,
+            compiler_kind,
+            target,
+            build_dir,
+            build_type,
+            transitive_deps,
+        }) = member_build(
+            config,
+            &ws,
+            member,
+            &git_dep_artifacts.include_dirs,
+            &member_include_dirs,
+        )?
+        else {
             shell.verbose("Skipping", format!("{} (no source files)", member.name));
             continue;
-        }
-
-        let graph = build_module_graph(&sources, &member.name)?;
-        graph.validate()?;
-        let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &[]);
-
-        // Add member-specific include dirs and extra flags from [build] section
-        if let Some(ref build) = member.manifest.build {
-            for dir in &build.include_dirs {
-                let abs = member.path.join(dir);
-                backend_cfg.extra_flags.push(format!("-I{}", abs.display()));
-            }
-            backend_cfg.extra_flags.extend(build.extra_flags.clone());
-        }
-
-        // Auto-detect include/ directory for this member
-        let member_include = member.path.join("include");
-        if member_include.is_dir() {
-            let flag = format!("-I{}", member_include.display());
-            if !backend_cfg.extra_flags.contains(&flag) {
-                backend_cfg.extra_flags.push(flag);
-            }
-        }
-
-        // Add git dependency include dirs to the compiler
-        for inc_dir in &git_dep_artifacts.include_dirs {
-            backend_cfg
-                .extra_flags
-                .push(format!("-I{}", inc_dir.display()));
-        }
+        };
 
         let cache = ArtifactCache::new(config.cache_dir());
 
-        let build_dir = config.build_dir().join(&member.name);
-
-        let build_type = member
-            .manifest
-            .build
-            .as_ref()
-            .and_then(|b| b.build_type)
-            .unwrap_or_default();
-
         // Start with git dep artifacts, then layer workspace member deps on top
-        let transitive_deps = ws.transitive_member_deps(&member.name);
         let mut extra_pcms: std::collections::HashMap<String, std::path::PathBuf> =
             git_dep_artifacts.pcms.clone();
         let mut extra_objs: Vec<std::path::PathBuf> = git_dep_artifacts.objs.clone();
-
         for dep_name in &transitive_deps {
             if let Some(dep_pcms) = member_pcm_paths.get(dep_name) {
                 extra_pcms.extend(dep_pcms.clone());
             }
             if let Some(dep_objs) = member_obj_paths.get(dep_name) {
                 extra_objs.extend(dep_objs.clone());
-            }
-            // Add include dirs from upstream members
-            if let Some(dep_incs) = member_include_dirs.get(dep_name) {
-                for inc_dir in dep_incs {
-                    let flag = format!("-I{}", inc_dir.display());
-                    if !backend_cfg.extra_flags.contains(&flag) {
-                        backend_cfg.extra_flags.push(flag);
-                    }
-                }
             }
         }
 
@@ -832,13 +995,17 @@ fn build_workspace(
 
         let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
         let bmi_ext = backend.bmi_extension();
+        let scan = SourceScan::for_backend(backend.as_ref(), &build_dir, dry_run.is_none());
+        let graph = build_module_graph(&sources, &member.name, scan.as_ref())?;
+        graph.validate()?;
         let mut runner_instance = BuildRunner::new(backend, Some(cache))
             .with_jobs(jobs)
             .with_force(force)
             .with_no_cache(no_cache)
             .with_extra_pcm_paths(extra_pcms)
             .with_extra_obj_paths(extra_objs)
-            .with_shell(Arc::new(Shell::new(shell.verbosity())));
+            .with_shell(Arc::new(Shell::new(shell.verbosity())))
+            .with_dry_run(dry_run.clone());
         if let Some(remote) = make_remote_cache(config, remote_url, shell) {
             runner_instance = runner_instance.with_remote_cache(remote);
         }
@@ -851,8 +1018,10 @@ fn build_workspace(
             Some(&member.name),
         ) {
             Ok((output, stats)) => {
-                print_build_stats(&stats, shell, timings);
-                shell.verbose("Built", format!("{}", output.display()));
+                if dry_run.is_none() {
+                    print_build_stats(&stats, shell, timings);
+                    shell.verbose("Built", format!("{}", output.display()));
+                }
 
                 // Collect BMI files from this member for downstream members
                 let this_pcms =
@@ -860,35 +1029,11 @@ fn build_workspace(
                 member_pcm_paths.insert(member.name.clone(), this_pcms);
 
                 // Collect object files from this member for downstream linking
-                let mut this_objs: Vec<std::path::PathBuf> = Vec::new();
-                let obj_dir = build_dir.join("obj");
-                if obj_dir.exists() {
-                    if let Ok(entries) = std::fs::read_dir(&obj_dir) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            if path.extension().and_then(|e| e.to_str()) == Some("o") {
-                                this_objs.push(path);
-                            }
-                        }
-                    }
-                }
+                let this_objs = super::common::files_with_extension(&build_dir.join("obj"), "o");
                 member_obj_paths.insert(member.name.clone(), this_objs);
 
                 // Store include dirs from this member for downstream members
-                let mut this_inc_dirs = Vec::new();
-                let inc = member.path.join("include");
-                if inc.is_dir() {
-                    this_inc_dirs.push(inc);
-                }
-                if let Some(ref build) = member.manifest.build {
-                    for dir in &build.include_dirs {
-                        let abs = member.path.join(dir);
-                        if abs.is_dir() && !this_inc_dirs.contains(&abs) {
-                            this_inc_dirs.push(abs);
-                        }
-                    }
-                }
-                member_include_dirs.insert(member.name.clone(), this_inc_dirs);
+                member_include_dirs.insert(member.name.clone(), member_include_dirs_of(member));
             }
             Err(e) => {
                 shell.error(format!("{}: {}", member.name, e));
@@ -903,24 +1048,25 @@ fn build_workspace(
         });
     }
 
-    shell.status("Finished", "workspace build complete");
+    if dry_run.is_none() {
+        shell.status("Finished", "workspace build complete");
+    }
     Ok(())
 }
 
 /// Build a ModuleGraph from discovered source files.
 ///
-/// Attempts to use `clang-scan-deps` for accurate module dependency scanning.
-/// Falls back to regex-based import extraction if `clang-scan-deps` is unavailable.
-fn build_module_graph(
+/// Imports come from `scan` when given, otherwise from the source text.
+pub(crate) fn build_module_graph(
     sources: &[std::path::PathBuf],
     package_name: &str,
+    scan: Option<&SourceScan>,
 ) -> Result<ModuleGraph, CmodError> {
     let mut graph = ModuleGraph::new();
 
-    // Try clang-scan-deps first for more accurate results
-    let use_scanner = is_clang_scan_deps_available();
+    let all_imports = scan_imports(sources, scan)?;
 
-    for source in sources {
+    for (source, imports) in sources.iter().zip(all_imports) {
         let kind = runner::classify_source(source)?;
         let module_name = runner::extract_module_name(source)?.unwrap_or_else(|| {
             source
@@ -930,21 +1076,18 @@ fn build_module_graph(
                 .to_string()
         });
 
-        let imports = if use_scanner {
-            scan_deps_imports(source).unwrap_or_else(|_| {
-                // Fall back to regex on scan failure
-                extract_imports_from_source(source).unwrap_or_default()
-            })
-        } else {
-            extract_imports_from_source(source)?
-        };
-
         // Extract partition ownership for partition units
         let partition_of = runner::extract_partition_owner(source)?;
 
         // Resolve relative partition imports (`:foo`) to fully-qualified names
         // (e.g., `module_name:foo`). This is needed because `export import :vec2;`
         // inside module `local.geometry` should resolve to `local.geometry:vec2`.
+        // A scanner lists an implementation unit's own module (`module m;`
+        // requires `m`). The graph already orders implementation units
+        // after their interface, so that is not an edge. Only there: a
+        // non-module TU is named after its file, and `math.cpp` importing
+        // `math` is a real edge.
+        let is_impl_unit = kind == cmod_core::types::ModuleUnitKind::ImplementationUnit;
         let imports = imports
             .into_iter()
             .map(|imp| {
@@ -954,6 +1097,7 @@ fn build_module_graph(
                     imp
                 }
             })
+            .filter(|imp| !(is_impl_unit && *imp == module_name))
             .collect();
 
         // Use source path as unique node ID to support multi-TU modules
@@ -971,80 +1115,247 @@ fn build_module_graph(
     }
 
     // Filter imports to only include modules that exist in the graph.
-    // Use logical module names (not node IDs) for the filter.
+    // Use logical module names (not node IDs) for the filter. The others
+    // come from dependencies: kept aside so their BMIs count as inputs.
     let known_modules = graph.module_names();
     for node in graph.nodes.values_mut() {
-        node.imports.retain(|imp| known_modules.contains(imp));
+        let (internal, external): (Vec<String>, Vec<String>) = std::mem::take(&mut node.imports)
+            .into_iter()
+            .partition(|imp| known_modules.contains(imp));
+        node.imports = internal;
+        if !external.is_empty() {
+            graph.external_imports.insert(node.id.clone(), external);
+        }
     }
 
     Ok(graph)
 }
 
-/// Resolve the `clang-scan-deps` binary path, respecting the `SCAN_DEPS` env var.
-fn scan_deps_binary() -> std::ffi::OsString {
-    std::env::var_os("SCAN_DEPS").unwrap_or_else(|| std::ffi::OsString::from("clang-scan-deps"))
+/// How `build_module_graph` scans a package: the backend's P1689 scanner
+/// (`clang-scan-deps`, or `g++ -fdeps-*` from GCC 14), run with the command
+/// line the package compiles with, so include paths and macros decide which
+/// `import`s count. Each source's result is kept with the headers the scan
+/// read, and reused while the source, the command and those headers are
+/// unchanged.
+pub(crate) struct SourceScan<'a> {
+    backend: &'a dyn cmod_build::compiler::CompilerBackend,
+    /// The compiler's version: an in-place upgrade can change predefined
+    /// macros, and with them which imports count.
+    compiler_version: String,
+    /// Where results are kept between builds.
+    state_path: std::path::PathBuf,
+    /// Save results: false for dry runs, which write nothing.
+    persist: bool,
 }
 
-/// Check if `clang-scan-deps` is available (respects `SCAN_DEPS` env var).
-fn is_clang_scan_deps_available() -> bool {
-    std::process::Command::new(scan_deps_binary())
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
+/// Results of `SourceScan`, in the build directory.
+const SCAN_STATE_FILE: &str = ".cmod-scan-state.json";
 
-/// Use `clang-scan-deps` to discover module dependencies via P1689 format.
-/// Respects the `SCAN_DEPS` env var for the binary path.
-fn scan_deps_imports(source: &std::path::Path) -> Result<Vec<String>, CmodError> {
-    let output = std::process::Command::new(scan_deps_binary())
-        .args(["--format=p1689", "--"])
-        .arg(source)
-        .arg("-std=c++20")
-        .output()
-        .map_err(|e| CmodError::ModuleScanFailed {
-            reason: format!("failed to run clang-scan-deps: {}", e),
-        })?;
-
-    if !output.status.success() {
-        return Err(CmodError::ModuleScanFailed {
-            reason: format!(
-                "clang-scan-deps failed for {}: {}",
-                source.display(),
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        });
+impl<'a> SourceScan<'a> {
+    /// The scan for packages built by `backend`, or `None` (source-text
+    /// extraction) when the backend has no scanner or it cannot be run.
+    pub(crate) fn for_backend(
+        backend: &'a dyn cmod_build::compiler::CompilerBackend,
+        build_dir: &std::path::Path,
+        persist: bool,
+    ) -> Option<Self> {
+        let probe = backend.scan_command(
+            std::path::Path::new("probe.cpp"),
+            std::path::Path::new("probe.d"),
+            false,
+        )?;
+        let runs = std::process::Command::new(probe.command.get_program())
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        runs.then(|| SourceScan {
+            backend,
+            compiler_version: backend.version(),
+            state_path: build_dir.join(SCAN_STATE_FILE),
+            persist,
+        })
     }
 
-    // Parse P1689 JSON output
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_p1689_imports(&stdout)
-}
-
-/// Parse P1689 JSON format to extract required module names.
-fn parse_p1689_imports(json_str: &str) -> Result<Vec<String>, CmodError> {
-    let value: serde_json::Value =
-        serde_json::from_str(json_str).map_err(|e| CmodError::ModuleScanFailed {
-            reason: format!("failed to parse P1689 output: {}", e),
-        })?;
-
-    let mut imports = Vec::new();
-
-    // P1689 format: { "rules": [{ "requires": [{ "logical-name": "..." }] }] }
-    if let Some(rules) = value.get("rules").and_then(|r| r.as_array()) {
-        for rule in rules {
-            if let Some(requires) = rule.get("requires").and_then(|r| r.as_array()) {
-                for req in requires {
-                    if let Some(name) = req.get("logical-name").and_then(|n| n.as_str()) {
-                        imports.push(name.to_string());
-                    }
-                }
-            }
+    /// What a scan of `source` depends on, apart from headers: the command
+    /// line, the compiler's version and the source's content. `None` when
+    /// the source cannot be read.
+    fn key(&self, source: &std::path::Path, as_module: bool) -> Option<String> {
+        // Scans write to a fresh directory each time: name a fixed depfile,
+        // so the command line is the same from one build to the next.
+        let scan = self
+            .backend
+            .scan_command(source, std::path::Path::new("scan.d"), as_module)?;
+        let mut inputs = scan.command.get_program().to_string_lossy().into_owned();
+        for arg in scan.command.get_args() {
+            inputs.push('\0');
+            inputs.push_str(&arg.to_string_lossy());
         }
+        inputs.push('\0');
+        inputs.push_str(&self.compiler_version);
+        inputs.push('\0');
+        inputs.push_str(&cmod_cache::key::hash_file(source).ok()?);
+        Some(cmod_cache::key::hash_bytes(inputs.as_bytes()))
     }
 
-    Ok(imports)
+    /// Scan `source`, writing its depfile to `depfile`. Returns the imports
+    /// and the headers the scan read (`None` when unknown).
+    fn scan(
+        &self,
+        source: &std::path::Path,
+        depfile: &std::path::Path,
+        as_module: bool,
+    ) -> Result<(Vec<String>, Option<Vec<HeaderState>>), CmodError> {
+        let Some(mut scan) = self.backend.scan_command(source, depfile, as_module) else {
+            return Err(CmodError::ModuleScanFailed {
+                reason: "no scanner for this compiler".to_string(),
+            });
+        };
+        let scanner = scan.command.get_program().to_string_lossy().into_owned();
+        let started = epoch_millis();
+        let output = scan
+            .command
+            .output()
+            .map_err(|e| CmodError::ModuleScanFailed {
+                reason: format!("failed to run {}: {}", scanner, e),
+            })?;
+        if !output.status.success() {
+            return Err(CmodError::ModuleScanFailed {
+                reason: format!(
+                    "{} failed for {}: {}",
+                    scanner,
+                    source.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            });
+        }
+        let p1689 = match &scan.p1689_file {
+            Some(path) => std::fs::read_to_string(path)?,
+            None => String::from_utf8_lossy(&output.stdout).into_owned(),
+        };
+        let imports = cmod_build::compiler::parse_p1689_imports(&p1689)?;
+        // A header that changed after the scan started may not be what the
+        // scanner read: leave the headers unknown, so it scans again.
+        let headers = std::fs::read_to_string(depfile).ok().and_then(|content| {
+            let cwd = std::env::current_dir().ok()?;
+            cmod_build::depfile::header_list(
+                source,
+                cmod_build::depfile::parse_make_depfile(&content),
+                &cwd,
+            )
+            .iter()
+            .map(|path| HeaderState::observe(path).filter(|h| h.mtime.is_some_and(|m| m < started)))
+            .collect()
+        });
+        Ok((imports, headers))
+    }
+}
+
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The modules each source imports, in `sources` order.
+///
+/// With a [`SourceScan`], each source is scanned by the compiler's scanner
+/// (in parallel: a large package scanned one source at a time dominated no-op
+/// builds), unless its last result is still fresh. A source the scanner
+/// fails on falls back to source-text extraction, as does every source
+/// without a scan.
+fn scan_imports(
+    sources: &[std::path::PathBuf],
+    scan: Option<&SourceScan>,
+) -> Result<Vec<Vec<String>>, CmodError> {
+    let Some(scan) = scan else {
+        return sources
+            .iter()
+            .map(|source| extract_imports_from_source(source))
+            .collect();
+    };
+
+    let mut state = cmod_build::incremental::CommandState::load(&scan.state_path);
+    // Interfaces and partitions not named `.cppm`: Clang compiles them with
+    // `-x c++-module`, so they are scanned that way.
+    let as_module: Vec<bool> = sources
+        .iter()
+        .map(|s| {
+            s.extension().and_then(|e| e.to_str()) != Some("cppm")
+                && matches!(
+                    runner::classify_source(s),
+                    Ok(cmod_core::types::ModuleUnitKind::InterfaceUnit
+                        | cmod_core::types::ModuleUnitKind::PartitionUnit)
+                )
+        })
+        .collect();
+    let keys: Vec<Option<String>> = sources
+        .iter()
+        .zip(&as_module)
+        .map(|(s, &m)| scan.key(s, m))
+        .collect();
+    let mut results: Vec<Option<Vec<String>>> = sources
+        .iter()
+        .zip(&keys)
+        .map(|(source, key)| {
+            let key = key.as_ref()?;
+            state.fresh(source, key).map(|record| record.data.clone())
+        })
+        .collect();
+
+    let pending: Vec<usize> = (0..sources.len())
+        .filter(|&i| results[i].is_none())
+        .collect();
+    let depfiles = tempfile::TempDir::new()?;
+    type Scanned = Option<(Vec<String>, Option<Vec<HeaderState>>)>;
+    let scanned: Vec<std::sync::Mutex<Scanned>> =
+        sources.iter().map(|_| Default::default()).collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, pending.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(&i) =
+                    pending.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let depfile = depfiles.path().join(format!("{}.d", i));
+                    let result = scan.scan(&sources[i], &depfile, as_module[i]).ok();
+                    *scanned[i].lock().unwrap_or_else(|e| e.into_inner()) = result;
+                }
+            });
+        }
+    });
+
+    for (i, cell) in scanned.into_iter().enumerate() {
+        if results[i].is_some() {
+            continue;
+        }
+        let imports = match cell.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some((imports, headers)) => {
+                if let Some(key) = keys[i].clone() {
+                    state.record(&sources[i], key, headers, imports.clone());
+                }
+                imports
+            }
+            None => {
+                state.record(&sources[i], String::new(), None, Vec::new());
+                extract_imports_from_source(&sources[i])?
+            }
+        };
+        results[i] = Some(imports);
+    }
+    // Forget sources that are gone.
+    let current: std::collections::HashSet<String> =
+        sources.iter().map(|s| s.display().to_string()).collect();
+    state.outputs.retain(|path, _| current.contains(path));
+    if scan.persist {
+        let _ = state.save(&scan.state_path);
+    }
+    Ok(results.into_iter().map(Option::unwrap_or_default).collect())
 }
 
 /// The compiler a manifest asks for: `[toolchain] compiler`, or clang.
@@ -1088,10 +1399,65 @@ fn use_root_compiler(dep_config: &mut Config, root: &Config, dep_name: &str, she
             });
         }
     }
+    // A dependency is linked into the root package: into a shared library,
+    // its objects must be position-independent too.
+    if wants_pic(root.manifest.build.as_ref())
+        && pic_capable(root)
+        && !wants_pic(dep_config.manifest.build.as_ref())
+    {
+        let build = dep_config
+            .manifest
+            .build
+            .get_or_insert_with(|| cmod_core::manifest::Build {
+                build_type: None,
+                optimization: None,
+                lto: None,
+                parallel: None,
+                incremental: None,
+                include_dirs: Vec::new(),
+                extra_flags: Vec::new(),
+                sources: Vec::new(),
+                exclude: Vec::new(),
+                distributed: None,
+            });
+        build.extra_flags.push(PIC_FLAG.to_string());
+    }
+}
+
+/// How Clang and GCC compile position-independent code.
+const PIC_FLAG: &str = "-fPIC";
+
+/// Whether a package with this `[build]` section compiles to
+/// position-independent code: a shared library does (as CMake's default),
+/// and so does one whose `extra_flags` ask for it, as `use_root_compiler`
+/// does for the dependencies of a shared library.
+fn wants_pic(build: Option<&cmod_core::manifest::Build>) -> bool {
+    build.is_some_and(|b| {
+        b.build_type == Some(cmod_core::types::BuildType::SharedLib)
+            || b.extra_flags.iter().any(|f| f == "-fPIC" || f == "-fpic")
+    })
+}
+
+/// Whether `config`'s compiler takes `-fPIC`: MSVC and Windows targets
+/// have no such flag.
+fn pic_capable(config: &Config) -> bool {
+    let target = config
+        .target
+        .clone()
+        .or_else(|| config.manifest.toolchain.as_ref()?.target.clone())
+        .unwrap_or_else(default_target);
+    manifest_compiler(config) != Compiler::Msvc && !target.contains("windows")
+}
+
+/// Add `-fPIC` to `flags` unless they have it.
+fn add_pic_flag(flags: &mut Vec<String>) {
+    if !flags.iter().any(|f| f == "-fPIC" || f == "-fpic") {
+        flags.push(PIC_FLAG.to_string());
+    }
 }
 
 /// Set up the Clang compiler backend from config.
-fn setup_compiler(
+pub(crate) fn setup_compiler(
     config: &Config,
     activated_features: &[String],
 ) -> (BackendConfig, Compiler, String) {
@@ -1167,6 +1533,10 @@ fn setup_compiler(
         }
     }
 
+    if wants_pic(config.manifest.build.as_ref()) && pic_capable(config) {
+        add_pic_flag(&mut backend_cfg.extra_flags);
+    }
+
     (backend_cfg, compiler_kind, target)
 }
 
@@ -1206,6 +1576,17 @@ fn resolve_build_features(
 ///
 /// If a `vendor/` directory exists and the build is in offline mode (or
 /// `vendor/config.toml` is present), the resolver uses vendored sources.
+/// The lockfile a build uses. A dry run never resolves (which can clone and
+/// would write `cmod.lock`): without a lockfile it proceeds with an empty
+/// one, so path dependencies are still examined and git dependencies show up
+/// as changed inputs of their importers.
+fn resolved_lockfile(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lockfile, CmodError> {
+    if dry_run && !config.lockfile_path.exists() {
+        return Ok(Lockfile::new());
+    }
+    ensure_resolved(config, shell)
+}
+
 fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError> {
     // Check for vendored dependencies
     let vendor_dir = config.root.join("vendor");
@@ -1232,7 +1613,7 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
             config.deps_dir()
         };
         let mut resolver = Resolver::new(deps_dir);
-        let lockfile = resolver.resolve_with_target(
+        let mut lockfile = resolver.resolve_with_target(
             &config.manifest,
             None,
             false,
@@ -1446,7 +1827,7 @@ pub fn run_hook(
 /// - `"require"`: fail if any git dependency lacks a content hash (proxy for signature)
 /// - `"warn"`: emit warnings for unsigned/unhashed deps
 /// - `"none"` / absent: no enforcement
-fn enforce_signature_policy(
+pub(crate) fn enforce_signature_policy(
     config: &Config,
     lockfile: &Lockfile,
     shell: &Shell,
@@ -1556,11 +1937,16 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
                 continue;
             }
 
-            let dep_dir =
-                match super::common::ensure_dep_on_disk(pkg, &vendor_dir, &deps_dir, shell)? {
-                    Some(d) => d,
-                    None => continue,
-                };
+            let dep_dir = match super::common::ensure_dep_on_disk(
+                pkg,
+                &vendor_dir,
+                &deps_dir,
+                config.offline,
+                shell,
+            )? {
+                Some(d) => d,
+                None => continue,
+            };
 
             let mut dep_config = Config::load(&dep_dir)?;
             dep_config.profile = config.profile;
@@ -1575,7 +1961,7 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
             }
 
             if let Ok(dep_graph) =
-                build_module_graph(&dep_sources, &dep_config.manifest.package.name)
+                build_module_graph(&dep_sources, &dep_config.manifest.package.name, None)
             {
                 let dep_build_dir = dep_config.build_dir();
                 let dep_build_type = dep_config
@@ -1601,7 +1987,7 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
     }
 
     // Add the main project's plan nodes
-    let graph = build_module_graph(&sources, &config.manifest.package.name)?;
+    let graph = build_module_graph(&sources, &config.manifest.package.name, None)?;
     let plan = cmod_build::plan::BuildPlan::from_graph(
         &graph,
         &build_dir,
@@ -1621,78 +2007,6 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
     println!("{}", json);
 
     shell.verbose("Plan", format!("{} nodes", all_plan_nodes.len()));
-
-    Ok(())
-}
-
-/// Generate a CMakeLists.txt for interop with CMake-based projects.
-pub fn emit_cmake(shell: &Shell) -> Result<(), CmodError> {
-    let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
-
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
-    let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
-
-    let cmake_path = config.root.join("CMakeLists.txt");
-
-    let mut lines = vec![
-        "# Generated by cmod — do not edit manually".to_string(),
-        "cmake_minimum_required(VERSION 3.28)".to_string(),
-        format!(
-            "project({} VERSION {})",
-            config.manifest.package.name, config.manifest.package.version
-        ),
-        String::new(),
-        "set(CMAKE_CXX_STANDARD 20)".to_string(),
-        "set(CMAKE_CXX_STANDARD_REQUIRED ON)".to_string(),
-        String::new(),
-    ];
-
-    // Collect source files
-    let source_files: Vec<String> = sources
-        .iter()
-        .map(|p| {
-            p.strip_prefix(&config.root)
-                .unwrap_or(p)
-                .display()
-                .to_string()
-        })
-        .collect();
-
-    let build_type = config
-        .manifest
-        .build
-        .as_ref()
-        .and_then(|b| b.build_type)
-        .unwrap_or_default();
-
-    let target_type = match build_type {
-        cmod_core::types::BuildType::StaticLib => "add_library",
-        cmod_core::types::BuildType::SharedLib => "add_library",
-        _ => "add_executable",
-    };
-
-    let modifier = match build_type {
-        cmod_core::types::BuildType::StaticLib => " STATIC",
-        cmod_core::types::BuildType::SharedLib => " SHARED",
-        _ => "",
-    };
-
-    lines.push(format!(
-        "{}({}{}",
-        target_type, config.manifest.package.name, modifier
-    ));
-    for src in &source_files {
-        lines.push(format!("    {}", src));
-    }
-    lines.push(")".to_string());
-
-    let content = lines.join("\n") + "\n";
-    std::fs::write(&cmake_path, &content)?;
-
-    shell.status("Generated", format!("{}", cmake_path.display()));
-    shell.verbose("Sources", format!("{} source file(s)", source_files.len()));
 
     Ok(())
 }
@@ -1792,7 +2106,7 @@ mod tests {
         std::fs::write(&file, "export module mymod;\n\nvoid hello() {}\n").unwrap();
 
         let sources = vec![file];
-        let graph = build_module_graph(&sources, "test_pkg").unwrap();
+        let graph = build_module_graph(&sources, "test_pkg", None).unwrap();
 
         assert_eq!(graph.nodes.len(), 1);
         // Nodes are keyed by source path, find by module name
@@ -1815,7 +2129,7 @@ mod tests {
         .unwrap();
 
         let sources = vec![base, app];
-        let graph = build_module_graph(&sources, "test").unwrap();
+        let graph = build_module_graph(&sources, "test", None).unwrap();
 
         // app should only import base (external_lib filtered out)
         let app_node = graph.nodes.values().find(|n| n.name == "app").unwrap();
@@ -1829,7 +2143,7 @@ mod tests {
         std::fs::write(&file, "#include <stdio.h>\nint main() {}\n").unwrap();
 
         let sources = vec![file];
-        let graph = build_module_graph(&sources, "test").unwrap();
+        let graph = build_module_graph(&sources, "test", None).unwrap();
 
         // Legacy files use filename as module name, nodes keyed by source path
         assert_eq!(graph.nodes.len(), 1);
@@ -1851,7 +2165,7 @@ mod tests {
             }]
         }"#;
 
-        let imports = parse_p1689_imports(json).unwrap();
+        let imports = cmod_build::compiler::parse_p1689_imports(json).unwrap();
         assert_eq!(imports, vec!["base", "utils"]);
     }
 
@@ -1865,20 +2179,20 @@ mod tests {
             }]
         }"#;
 
-        let imports = parse_p1689_imports(json).unwrap();
+        let imports = cmod_build::compiler::parse_p1689_imports(json).unwrap();
         assert!(imports.is_empty());
     }
 
     #[test]
     fn test_parse_p1689_empty_rules() {
         let json = r#"{"version": 1, "rules": []}"#;
-        let imports = parse_p1689_imports(json).unwrap();
+        let imports = cmod_build::compiler::parse_p1689_imports(json).unwrap();
         assert!(imports.is_empty());
     }
 
     #[test]
     fn test_parse_p1689_invalid_json() {
-        let result = parse_p1689_imports("not json");
+        let result = cmod_build::compiler::parse_p1689_imports("not json");
         assert!(result.is_err());
     }
 

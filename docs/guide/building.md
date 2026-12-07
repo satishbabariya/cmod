@@ -27,6 +27,8 @@ type = "binary"       # Compile to an executable (default)
 # type = "shared-lib" # Compile to a shared library (.so/.dylib)
 ```
 
+A shared library is compiled with `-fPIC` (Clang and GCC, except for Windows targets), as are the dependencies linked into it. Members of a workspace that are shared libraries get `-fPIC` for their own sources; a static member linked into one needs `extra_flags = ["-fPIC"]`.
+
 ## Optimization Levels
 
 ```toml
@@ -65,10 +67,13 @@ incremental = true  # Enable incremental builds (default)
 
 A module is rebuilt when any of these change:
 - Source file content
-- Imported BMIs (upstream dependencies)
+- Content of any header it includes, as reported by the compiler (touching a header without changing it rebuilds nothing)
+- Imported BMIs, from this package or from dependencies, including ones rebuilt earlier in the same build
 - Compiler version or flags
 - Target triple
 - Standard library
+
+Dependencies are incremental too. A link is skipped when the objects, dependency archives and flags it reads are unchanged and its output exists. Objects and BMIs left in `build/<profile>/obj` and `pcm` by deleted sources or by a checkout in another directory are removed before each build.
 
 Force a full rebuild:
 
@@ -78,11 +83,14 @@ cmod build --force
 
 ### Understanding Rebuilds
 
-Use `cmod explain` to understand why a module would be rebuilt:
+See what a build would do, and why, without building:
 
 ```bash
-cmod explain local.math
+cmod build --dry-run        # every step: rebuild (with the reason) or up-to-date
+cmod explain local.math     # just one module
 ```
+
+A dry run only looks: it runs no hooks, never resolves or writes `cmod.lock`, never fetches or removes a dependency checkout (one missing or not at its locked commit is reported as "not checked out at the locked commit"), and leaves build outputs and build state untouched. Without a `cmod.lock` it still examines path dependencies. An importer of a module that will be rebuilt is reported as rebuilt; the real build may skip it if the new BMI is byte-identical.
 
 ## Link-Time Optimization (LTO)
 
@@ -218,7 +226,11 @@ Export a `CMakeLists.txt` for projects that need CMake integration:
 
 ```bash
 cmod emit-cmake
+cmake -S . -B cmake-build -G Ninja
+cmake --build cmake-build
 ```
+
+It needs CMake 3.28+ and a generator that supports C++20 modules (Ninja). Each package gets its own target: the package itself, or every member of a workspace, plus its path dependencies and its git dependencies checked out at their locked commits (run `cmod build` first), under the same `[security] signature_policy` as `cmod build`. Module interfaces and partitions go in a `CXX_MODULES` file set, include directories and `[build] extra_flags` carry over, and each target links the targets of the dependencies its manifest declares.
 
 ### LSP Server
 

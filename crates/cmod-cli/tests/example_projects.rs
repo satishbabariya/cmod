@@ -1,8 +1,9 @@
 //! End-to-end tests that compile the example projects using real clang++.
 //!
 //! These tests copy each example project to a temp directory, run `cmod build`,
-//! and verify the output. They are automatically skipped when Homebrew LLVM
-//! Clang is not available.
+//! and verify the output. They are automatically skipped when no Clang that
+//! builds modules is available: Homebrew LLVM on macOS, `clang++` on PATH on
+//! Linux.
 //!
 //! Run all tests:
 //!   cargo test --test example_projects
@@ -95,12 +96,17 @@ fn run_cmod_with_llvm(dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("failed to run cmod")
 }
 
-/// Check if Homebrew LLVM Clang is available.
+/// Check if a Clang that builds C++20 modules is available: Homebrew LLVM,
+/// or on Linux any `clang++` on PATH (Apple's clang cannot build modules).
 fn has_llvm_clang() -> bool {
-    let llvm_clang = Path::new("/opt/homebrew/opt/llvm/bin/clang++");
-    if !llvm_clang.exists() {
+    let homebrew = Path::new("/opt/homebrew/opt/llvm/bin/clang++");
+    let llvm_clang = if homebrew.exists() {
+        homebrew
+    } else if cfg!(target_os = "linux") {
+        Path::new("clang++")
+    } else {
         return false;
-    }
+    };
     Command::new(llvm_clang)
         .arg("--version")
         .stdout(std::process::Stdio::null())
@@ -338,4 +344,84 @@ fn test_example_library_graph_json() {
     // Should be valid JSON with module entries
     let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert!(parsed.is_object(), "graph JSON should be an object");
+}
+
+/// CMake 3.28+ (C++20 module support) and Ninja, with the PATH
+/// `run_cmod_with_llvm` uses.
+fn has_cmake_for_modules() -> bool {
+    let path = format!(
+        "/opt/homebrew/opt/llvm/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let cmake_ok = Command::new("cmake")
+        .arg("--version")
+        .env("PATH", &path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let version = stdout(&o).split_whitespace().nth(2)?.to_string();
+            let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+            Some((parts.next()?, parts.next()?))
+        })
+        .is_some_and(|v| v >= (3, 28));
+    let ninja_ok = Command::new("ninja")
+        .arg("--version")
+        .env("PATH", &path)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    cmake_ok && ninja_ok
+}
+
+/// Every example that needs no network builds with CMake from the
+/// CMakeLists.txt `cmod emit-cmake` writes: workspaces, path dependencies,
+/// partitions, `.ixx` interfaces, header-only and shared libraries.
+#[test]
+fn test_examples_build_with_emitted_cmake() {
+    if !has_llvm_clang() || !has_cmake_for_modules() {
+        eprintln!("Skipping: LLVM Clang, CMake 3.28+ or Ninja not found");
+        return;
+    }
+    let path = format!(
+        "/opt/homebrew/opt/llvm/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for example in [
+        "hello",
+        "library",
+        "multi-binary",
+        "path-deps",
+        "include-dirs",
+        "ixx-modules",
+        "header-only",
+        "nested-deps",
+        "shared-lib",
+        "with-tests",
+        "workspace",
+    ] {
+        let (_tmp, dir) = copy_example(example);
+        let output = run_cmod_with_llvm(&dir, &["emit-cmake"]);
+        assert!(output.status.success(), "{}: {}", example, stderr(&output));
+        for args in [
+            &["-S", ".", "-B", "cmake-build", "-G", "Ninja"][..],
+            &["--build", "cmake-build"][..],
+        ] {
+            let output = Command::new("cmake")
+                .args(args)
+                .current_dir(&dir)
+                .env("PATH", &path)
+                .env("CXX", "clang++")
+                .output()
+                .expect("failed to run cmake");
+            assert!(
+                output.status.success(),
+                "{}: cmake {:?} failed:\n{}\n{}\n{}",
+                example,
+                args,
+                stdout(&output),
+                stderr(&output),
+                std::fs::read_to_string(dir.join("CMakeLists.txt")).unwrap_or_default()
+            );
+        }
+    }
 }
