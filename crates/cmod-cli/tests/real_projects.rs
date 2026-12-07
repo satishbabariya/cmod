@@ -1154,6 +1154,131 @@ fn test_real_workspace_clean() {
     );
 }
 
+/// A workspace's `cmod.lock` covers its members' `[target.*.dependencies]`
+/// blocks, matching or not, whatever `--target` says; the build fetches
+/// and builds the git dependency of a member's matching block, and never
+/// the one of a block that does not match (its sources do not compile).
+/// The predicates hold on every host CI runs on.
+#[test]
+fn test_real_workspace_locks_and_builds_members_target_deps() {
+    let tmp = TempDir::new().unwrap();
+    let lib_repo = |name: &str, body: &str| {
+        let dir = tmp.path().join(format!("{name}_repo"));
+        let manifest = format!(
+            "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n\
+             [module]\nname = \"local.{name}\"\nroot = \"src/lib.cppm\"\n\n\
+             [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+             [build]\ntype = \"static-lib\"\n"
+        );
+        let source = format!("export module local.{name};\n\n{body}");
+        create_local_git_repo(
+            &dir,
+            &[("cmod.toml", &manifest), ("src/lib.cppm", &source)],
+            &[("v1.0.0", &[])],
+        );
+        local_file_url(&dir)
+    };
+    let used = lib_repo("used", "export int used_val() { return 7; }\n");
+    let broken = lib_repo("broken", "this is not C++;\n");
+
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    assert!(run_cmod(&ws, &["init", "--workspace", "--name", "ws"])
+        .status
+        .success());
+    for member in ["app", "other"] {
+        let output = run_cmod(&ws, &["workspace", "add", member]);
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+    // Only `app` has target dependencies: a member without them is in the
+    // same build.
+    fs::write(
+        ws.join("other/cmod.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\n\n\
+         [module]\nname = \"local.other\"\nroot = \"src/lib.cppm\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app/cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+             [build]\ntype = \"binary\"\n\n\
+             [target.'cfg(any(unix, windows))'.dependencies]\n\
+             used = {{ git = \"{used}\", version = \"^1\" }}\n\n\
+             [target.'cfg(not(any(unix, windows)))'.dependencies]\n\
+             broken = {{ git = \"{broken}\", version = \"^1\" }}\n"
+        ),
+    )
+    .unwrap();
+    fs::remove_file(ws.join("app/src/lib.cppm")).unwrap();
+    fs::write(
+        ws.join("app/src/main.cpp"),
+        "import local.used;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", used_val()); }\n",
+    )
+    .unwrap();
+
+    let lock_path = ws.join("cmod.lock");
+    let mut locks = Vec::new();
+    for target in [
+        None,
+        Some("x86_64-pc-windows-msvc"),
+        Some("aarch64-apple-darwin"),
+    ] {
+        let _ = fs::remove_file(&lock_path);
+        let mut args = vec!["resolve", "--untrusted"];
+        if let Some(t) = target {
+            args.extend(["--target", t]);
+        }
+        let output = run_cmod_with_local_git(&ws, &args);
+        assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
+        locks.push(fs::read_to_string(&lock_path).unwrap());
+    }
+    for name in ["used", "broken"] {
+        assert!(
+            locks[0].contains(&format!("name = \"{name}\"")),
+            "a member's target dependency `{name}` is not locked:\n{}",
+            locks[0]
+        );
+    }
+    for lock in &locks[1..] {
+        assert_eq!(lock, &locks[0], "the workspace lock depends on --target");
+    }
+
+    if !has_llvm_clang() {
+        eprintln!("Skipping the build: LLVM Clang not found");
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .args(["build", "--untrusted", "--no-cache"])
+        .current_dir(&ws)
+        .env("CMOD_ALLOW_LOCAL_GIT_URLS", "1")
+        .env(
+            "PATH",
+            format!(
+                "/opt/homebrew/opt/llvm/bin:{}",
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    // Resolving checked both out (to read their manifests); the build
+    // builds only the matching block's.
+    assert!(
+        ws.join("build/deps/used/build").exists(),
+        "the matching block's dependency was not built: {}",
+        stderr(&output)
+    );
+    assert!(
+        !ws.join("build/deps/broken/build").exists(),
+        "the other target's dependency was built: {}",
+        stderr(&output)
+    );
+}
+
 // ─── Group D: Build Configuration Variants ───────────────────────────────────
 
 #[test]
