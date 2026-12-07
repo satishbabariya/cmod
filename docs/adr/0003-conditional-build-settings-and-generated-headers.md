@@ -1,7 +1,7 @@
 # ADR 0003: Conditional build settings and generated headers
 
 - Status: Proposed
-- Date: 2026-10-01
+- Date: 2026-10-01, revised 2026-12-07 after ADR 0004
 - Issue: #22 (Tier 3)
 
 ## Context
@@ -51,8 +51,13 @@ configuration, so a committed copy is right for one host and one profile.
   the stale object comes back from the cache. Any project with the same
   source file and flags would get that object too, including through a
   remote cache. This is an existing bug with hand-written headers.
-  Generated headers would hit it on every configuration change, so the
-  design below has to work around it.
+  Generated headers would hit it on every configuration change.
+
+  **Since fixed.** ADR 0004 (v0.1.0-alpha.7) records the headers each
+  translation unit reads, as the compiler reports them (`-MD` depfiles,
+  MSVC `/sourceDependencies`), in both `BuildState` and the cache key's
+  include manifest. The first version of this ADR worked around the bug
+  with coarse graph edges. Section 4 now relies on header tracking instead.
 
 ## Fixtures
 
@@ -163,23 +168,24 @@ error: build failed: failed to compile: ./llvm-blake3/src/blake3_avx2.c
 ```
 
 Adding a static `exclude` for the four intrinsics files makes the arm64
-build pass (`Finished .../libllvm-blake3.a`, 4 modules). That manifest is
-wrong for x86-64: `blake3_dispatch.c` calls `blake3_hash_many_sse2` and the
-others unless `BLAKE3_NO_SSE2` and friends are defined, and nothing would
-define them. I read that from the source and did not build it on x86-64.
-No static manifest is right for both.
+build pass (`Finished .../libllvm-blake3.a`, 4 modules). On x86-64,
+`blake3_dispatch.c` calls `blake3_hash_many_sse2` and the others unless
+`BLAKE3_NO_SSE2` and friends are defined.
 
-Adding the block this ADR proposes to the same manifest changes nothing on
-main:
+LLVM never compiles the intrinsics files. On x86-64 it assembles
+`blake3_*_x86-64_unix.S` instead, and on every other architecture, or with
+`LLVM_DISABLE_ASSEMBLY_FILES`, it defines all four `BLAKE3_NO_*` macros
+(`disable_blake3_x86_simd` in `BLAKE3/CMakeLists.txt`). `blake3_neon.c` is
+built everywhere and guards its body with `#if BLAKE3_USE_NEON`. So until
+cmod builds assembly sources, the fixture uses LLVM's own no-assembler
+configuration on every target: the excludes and the `BLAKE3_NO_*` defines
+are unconditional, in `[build]`. What differs per target is `llvm-config.h`
+(`LLVM_ON_UNIX`, `LLVM_NATIVE_ARCH`, `LLVM_HOST_TRIPLE`), and that is what
+the fixture's predicates select (see Acceptance).
 
-```toml
-[target.'cfg(not(target_arch = "x86_64"))'.build]
-exclude = ["blake3_sse2.c", "blake3_sse41.c", "blake3_avx2.c", "blake3_avx512.c"]
-extra_flags = ["-DBLAKE3_NO_AVX512", "-DBLAKE3_NO_AVX2", "-DBLAKE3_NO_SSE41", "-DBLAKE3_NO_SSE2"]
-```
-
-main parses it, ignores it, and fails on `blake3_avx2.c` with the same
-`immintrin.h` error.
+A `[target.'cfg(...)'.build]` block is parsed and ignored on main: adding
+one that sets the excludes changes nothing, and the build fails on
+`blake3_avx2.c` with the same `immintrin.h` error.
 
 ## Decision
 
@@ -227,12 +233,16 @@ Rules:
 type = "static-lib"
 include_dirs = ["include"]
 
-[target.'cfg(not(target_arch = "x86_64"))'.build]
-exclude = ["blake3_sse2.c", "blake3_sse41.c", "blake3_avx2.c", "blake3_avx512.c"]
-extra_flags = ["-DBLAKE3_NO_AVX512", "-DBLAKE3_NO_AVX2", "-DBLAKE3_NO_SSE41", "-DBLAKE3_NO_SSE2"]
+[target.'cfg(unix)'.build]
+sources = ["src/unix"]
+extra_flags = ["-pthread"]
 
 [target.'cfg(windows)'.build]
 sources = ["src/windows"]
+exclude = ["*_posix.cpp"]
+
+[target.'cfg(profile = "debug")'.build]
+extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
 ```
 
 - A target `build` block may only set `sources`, `exclude`, `include_dirs`
@@ -249,6 +259,28 @@ sources = ["src/windows"]
 The table keeps the `target` name even for `cfg(profile = "debug")`. One
 table and one grammar is easier to learn than a second table with the same
 rules, and it is already parsed.
+
+#### Where the blocks are applied
+
+- `cmod-core` gets a `CfgContext`: the normalised target triple, the
+  profile, the compiler and the active features. `Manifest` gets one
+  accessor, `effective_build(&CfgContext) -> Build`, that folds the matching
+  blocks into `[build]`. Nothing mutates `manifest.build` in place, and every
+  reader of `sources`, `exclude`, `include_dirs` or `extra_flags` goes
+  through the accessor.
+- The context is built once, where the build resolves its compiler (the
+  setup `cmod build`, `cmod test`, `cmod compile-commands` and workspace
+  members share), and is passed down. It is not set field by field at each
+  place that loads a `Config`.
+- A dependency's blocks are evaluated with the root build's triple, profile
+  and compiler (ADR 0002), and with the dependency's own activated features
+  from resolution, not the root's `--features`.
+- Readers outside a build (`cmod fmt`, `cmod lint`, the LSP) use a default
+  context: host triple, debug profile, default features, the configured or
+  detected compiler.
+- `cmod emit-cmake` writes the settings of the current context and warns
+  when the manifest has `cfg` blocks. Translating predicates to CMake
+  generator expressions is out of scope.
 
 ### 3. Generated headers: `[configure]` and `[[generate]]`
 
@@ -292,21 +324,27 @@ and protocol generators) is not part of this ADR. It needs host-tool
 story. It gets its own ADR. This one covers the template case, which is
 what `Support` needs first.
 
-### 4. How a generated header becomes a build-graph node
+### 4. When headers are generated, and how changes rebuild
 
-- `NodeKind` gets a `Generate` variant. One node per `[[generate]]` entry.
-  Its inputs are the template's content hash and the resolved `[configure]`
-  values, serialised sorted by name. Its output is the header.
-- Generate nodes run first, before source scanning. Clang's dependency
-  scan preprocesses each file, so the headers must exist before the module
-  graph can be built.
-- Every compile node in the package gets an edge to every Generate node in
-  the package. cmod does not know which file includes which header (see
-  Context), so the edge is coarse. Changing one generated header rebuilds
-  the whole package. That is slower than it needs to be, and correct.
-- The header is written to a temporary file and renamed into place, and
-  only when its content changed. An unchanged header keeps its mtime and
-  hash, so dependants do not rebuild.
+- Generation is a step before the build graph, not a node in it. It runs
+  first, before source scanning: Clang's and GCC's dependency scans
+  preprocess each file, so the headers must exist before the module graph
+  can be built. `cmod build --dry-run` reports each header it would write,
+  and why (template changed, a `[configure]` value changed, output missing).
+- Each header is rendered in memory and written to a temporary file that is
+  renamed into place, only when its content differs from the file on disk.
+  An unchanged header keeps its mtime and content, so nothing rebuilds.
+- No graph edges are added. A changed generated header is a changed header:
+  the compiler lists it in the depfile of every translation unit that
+  includes it (ADR 0004), so exactly those units rebuild, and the cache
+  key's include manifest covers its content. Header lists drop only BMIs,
+  by extension (`.pcm`, `.gcm`, `.ifc`), so headers under `build/` are
+  tracked like any other.
+- A header whose mtime is not earlier than the start of the compile that
+  read it is treated as possibly changed mid-compile, and that unit's header
+  list is not recorded (ADR 0004). A header generated in the same clock tick
+  as a compile can therefore cost one extra rebuild. That is never wrong,
+  and it happens only when the header's content changed.
 
 ### 5. Resolver and lockfile
 
@@ -329,10 +367,9 @@ that are already keyed:
 - `extra_flags` and `include_dirs` from matching blocks become backend flags.
   `CompilerBackend::fingerprint` already includes `extra_flags`, and the
   fingerprint is part of every cache key.
-- Generated headers: the Generate node's output hash goes into each compile
-  node's `dependency_hashes`, through the edges in section 4.
-  `CacheKey::compute` and `BuildState::needs_rebuild` already hash
-  dependency outputs.
+- Generated headers: like any included header, through the include
+  manifest each compile's cache key carries and the header records in
+  `BuildState` (ADR 0004).
 
 So:
 
@@ -364,18 +401,13 @@ So:
 - **The lockfile content changes** for a manifest with
   `[target.*.dependencies]` that was resolved for one target. The lock gains
   the other targets' packages. The format is the same.
-- **The module DAG gains Generate nodes** and edges from them. Module units
-  and their import edges do not change.
+- **The module DAG does not change.** Generation runs before it is built.
 - **SBOM output changes only where the lockfile does.** `generate_sbom`
   reads the manifest and `cmod.lock`, so a manifest whose lock gains other
   targets' packages (section 5) gets them in its SBOM too. Generated headers
   are build outputs and are not listed.
 - **Signing does not change.** It signs the same artifacts as before. A
   generated header is an input to them, not one of them.
-- **Header tracking stays broken** for hand-written headers, in both the
-  incremental state and the cache key (see Context). That is a separate fix
-  (per-file include lists from `-MD` depfiles or the scanner), and the coarse
-  edges here should be narrowed once it lands.
 - **Out of scope:** assembly sources (`.S`, `.asm`; BLAKE3's x86-64 path
   needs them, and cmod does not discover them), per-file flags (the
   intrinsics files need `-msse4.1` and similar), and running generators.
@@ -388,9 +420,14 @@ Once this is accepted, the implementation is done when:
    `[[generate]]` above. The debug archive defines `EnableABIBreakingChecks`
    and the release archive defines `DisableABIBreakingChecks` (`nm`).
 2. `llvm-blake3` builds on macOS arm64 and Linux x86-64 from one manifest,
-   with `llvm-config.h` generated and the target block above (x86-64 using
-   `BLAKE3_NO_*` until assembly sources are supported).
-3. Changing a `[configure]` value rebuilds the package's compile nodes, and
-   changing nothing rebuilds nothing.
+   with `llvm-config.h` generated. The intrinsics excludes and `BLAKE3_NO_*`
+   defines are unconditional (LLVM's no-assembler configuration, see
+   Fixtures). Predicates select `llvm-config.h`'s values per target: the
+   generated header has `#define LLVM_NATIVE_ARCH AArch64` on arm64 and
+   `X86` on x86-64 (`cfg(target_arch = ...)` configure blocks), and
+   `#define LLVM_ON_UNIX 1` on both (`cfg(unix)`).
+3. Changing a `[configure]` value rebuilds exactly the translation units
+   that include a header whose content changed, and changing nothing
+   rebuilds nothing.
 4. `cmod.lock` for a manifest with `[target.*.dependencies]` is the same
    with and without `--target`.
