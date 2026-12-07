@@ -465,14 +465,21 @@ extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
   compiler, and with the dependency's own features: those your declaration
   of it lists, those your active features turn on with `dep/feature`
   entries, and its defaults unless `default_features = false`, and so on
-  down the graph. They are worked out for each build, not read from
-  `cmod.lock`. Your `--features` themselves never reach it. Its matching
+  down the graph. They are worked out for each build, over the packages
+  its target uses (a package only another target needs is never fetched
+  for them), not read from `cmod.lock`. Your `--features` themselves never reach it. Its matching
   `include_dirs` reach your package too. A workspace member built for
   another member gets its defaults plus what the members depending on it
   ask for.
-- Commands outside a build (`cmod fmt`, `cmod lint`, `cmod check`,
-  `cmod tidy`, `cmod status`, the LSP) read the blocks as a debug build for
-  the host with the default features would.
+- `cmod fmt`, `cmod lint`, `cmod check` and `cmod tidy` read every
+  platform's files: `[build] sources` and every block's `sources`, whatever
+  the keys match, so `cmod tidy --apply` never removes a dependency that
+  only another platform's files use. A file in a block's own directory is
+  skipped only when that block's `exclude` (or the base one) matches it.
+  `cmod check` still validates the module graph of the host's build.
+- Other commands outside a build (`cmod status`, `cmod graph`, the LSP)
+  read the blocks as a debug build for the host with the default features
+  would.
 
 `cmod build --verbose` lists the blocks that matched for your package and
 each dependency:
