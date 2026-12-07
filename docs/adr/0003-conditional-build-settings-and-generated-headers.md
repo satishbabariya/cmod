@@ -253,7 +253,11 @@ extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
   how the manifest's `BTreeMap` already iterates. The result does not
   depend on how the file is laid out.
 - A file is compiled if it is under a base or matching `sources` directory
-  and no base or matching `exclude` pattern matches it.
+  and no base or matching `exclude` pattern matches it. A file under a
+  non-matching block's `sources` directory is not compiled, even when that
+  directory is inside a base one (`src/windows` inside `src`): otherwise
+  `sources = ["src/windows"]` under `cfg(windows)` would still compile on
+  unix.
 - `cmod build --verbose` lists which `cfg` blocks matched.
 
 The table keeps the `target` name even for `cfg(profile = "debug")`. One
@@ -273,11 +277,19 @@ rules, and it is already parsed.
   members share), and is passed down. It is not set field by field at each
   place that loads a `Config`.
 - A dependency's blocks are evaluated with the root build's triple, profile
-  and compiler (ADR 0002), and with the dependency's own activated features
-  from resolution, not the root's `--features`.
-- Readers outside a build (`cmod fmt`, `cmod lint`, the LSP) use a default
-  context: host triple, debug profile, default features, the configured or
-  detected compiler.
+  and compiler (ADR 0002), and with the dependency's own activated features,
+  not the root's `--features`. Those features are worked out for each build,
+  from the build's `--features` and every consumer's declaration of the
+  dependency, over the packages the build's target uses. They are not read
+  from `cmod.lock`, which records the features of whichever `cmod resolve`
+  ran last.
+- Commands that look at every source file (`cmod fmt`, `cmod lint`,
+  `cmod check`, `cmod tidy`) use the union of the base and every block's
+  `sources`, whatever the host. `cmod tidy --apply` must not delete a
+  dependency that only another platform's sources use, and `fmt --check` in
+  CI must see every platform's files.
+- The LSP uses a default context: host triple, debug profile, default
+  features, the configured or detected compiler.
 - `cmod emit-cmake` writes the settings of the current context and warns
   when the manifest has `cfg` blocks. Translating predicates to CMake
   generator expressions is out of scope.
