@@ -148,15 +148,22 @@ fn validate_module_graph(
         return;
     }
 
-    // Outside a build: the default context's settings.
-    let build = match config.default_build() {
+    // Every platform's files are checked (`Manifest::all_contexts_build`,
+    // `runner::discover_all_sources`): their classification, and that what
+    // they import is declared. The module graph is validated as the host's
+    // default build sees it, since two platforms' files may each define
+    // the same module (see below).
+    let default_build = match config.default_build() {
         Ok(b) => b,
         Err(e) => {
             errors.push(e.to_string());
             return;
         }
     };
-    let src_dirs = build.source_dirs(&config.root);
+    let src_dirs = config
+        .manifest
+        .all_contexts_build()
+        .source_dirs(&config.root);
     if !src_dirs.iter().any(|d| d.exists()) {
         return; // No sources — already checked elsewhere
     }
@@ -164,7 +171,13 @@ fn validate_module_graph(
     shell.verbose("Building", "module graph for semantic validation...");
 
     // Discover and classify sources
-    let sources = match runner::discover_build_sources(&config.root, &build) {
+    let discovered = runner::discover_all_sources(&config.root, &config.manifest).and_then(|all| {
+        Ok((
+            all,
+            runner::discover_build_sources(&config.root, &default_build)?,
+        ))
+    });
+    let (sources, default_sources) = match discovered {
         Ok(s) => s,
         Err(e) => {
             warnings.push(format!("could not discover sources: {}", e));
@@ -248,10 +261,12 @@ fn validate_module_graph(
         }
     }
 
-    // Warn about external imports that don't match any declared dependency.
+    // Warn about external imports that don't match any declared dependency:
+    // every target's, as the sources are every platform's.
     // For path dependencies, also check the module name declared in the dep's cmod.toml.
+    let declared = config.manifest.all_dependencies();
     for ext_import in &external_imports {
-        let has_dep = config.manifest.dependencies.keys().any(|dep_name| {
+        let has_dep = declared.keys().any(|dep_name| {
             let short = dep_name.rsplit('/').next().unwrap_or(dep_name);
             // Direct match against dependency short name
             if ext_import == short
@@ -262,7 +277,7 @@ fn validate_module_graph(
             }
             // For path dependencies, check if the import matches the module name
             // declared in the dependency's own cmod.toml (e.g., "local.colors")
-            if let Some(dep_value) = config.manifest.dependencies.get(dep_name) {
+            if let Some(dep_value) = declared.get(dep_name) {
                 if let Some(path) = dep_value.path() {
                     let dep_dir = config.root.join(path);
                     if let Ok(dep_config) = cmod_core::config::Config::load(&dep_dir) {
@@ -286,6 +301,13 @@ fn validate_module_graph(
             ));
         }
     }
+
+    // Validate the graph of one build, the host's default one: files of two
+    // platforms may define the same module, which no single build sees.
+    graph
+        .nodes
+        .retain(|_, node| default_sources.contains(&node.source));
+    let known_modules = graph.module_names();
 
     // Filter imports for validation (only internal)
     for node in graph.nodes.values_mut() {

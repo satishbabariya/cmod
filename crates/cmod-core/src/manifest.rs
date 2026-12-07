@@ -820,11 +820,66 @@ impl Manifest {
         Ok(build)
     }
 
-    /// The `[build]` settings outside a build (`cmod fmt`, `cmod lint`,
-    /// `cmod check`, the LSP): [`Manifest::effective_build`] in
+    /// The `[build]` settings outside a build (`cmod status`, `cmod graph`,
+    /// the LSP): [`Manifest::effective_build`] in
     /// [`Manifest::default_cfg_context`].
     pub fn default_build(&self) -> Result<Build, CmodError> {
         self.effective_build(&self.default_cfg_context())
+    }
+
+    /// The `[build]` settings of every context at once, for commands that
+    /// must see every platform's files (`cmod tidy`, `fmt`, `lint`,
+    /// `check`): the base `[build]` with the `sources`, `include_dirs` and
+    /// `extra_flags` of every `[target.*.build]` block appended, matching or
+    /// not, in key order. When `[build]` names no `sources` and a block
+    /// adds some, `src` is kept first, as [`Manifest::effective_build`]
+    /// does. Only the base `exclude` is kept: a block's excludes apply to
+    /// the files of that block's own directories (see
+    /// [`Manifest::target_source_scans`]).
+    pub fn all_contexts_build(&self) -> Build {
+        let mut build = self.build.clone().unwrap_or_default();
+        for block in self.target.values().filter_map(|spec| spec.build.as_ref()) {
+            if build.sources.is_empty() && !block.sources.is_empty() {
+                build.sources.push("src".to_string());
+            }
+            for dir in &block.sources {
+                if !build.sources.contains(dir) {
+                    build.sources.push(dir.clone());
+                }
+            }
+            build
+                .include_dirs
+                .extend(block.include_dirs.iter().cloned());
+            build.extra_flags.extend(block.extra_flags.iter().cloned());
+        }
+        build.inactive_sources = Vec::new();
+        build
+    }
+
+    /// The source directories that only `[target.*.build]` blocks name
+    /// (not the base `[build] sources`, nor `src` when that is the
+    /// default), each with the exclude patterns its files are scanned with
+    /// when every context is read at once: the base `exclude` and those of
+    /// the blocks naming that directory, block by block. A directory named
+    /// by two blocks appears once per block.
+    pub fn target_source_scans(&self) -> Vec<(String, Vec<String>)> {
+        let base = self.build.clone().unwrap_or_default();
+        let base_dirs: Vec<String> = if base.sources.is_empty() {
+            vec!["src".to_string()]
+        } else {
+            base.sources.clone()
+        };
+        let mut scans = Vec::new();
+        for block in self.target.values().filter_map(|spec| spec.build.as_ref()) {
+            for dir in &block.sources {
+                if base_dirs.contains(dir) {
+                    continue;
+                }
+                let exclude = base.exclude.iter().chain(&block.exclude).cloned().collect();
+                scans.push((dir.clone(), exclude));
+            }
+        }
+        scans
     }
 
     /// The context for reading this manifest outside a build: the host

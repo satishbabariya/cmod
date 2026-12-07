@@ -3153,6 +3153,128 @@ fn test_e2e_build_uses_only_its_targets_dependencies() {
     );
 }
 
+/// A package whose `win/` directory only a `[target.*.build]` block that
+/// never matches names (`cfg(all(unix, windows))`), so it is another
+/// platform's on every host. `win/plat.cpp` alone uses two path
+/// dependencies, one through a module and one through a header.
+fn write_other_platform_package(root: &Path) {
+    init_project(root, "otherplat");
+    for (name, files) in [
+        (
+            "modlib",
+            vec![(
+                "src/lib.cppm",
+                "export module vendor.modlib;\nexport int m() { return 1; }\n",
+            )],
+        ),
+        (
+            "hdrlib",
+            vec![("include/hdr/util.h", "inline int util() { return 2; }\n")],
+        ),
+    ] {
+        let dir = root.join("libs").join(name);
+        for (file, text) in files {
+            fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            fs::write(dir.join(file), text).unwrap();
+        }
+        fs::write(
+            dir.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n"),
+        )
+        .unwrap();
+        let path = format!("./libs/{name}");
+        let output = run_cmod(root, &["add", name, "--path", &path]);
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+    let mut manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    manifest.push_str("\n[target.'cfg(all(unix, windows))'.build]\nsources = [\"win\"]\n");
+    fs::write(root.join("cmod.toml"), manifest).unwrap();
+    fs::create_dir_all(root.join("win")).unwrap();
+    fs::write(
+        root.join("win/plat.cpp"),
+        "#include <hdr/util.h>\nimport vendor.modlib;\n\nint plat() { return util() + m(); }\n",
+    )
+    .unwrap();
+}
+
+/// `cmod tidy` reads every platform's sources: a dependency used only from
+/// a directory that another platform's `[target.*.build]` block names is
+/// used, and `--apply` keeps it.
+#[test]
+fn test_e2e_tidy_keeps_dependencies_used_by_another_platforms_sources() {
+    let tmp = TempDir::new().unwrap();
+    write_other_platform_package(tmp.path());
+
+    let output = run_cmod(tmp.path(), &["tidy"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("all dependencies are used"), "{}", err);
+
+    let output = run_cmod(tmp.path(), &["tidy", "--apply"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    assert!(manifest.contains("libs/modlib"), "{}", manifest);
+    assert!(manifest.contains("libs/hdrlib"), "{}", manifest);
+}
+
+/// `cmod fmt` and `cmod lint` read every platform's sources: a misformatted
+/// file in a directory only another platform's block names is reported.
+#[test]
+fn test_e2e_fmt_check_reads_another_platforms_sources() {
+    if !has_clang_format() {
+        eprintln!("Skipping: clang-format not available");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_other_platform_package(tmp.path());
+    let output = run_cmod(tmp.path(), &["fmt"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    fs::write(tmp.path().join("win/bad.cpp"), "int  bad( ){return 0;}\n").unwrap();
+
+    let output = run_cmod(tmp.path(), &["fmt", "--check"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("1 file(s) need formatting: win/bad.cpp"),
+        "{}",
+        err
+    );
+}
+
+/// `cmod check` reads every platform's sources (an undeclared import in
+/// another platform's directory is reported), but validates the module
+/// graph of one build: two platforms' directories may each define the same
+/// module.
+#[test]
+fn test_e2e_check_reads_every_platforms_sources() {
+    let tmp = TempDir::new().unwrap();
+    init_project(tmp.path(), "chk");
+    let mut manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    manifest.push_str(
+        "\n[target.'cfg(all(unix, windows))'.build]\nsources = [\"win\"]\n\n\
+         [target.'cfg(not(any(unix, windows)))'.build]\nsources = [\"other\"]\n",
+    );
+    fs::write(tmp.path().join("cmod.toml"), manifest).unwrap();
+    for (dir, body) in [("win", "import undeclared.thing;\n"), ("other", "")] {
+        fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        fs::write(
+            tmp.path().join(dir).join("plat.cppm"),
+            format!("export module local.chk.plat;\n{body}export int plat() {{ return 1; }}\n"),
+        )
+        .unwrap();
+    }
+
+    let output = run_cmod(tmp.path(), &["check"]);
+    let err = stderr(&output);
+    assert!(output.status.success(), "{}", err);
+    assert!(
+        err.contains("import 'undeclared.thing' does not match any declared dependency"),
+        "{}",
+        err
+    );
+    assert!(!err.contains("local.chk.plat"), "{}", err);
+}
+
 // ─── Group 29: Rebuild Correctness ──────────────────────────────────────────
 //
 // Each of these failed on v0.1.0-alpha.6: the build succeeded and linked a
