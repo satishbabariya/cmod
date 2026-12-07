@@ -1,0 +1,102 @@
+/* Edge cases for the configure engine; expected output is CMake's. */
+
+/* cmakedefine with and without a value */
+#cmakedefine ON_PLAIN
+#cmakedefine ON_VALUE some value ${STR_ABC}
+#cmakedefine OFF_PLAIN
+#cmakedefine OFF_VALUE dropped ${STR_ABC}
+
+/* indentation and whitespace after '#' */
+  #cmakedefine INDENTED_ON 1
+  #cmakedefine INDENTED_OFF 1
+	#cmakedefine TAB_ON
+#  cmakedefine HASH_SPACE_ON value
+#	cmakedefine HASH_TAB_ON value
+# cmakedefine HASH_SPACE_OFF value
+  #  cmakedefine HASH_SPACE_INDENT_OFF
+#cmakedefine	NAME_TAB_ON
+#cmakedefine  	 NAME_SPACES_ON x
+int prefix_on; #cmakedefine PREFIX_ON 1
+int prefix_off; /* #cmakedefine PREFIX_OFF */
+#cmakedefine FOO-BAR
+#cmakedefine ON_PLAIN repeated #cmakedefine and # cmakedefine
+#  cmakedefine HASH_SPACE_ON #cmakedefine #  cmakedefine
+#cmakedefineX stays
+#cmakedefine01X stays
+
+/* cmakedefine01 */
+#cmakedefine01 D01_ON
+#cmakedefine01 D01_OFF
+  #  cmakedefine01 D01_INDENT_ON
+#	cmakedefine01	D01_TAB_OFF
+#cmakedefine01 D01_TRAIL_ON // trailing ${STR_ABC}
+#cmakedefine01 D01_TRAIL_OFF trailing
+#cmakedefine01 MIX_A #cmakedefine MIX_B
+#cmakedefine01 MIX_A #cmakedefine MIX_C
+
+/* dollar-brace and at-sign substitution */
+#define MIXED "${STR_ABC}-@STR_ABC@-@INT_TWO@"
+#define ADJACENT ${STR_ABC}${INT_TWO}@STR_ABC@@INT_TWO@
+#define DOTTED @NAME-WITH.DOTS@ ${NAME-WITH.DOTS} ${PATH/LIKE+NAME}
+/* mail foo@example.com, a@ b@ c, @@INT_TWO@, @ STR_ABC@, @unterminated */
+/* $notavar $(MAKEVAR) $<GENEX:x> stray } brace, dollar at end $
+/* backslash \${STR_ABC} and \n stay */
+/* naïve ${STR_ABC} */
+
+/* truthiness */
+#cmakedefine T_OFF "@T_OFF@"
+#cmakedefine01 T_OFF
+#cmakedefine T_off "@T_off@"
+#cmakedefine01 T_off
+#cmakedefine T_No "@T_No@"
+#cmakedefine01 T_No
+#cmakedefine T_N "@T_N@"
+#cmakedefine01 T_N
+#cmakedefine T_n "@T_n@"
+#cmakedefine01 T_n
+#cmakedefine T_Y "@T_Y@"
+#cmakedefine01 T_Y
+#cmakedefine T_ZERO_STR "@T_ZERO_STR@"
+#cmakedefine01 T_ZERO_STR
+#cmakedefine T_ZERO_ZERO "@T_ZERO_ZERO@"
+#cmakedefine01 T_ZERO_ZERO
+#cmakedefine T_ZERO_POINT "@T_ZERO_POINT@"
+#cmakedefine01 T_ZERO_POINT
+#cmakedefine T_EMPTY "@T_EMPTY@"
+#cmakedefine01 T_EMPTY
+#cmakedefine T_NOTFOUND "@T_NOTFOUND@"
+#cmakedefine01 T_NOTFOUND
+#cmakedefine T_notfound "@T_notfound@"
+#cmakedefine01 T_notfound
+#cmakedefine T_FOO_NOTFOUND "@T_FOO_NOTFOUND@"
+#cmakedefine01 T_FOO_NOTFOUND
+#cmakedefine T_foo_notfound "@T_foo_notfound@"
+#cmakedefine01 T_foo_notfound
+#cmakedefine T_IGNORE "@T_IGNORE@"
+#cmakedefine01 T_IGNORE
+#cmakedefine T_FALSE "@T_FALSE@"
+#cmakedefine01 T_FALSE
+#cmakedefine T_False "@T_False@"
+#cmakedefine01 T_False
+#cmakedefine T_TRUE "@T_TRUE@"
+#cmakedefine01 T_TRUE
+#cmakedefine T_OFFX "@T_OFFX@"
+#cmakedefine01 T_OFFX
+#cmakedefine T_nope "@T_nope@"
+#cmakedefine01 T_nope
+#cmakedefine T_SPACE_OFF "@T_SPACE_OFF@"
+#cmakedefine01 T_SPACE_OFF
+#cmakedefine T_abc "@T_abc@"
+#cmakedefine01 T_abc
+#cmakedefine T_bool_false "@T_bool_false@"
+#cmakedefine01 T_bool_false
+#cmakedefine T_bool_true "@T_bool_true@"
+#cmakedefine01 T_bool_true
+#cmakedefine T_int_0 "@T_int_0@"
+#cmakedefine01 T_int_0
+#cmakedefine T_int_2 "@T_int_2@"
+#cmakedefine01 T_int_2
+#cmakedefine T_int_neg "@T_int_neg@"
+#cmakedefine01 T_int_neg
+
+/* the last line has no newline */ @STR_ABC@
