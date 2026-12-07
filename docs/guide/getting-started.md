@@ -6,7 +6,7 @@ This guide walks you through installing cmod, creating your first C++20 module p
 
 Before using cmod, ensure you have:
 
-- **Rust toolchain** (1.74+) — for building cmod from source
+- **Rust toolchain** (1.80+) — for building cmod from source
 - **LLVM/Clang 17+** — the default compiler backend; `clang++` and `clang-scan-deps` must be on your `PATH`
 - **Git** — used for dependency fetching (Git is the registry)
 - **A C++20-capable compiler** — Clang 17+ is recommended
