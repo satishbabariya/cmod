@@ -4,7 +4,7 @@
 
 | Feature | cmod | CMake | Conan | vcpkg | Bazel |
 |------|------|------|------|-------|-------|
-| C++20 Modules | ✅ Native | ❌ | ❌ | ❌ | ⚠️ Partial |
+| C++20 Modules | ✅ Native | ✅ 3.28+ (`CXX_MODULES` file sets) | ❌ | ❌ | ⚠️ Partial |
 | Git-native deps | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Lockfiles | ✅ | ❌ | ⚠️ | ⚠️ | ✅ |
 | Monorepos | ✅ | ⚠️ | ❌ | ❌ | ✅ |

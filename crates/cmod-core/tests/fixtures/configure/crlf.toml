@@ -1,0 +1,7 @@
+# Variables for crlf.h.in.
+ON_PLAIN = true
+OFF_PLAIN = false
+D01_ON = true
+D01_OFF = false
+STR_ABC = "abc"
+INT_TWO = 2
