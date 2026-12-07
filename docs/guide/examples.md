@@ -1,6 +1,6 @@
 # Examples & Tutorials
 
-cmod includes five example projects demonstrating common use cases. Each is a self-contained project in the `examples/` directory.
+cmod includes 13 example projects demonstrating common use cases. Each is a self-contained project in the `examples/` directory. Five are walked through below; the other eight are listed in the overview and described in [`examples/README.md`](../../examples/README.md).
 
 ## Overview
 
@@ -11,6 +11,14 @@ cmod includes five example projects demonstrating common use cases. Each is a se
 | [with-deps](#with-deps--git-dependencies) | Git dependencies (fmt + json) | Version constraints, branches, lockfiles |
 | [workspace](#workspace--multi-member-monorepo) | Multi-member monorepo | `[workspace]`, inter-member path deps |
 | [path-deps](#path-deps--local-path-dependencies) | Local path dependencies | `path = "libs/..."`, `cmod deps --tree` |
+| [shared-lib](../../examples/shared-lib/) | Shared (dynamic) library | `type = "shared-lib"`, platform-correct extension |
+| [nested-deps](../../examples/nested-deps/) | Path dep with its own git dep | Transitive dependency chains |
+| [header-only](../../examples/header-only/) | Header-only library as path dep | `include/` convention, global module fragment |
+| [include-dirs](../../examples/include-dirs/) | Project using `include/` convention | Auto-detected `-I` flags |
+| [ixx-modules](../../examples/ixx-modules/) | `.ixx` module extension (MSVC) | Non-`.cppm` extensions |
+| [multi-binary](../../examples/multi-binary/) | Multiple binaries from one module | Shared module library, several `main()` |
+| [with-tests](../../examples/with-tests/) | Testing with `cmod test` | `[test]` configuration, `tests/` directory |
+| [plugin](../../examples/plugin/) | Plugin system | `[plugins]`, `plugin.toml`, `cmod plugin run` |
 
 ---
 
