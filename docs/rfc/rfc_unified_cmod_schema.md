@@ -369,7 +369,10 @@ platform. `cmod check` classifies every platform's files and matches their
 imports against every target's declared dependencies, but validates the
 module graph (cycles, one interface per module, partitions) of the host's
 default build: two platforms' files may each define the same module, which
-no single build sees. The LSP keeps the default context: it describes the
+no single build sees. A file of that default build that imports a module
+only another platform's files define gets a warning, since building for the
+host would not find it; a file only another platform builds may import any
+platform's modules. The LSP keeps the default context: it describes the
 build the editor's host would run.
 
 ## Validation Rules

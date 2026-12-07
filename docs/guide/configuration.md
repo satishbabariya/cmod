@@ -476,7 +476,9 @@ extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
   the keys match, so `cmod tidy --apply` never removes a dependency that
   only another platform's files use. A file in a block's own directory is
   skipped only when that block's `exclude` (or the base one) matches it.
-  `cmod check` still validates the module graph of the host's build.
+  `cmod check` still validates the module graph of the host's build, and
+  warns when one of its files imports a module that only another
+  platform's files define.
 - Other commands outside a build (`cmod status`, `cmod graph`, the LSP)
   read the blocks as a debug build for the host with the default features
   would.
