@@ -1594,6 +1594,50 @@ fn test_emit_cmake_warns_about_cfg_build_blocks() {
     assert!(cmake.contains("-DMODE=1"), "{}", cmake);
 }
 
+/// `cmod emit-cmake` picks the dependencies `cmod build` picks: those of
+/// the build's triple, here the root's `[toolchain] target`, not the
+/// host's.
+#[test]
+fn test_emit_cmake_uses_the_roots_toolchain_target() {
+    let tmp = TempDir::new().unwrap();
+    let package = |dir: &str, kind: &str, extra: &str| {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(path.join("src")).unwrap();
+        fs::write(
+            path.join("src/lib.cppm"),
+            format!("export module local.{dir};\n"),
+        )
+        .unwrap();
+        fs::write(
+            path.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\n\
+                 [module]\nname = \"local.{dir}\"\nroot = \"src/lib.cppm\"\n\n\
+                 [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n{extra}\n\
+                 [build]\ntype = \"{kind}\"\n"
+            ),
+        )
+        .unwrap();
+    };
+    package(
+        "root",
+        "static-lib",
+        "target = \"x86_64-unknown-freebsd\"\n\n\
+         [target.'cfg(target_os = \"freebsd\")'.dependencies]\nb = { path = \"../b\" }\n\n\
+         [target.'cfg(not(target_os = \"freebsd\"))'.dependencies]\nc = { path = \"../c\" }\n",
+    );
+    package("b", "static-lib", "");
+    package("c", "static-lib", "");
+
+    let root = tmp.path().join("root");
+    let output = run_cmod(&root, &["emit-cmake"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    let cmake = fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("add_library(b"), "{}", cmake);
+    assert!(!cmake.contains("add_library(c"), "{}", cmake);
+}
+
 /// A static library `name` in `dir` with a feature `fast` whose
 /// `[target.'cfg(feature = "fast")'.build]` block defines `DEP_FAST=1`;
 /// `<name>_fast()` returns it (0 otherwise).

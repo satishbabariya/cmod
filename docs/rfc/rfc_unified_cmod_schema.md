@@ -328,7 +328,8 @@ The context a block is evaluated in:
 |---|---|---|---|---|
 | `cmod build`, `test`, `run`, `compile-commands`, `plan`, `explain` | `--target`, `[toolchain] target`, or the host's | `--release` or debug | the root package's (ADR 0002) | the root's `--features` and `default` |
 | A dependency (git or path) or workspace member in that build | the build's | the build's | the build's | its own, worked out for this build: the `features` every declaration of it lists, those its consumers' active features enable through `dep/feature` entries, and its `default` unless every declaration sets `default_features = false`, on down the graph (a workspace member keeps its `default`: it is also built on its own). Never the root's `--features` as such, and never the `features` recorded in `cmod.lock` |
-| `cmod status`, `verify`, `graph`, `emit-cmake`, the LSP | the host's | debug | `[toolchain] compiler`, or clang | `default` (a dependency's own, as in a build) |
+| `cmod emit-cmake` | `[toolchain] target`, or the host's | debug | the root package's | `default` (a dependency's own, as in a build) |
+| `cmod status`, `verify`, `graph`, the LSP | the host's | debug | `[toolchain] compiler`, or clang | `default` (a dependency's own, as in a build) |
 | `cmod fmt`, `lint`, `check`, `tidy` | every context at once: see below | | | |
 
 A feature counts as active with every feature it enables through

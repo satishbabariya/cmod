@@ -489,7 +489,8 @@ each dependency:
      Matched [target.'cfg(unix)'.build] for mylib
 ```
 
-`cmod emit-cmake` writes the settings for a debug build on the host and
+`cmod emit-cmake` writes the settings for a debug build for your
+`[toolchain] target` (else the host) and
 warns that the blocks are not translated into CMake conditions. See the
 [schema reference](../rfc/rfc_unified_cmod_schema.md#target-build-blocks-targetbuild)
 for the full rules.
