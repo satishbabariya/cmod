@@ -13,13 +13,19 @@ pub fn run(apply: bool, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let config = Config::load(&cwd)?;
 
-    // Outside a build: the default context's settings.
-    let build = config.default_build()?;
+    // Every platform's sources, not only the host's: a dependency used
+    // only by another target's `[target.*.build]` sources is used, and
+    // `--apply` must not remove it.
+    let build = config.manifest.all_contexts_build();
     let src_dirs = build.source_dirs(&config.root);
 
     // Try to build a module graph for accurate import analysis.
     // Fall back to text-based scanning if graph construction fails.
-    let imports = match build_import_set(&config.root, &build, &config.manifest.package.name) {
+    let imports = match build_import_set(
+        &config.root,
+        &config.manifest,
+        &config.manifest.package.name,
+    ) {
         Ok(imports) => {
             shell.verbose("Analysis", "using module graph for import analysis");
             imports
@@ -117,10 +123,10 @@ pub fn run(apply: bool, shell: &Shell) -> Result<(), CmodError> {
 /// classification and parsing logic as the build system.
 fn build_import_set(
     root: &Path,
-    build: &cmod_core::manifest::Build,
+    manifest: &cmod_core::manifest::Manifest,
     package_name: &str,
 ) -> Result<BTreeSet<String>, CmodError> {
-    let sources = runner::discover_build_sources(root, build)?;
+    let sources = runner::discover_all_sources(root, manifest)?;
     if sources.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -313,11 +319,9 @@ fn dep_is_used(dep_dir: &Path, imports: &BTreeSet<String>, includes: &BTreeSet<S
         .iter()
         .map(|m| m.name.clone())
         .collect();
-    // Outside a build: the default context's settings.
-    let Ok(dep_build) = dep_config.default_build() else {
-        return true;
-    };
-    let sources = runner::discover_build_sources(&dep_config.root, &dep_build).unwrap_or_default();
+    // On every platform: a module the dependency provides anywhere counts.
+    let sources =
+        runner::discover_all_sources(&dep_config.root, &dep_config.manifest).unwrap_or_default();
     for source in &sources {
         if runner::classify_source(source).ok()
             == Some(cmod_core::types::ModuleUnitKind::InterfaceUnit)
@@ -336,7 +340,10 @@ fn dep_is_used(dep_dir: &Path, imports: &BTreeSet<String>, includes: &BTreeSet<S
     }) {
         return true;
     }
-    provides_header(&super::common::detect_include_dirs(dep_dir, &dep_build))
+    provides_header(&super::common::detect_include_dirs(
+        dep_dir,
+        &dep_config.manifest.all_contexts_build(),
+    ))
 }
 
 /// The package's own include directories (`include/`, `inc/`, `[build]

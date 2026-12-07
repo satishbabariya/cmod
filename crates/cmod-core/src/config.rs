@@ -120,10 +120,11 @@ impl Config {
         Ok(self.default_build()?.source_dirs(&self.root))
     }
 
-    /// Directories to format: the source directories (outside a build) +
-    /// tests/ + [format].include_dirs.
+    /// Directories to format: the source directories of every context
+    /// ([`Manifest::all_contexts_build`]: base and every `[target.*.build]`
+    /// block's, matching or not) + tests/ + [format].include_dirs.
     pub fn format_dirs(&self) -> Result<Vec<PathBuf>, CmodError> {
-        let mut dirs = self.default_src_dirs()?;
+        let mut dirs = self.manifest.all_contexts_build().source_dirs(&self.root);
         let tests_dir = self.root.join("tests");
         if tests_dir.is_dir() && !dirs.contains(&tests_dir) {
             dirs.push(tests_dir);
@@ -148,10 +149,10 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// Directories to lint: the source directories (outside a build) +
-    /// tests/ + [lint].include_dirs.
+    /// Directories to lint: the source directories of every context
+    /// ([`Manifest::all_contexts_build`]) + tests/ + [lint].include_dirs.
     pub fn lint_dirs(&self) -> Result<Vec<PathBuf>, CmodError> {
-        let mut dirs = self.default_src_dirs()?;
+        let mut dirs = self.manifest.all_contexts_build().source_dirs(&self.root);
         let tests_dir = self.root.join("tests");
         if tests_dir.is_dir() && !dirs.contains(&tests_dir) {
             dirs.push(tests_dir);

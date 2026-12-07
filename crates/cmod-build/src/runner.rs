@@ -1909,6 +1909,43 @@ pub fn discover_build_sources(
     Ok(sources)
 }
 
+/// Discover the source files of the package rooted at `root` in every
+/// context at once, for commands that must see every platform's files
+/// (`cmod tidy`, `cmod check`), whatever the host.
+///
+/// The directories are the base `[build] sources` (or `src`) and every
+/// `[target.*.build]` block's `sources`, matching or not. A file is left
+/// out only when every place it could be compiled from excludes it:
+///
+/// - a file under a directory that only blocks name is read with the base
+///   `exclude` and that block's own `exclude`; when several blocks name
+///   directories holding it, it is left out only if each of them excludes
+///   it (a block decides for the files of its own directories, as the
+///   build does when the block matches);
+/// - any other file is read with the base `exclude` alone, as every
+///   context excludes it.
+///
+/// The excludes of a block without `sources` never apply here: they only
+/// narrow what that block's context compiles, and the file is compiled in
+/// some other context.
+pub fn discover_all_sources(
+    root: &Path,
+    manifest: &cmod_core::manifest::Manifest,
+) -> Result<Vec<PathBuf>, CmodError> {
+    let base = manifest.build.clone().unwrap_or_default();
+    let scans = manifest.target_source_scans();
+    let block_dirs: Vec<PathBuf> = scans.iter().map(|(dir, _)| root.join(dir)).collect();
+    let mut sources = discover_sources_multi(&base.source_dirs(root), &base.exclude)?;
+    // The files of a block's own directory are that block's to exclude.
+    sources.retain(|s| !block_dirs.iter().any(|d| s.starts_with(d)));
+    for (dir, exclude) in &scans {
+        sources.extend(discover_sources_multi(&[root.join(dir)], exclude)?);
+    }
+    sources.sort();
+    sources.dedup();
+    Ok(sources)
+}
+
 /// Classify a source file as a module interface or implementation based on content.
 ///
 /// Scans the entire file for module declarations, skipping comments and
@@ -2663,6 +2700,86 @@ mod tests {
         // Pass the same dir twice — should deduplicate
         let sources = discover_sources_multi(&[src.clone(), src], &[]).unwrap();
         assert_eq!(sources.len(), 1);
+    }
+
+    /// Every context at once: the base directories and every block's, and
+    /// a file is left out only when every place it could be compiled from
+    /// excludes it.
+    #[test]
+    fn test_discover_all_sources_is_every_contexts() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for file in [
+            "src/main.cpp",
+            "src/main_test.cpp",
+            "src/x_posix.cpp",
+            "src/unix/u.cpp",
+            "src/unix/u_skip.cpp",
+            "win/w.cpp",
+            "win/w_skip.cpp",
+            "both/b_skip.cpp",
+        ] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "int f();\n").unwrap();
+        }
+        let manifest = cmod_core::manifest::Manifest::from_str(
+            r#"[package]
+name = "p"
+version = "0.1.0"
+
+[build]
+exclude = ["*_test.cpp"]
+
+[target.'cfg(unix)'.build]
+sources = ["src/unix", "both"]
+exclude = ["u_skip.cpp", "b_skip.cpp"]
+
+[target.'cfg(windows)'.build]
+sources = ["win", "both"]
+exclude = ["w_skip.cpp", "*_posix.cpp", "b_*.cpp"]
+"#,
+        )
+        .unwrap();
+        let found: Vec<String> = discover_all_sources(root, &manifest)
+            .unwrap()
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                // `src/main_test.cpp`: the base exclude holds everywhere.
+                "src/main.cpp",
+                // A block's exclude holds for its own directory's files:
+                // `src/unix/u_skip.cpp` and `win/w_skip.cpp` are left out.
+                "src/unix/u.cpp",
+                // A block without the file's directory does not exclude it.
+                "src/x_posix.cpp",
+                "win/w.cpp",
+            ]
+        );
+        let all = manifest.all_contexts_build();
+        assert_eq!(all.sources, ["src", "src/unix", "both", "win"]);
+        assert_eq!(all.exclude, ["*_test.cpp"]);
+
+        // `both/b_skip.cpp`: each block naming `both` excludes it. When one
+        // of them does not, it is read.
+        let manifest = cmod_core::manifest::Manifest::from_str(
+            r#"[package]
+name = "p"
+version = "0.1.0"
+
+[target.'cfg(unix)'.build]
+sources = ["both"]
+exclude = ["b_skip.cpp"]
+
+[target.'cfg(windows)'.build]
+sources = ["both"]
+"#,
+        )
+        .unwrap();
+        let found = discover_all_sources(root, &manifest).unwrap();
+        assert!(found.contains(&root.join("both/b_skip.cpp")), "{:?}", found);
     }
 
     #[test]
