@@ -131,7 +131,10 @@ fn clang_backend(config: Option<&Config>) -> ClangBackend {
 fn backend_config(config: Option<&Config>) -> (BackendConfig, Compiler) {
     match config {
         Some(config) => {
-            let (backend_cfg, kind, _) = super::build::setup_compiler(config, &[]);
+            // Outside a build: the default context's settings. Loading
+            // already rejected what could make folding fail.
+            let build = config.default_build().unwrap_or_default();
+            let (backend_cfg, kind, _) = super::build::setup_compiler(config, &build, &[]);
             (backend_cfg, kind)
         }
         None => (

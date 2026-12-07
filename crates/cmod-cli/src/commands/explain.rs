@@ -22,12 +22,19 @@ pub struct BuildFlags {
 /// Run `cmod explain <module>` — explain why a module would be rebuilt.
 pub fn run(module_name: String, shell: &Shell, flags: &BuildFlags) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let mut config = Config::load(&cwd)?;
+    config.target = flags.target.clone();
     let verbose = shell.verbosity() == Verbosity::Verbose;
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
-    let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
+    // The sources the dry run below compiles: the blocks evaluated in the
+    // context `cmod build` makes for the same flags.
+    let root = super::build::root_package(
+        &config,
+        &flags.features,
+        flags.no_default_features,
+        &Shell::new(Verbosity::Quiet),
+    )?;
+    let sources = runner::discover_build_sources(&config.root, &root.build)?;
 
     // Find the module
     let mut found_node: Option<ModuleNode> = None;

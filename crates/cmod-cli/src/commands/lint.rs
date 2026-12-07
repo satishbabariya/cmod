@@ -21,7 +21,7 @@ pub fn run(deny_warnings: bool, package: Option<String>, shell: &Shell) -> Resul
 fn lint_project(config: &Config, deny_warnings: bool, shell: &Shell) -> Result<usize, CmodError> {
     shell.status("Linting", &config.manifest.package.name);
 
-    let src_dirs = config.lint_dirs();
+    let src_dirs = config.lint_dirs()?;
     let exclude = config.lint_exclude();
     let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
 
@@ -117,7 +117,7 @@ fn lint_workspace(
     for member in &members {
         let member_config = super::util::create_member_config(config, member)?;
 
-        let src_dirs = member_config.lint_dirs();
+        let src_dirs = member_config.lint_dirs()?;
         let exclude = member_config.lint_exclude();
         let sources = runner::discover_sources_multi(&src_dirs, &exclude).unwrap_or_default();
         total_files += sources.len();

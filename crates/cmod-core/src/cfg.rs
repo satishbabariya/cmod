@@ -458,6 +458,20 @@ impl CfgContext {
         }
     }
 
+    /// This context with `features` as the active features: a dependency's
+    /// blocks are evaluated with the root build's triple, profile and
+    /// compiler, and with its own features.
+    pub fn with_features<I, S>(&self, features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        CfgContext {
+            features: Some(features.into_iter().map(Into::into).collect()),
+            ..self.clone()
+        }
+    }
+
     /// The normalised target triple (see [`normalize_triple`]). It is for
     /// matching, not for passing to a compiler.
     pub fn triple(&self) -> &str {

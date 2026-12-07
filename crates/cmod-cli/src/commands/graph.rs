@@ -233,6 +233,9 @@ impl<'a> GraphView<'a> {
 /// dependency's name. Dependencies not on disk yet are left out.
 fn dependency_modules(config: &Config) -> BTreeMap<String, String> {
     let mut modules = BTreeMap::new();
+    // Outside a build: the default context, with each dependency's own
+    // features.
+    let cfg = config.manifest.default_cfg_context();
     for (name, dep) in &config.manifest.dependencies {
         let dir = match dep.path() {
             Some(path) => Some(config.root.join(path)),
@@ -251,9 +254,18 @@ fn dependency_modules(config: &Config) -> BTreeMap<String, String> {
         if let Some(module) = &dep_config.manifest.module {
             modules.insert(module.name.clone(), name.clone());
         }
-        let sources =
-            runner::discover_sources_multi(&dep_config.src_dirs(), &dep_config.exclude_patterns())
-                .unwrap_or_default();
+        let dep_cfg = super::common::dependency_cfg_context(
+            &cfg,
+            &config.manifest,
+            None,
+            name,
+            &dep_config.manifest,
+        );
+        let sources = dep_config
+            .manifest
+            .effective_build(&dep_cfg)
+            .and_then(|build| runner::discover_build_sources(&dep_config.root, &build))
+            .unwrap_or_default();
         for source in sources {
             if matches!(
                 runner::classify_source(&source),
@@ -280,9 +292,8 @@ pub fn run(
     let cwd = std::env::current_dir()?;
     let config = Config::load(&cwd)?;
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
-    let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
+    // Outside a build: the default context's settings.
+    let sources = runner::discover_build_sources(&config.root, &config.default_build()?)?;
 
     if sources.is_empty() {
         if config.manifest.is_workspace() {
