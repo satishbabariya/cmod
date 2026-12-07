@@ -168,7 +168,7 @@ fn unformatted_error(files: &[PathBuf], root: &Path, members: Option<usize>) -> 
 }
 
 /// `path` relative to `root` when it is inside it, with `/` separators.
-fn relative_to(path: &Path, root: &Path) -> String {
+pub(super) fn relative_to(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
