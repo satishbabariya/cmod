@@ -95,10 +95,6 @@ pub fn run(
         building,
         format!("{} ({})", config.manifest.package.name, profile_name),
     );
-    let root = super::common::PackageCfg {
-        build: super::common::package_build(&config.manifest, &cfg, shell)?,
-        cfg,
-    };
 
     // Step 1: Ensure dependencies are resolved (with target-specific filtering)
     let lockfile = resolved_lockfile(&config, shell, dry_run.is_some())?;
@@ -157,6 +153,12 @@ pub fn run(
 
     // Step 1.7: Enforce signature policy from [security]
     enforce_signature_policy(&config, &lockfile, shell)?;
+
+    // Step 1.8: The root package in the build's context, and the features
+    // of every package it reaches. Those are read from the dependencies'
+    // manifests, so the git dependencies are fetched first.
+    fetch_locked_dependencies(&config, &lockfile, shell, dry_run.is_some())?;
+    let root = super::common::PackageCfg::root(&config, cfg, shell)?;
 
     // Step 2: Run pre-build hook
     if !no_hooks {
@@ -281,7 +283,7 @@ fn build_module(
 ) -> Result<(), CmodError> {
     // Build path dependencies first and collect their artifacts
     let mut dep_artifacts = build_path_dependencies(
-        config, pkg, lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
+        config, pkg, shell, jobs, force, remote_url, no_cache, dry_run,
     )?;
 
     // Build vendored/resolved git dependencies and collect their artifacts
@@ -437,7 +439,6 @@ fn build_module(
 fn build_path_dependencies(
     config: &Config,
     consumer: &super::common::PackageCfg,
-    lockfile: Option<&Lockfile>,
     shell: &Shell,
     jobs: usize,
     force: bool,
@@ -472,7 +473,7 @@ fn build_path_dependencies(
             dep_config.target = Some(t.clone());
         }
         use_root_compiler(&mut dep_config, config, dep_name, shell);
-        let dep_pkg = dependency_package(&dep_config, config, consumer, lockfile, dep_name, shell)?;
+        let dep_pkg = dependency_package(&dep_config, config, consumer, dep_name, shell)?;
 
         // Collect include directories from the dependency
         let inc_dirs = super::common::detect_include_dirs(&dep_path, &dep_pkg.build);
@@ -624,14 +625,7 @@ fn build_vendored_dependencies(
         dep_config.profile = config.profile;
         dep_config.target = config.target.clone();
         use_root_compiler(&mut dep_config, config, &pkg.name, shell);
-        let dep_pkg = dependency_package(
-            &dep_config,
-            config,
-            consumer,
-            Some(lockfile),
-            &pkg.name,
-            shell,
-        )?;
+        let dep_pkg = dependency_package(&dep_config, config, consumer, &pkg.name, shell)?;
 
         // Auto-detect include directories for this dependency
         let inc_dirs = super::common::detect_include_dirs(&dep_dir, &dep_pkg.build);
@@ -785,9 +779,11 @@ pub(crate) struct MemberBuild {
 /// The sources and compiler configuration of `member`, or `None` when it
 /// has no sources. `root` is the workspace root's context and folded
 /// `[build]`; the member's own `[target.*.build]` blocks are evaluated in
-/// that context with the member's default features. `git_include_dirs` are
-/// the git dependencies' include directories; `upstream_include_dirs` the
-/// include directories of the members already set up
+/// that context with the member's features
+/// ([`super::common::PackageCfg::member_cfg`]: its defaults and what the
+/// members depending on it ask for). `git_include_dirs` are the git
+/// dependencies' include directories; `upstream_include_dirs` the include
+/// directories of the members already set up
 /// ([`MemberBuild::include_dirs`]).
 pub(crate) fn member_build(
     config: &Config,
@@ -798,9 +794,7 @@ pub(crate) fn member_build(
     upstream_include_dirs: &std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     shell: &Shell,
 ) -> Result<Option<MemberBuild>, CmodError> {
-    let member_cfg = root
-        .cfg
-        .with_features(member.manifest.activated_features(&[], true));
+    let member_cfg = root.member_cfg(&member.path, &member.manifest);
     let build = super::common::package_build(&member.manifest, &member_cfg, shell)?;
     let sources = runner::discover_build_sources(&member.path, &build)?;
     let sources = runner::filter_included_sources(&sources);
@@ -909,13 +903,13 @@ fn build_workspace(
             }
         ),
     );
-    let root = super::common::PackageCfg {
-        build: super::common::package_build(&config.manifest, cfg, shell)?,
-        cfg: cfg.clone(),
-    };
-
     // Ensure dependencies are resolved
     let lockfile = resolved_lockfile(config, shell, dry_run.is_some())?;
+
+    // The root in the build's context, and the features of every member and
+    // dependency, read from their manifests (git ones fetched first).
+    fetch_locked_dependencies(config, &lockfile, shell, dry_run.is_some())?;
+    let root = super::common::PackageCfg::root(config, cfg.clone(), shell)?;
 
     // Build external git dependencies first (shared across all workspace members)
     let git_dep_artifacts = if !lockfile.packages.is_empty() {
@@ -1453,8 +1447,9 @@ pub(crate) fn build_cfg_context(
     )
 }
 
-/// The root package of a build: [`build_cfg_context`] and the root's
-/// `[build]` folded in it.
+/// The root package of a build: [`build_cfg_context`], the root's
+/// `[build]` folded in it and the features of every package it reaches
+/// (see [`super::common::PackageCfg::root`]).
 pub(crate) fn root_package(
     config: &Config,
     features: &[String],
@@ -1462,10 +1457,30 @@ pub(crate) fn root_package(
     shell: &Shell,
 ) -> Result<super::common::PackageCfg, CmodError> {
     let cfg = build_cfg_context(config, features, no_default_features);
-    Ok(super::common::PackageCfg {
-        build: super::common::package_build(&config.manifest, &cfg, shell)?,
-        cfg,
-    })
+    super::common::PackageCfg::root(config, cfg, shell)
+}
+
+/// Put every git dependency in `lockfile` on disk, as the build would
+/// later: their manifests say which features they enable on their own
+/// dependencies, so they are read before the build works out its features
+/// ([`super::common::FeaturePlan`]). A dry run only looks at what is there.
+fn fetch_locked_dependencies(
+    config: &Config,
+    lockfile: &Lockfile,
+    shell: &Shell,
+    dry_run: bool,
+) -> Result<(), CmodError> {
+    if dry_run {
+        return Ok(());
+    }
+    let vendor_dir = config.root.join("vendor");
+    let deps_dir = config.deps_dir();
+    for pkg in &lockfile.packages {
+        if pkg.source.as_deref() == Some("git") {
+            super::common::ensure_dep_on_disk(pkg, &vendor_dir, &deps_dir, config.offline, shell)?;
+        }
+    }
+    Ok(())
 }
 
 /// A dependency of `consumer` (whose config is `consumer_config`) as this
@@ -1478,22 +1493,26 @@ fn dependency_package(
     dep_config: &Config,
     consumer_config: &Config,
     consumer: &super::common::PackageCfg,
-    lockfile: Option<&Lockfile>,
     dep_name: &str,
     shell: &Shell,
 ) -> Result<super::common::PackageCfg, CmodError> {
     let cfg = super::common::dependency_cfg_context(
         &consumer.cfg,
+        &consumer.features,
         &consumer_config.manifest,
-        lockfile,
         dep_name,
+        &dep_config.root,
         &dep_config.manifest,
     );
     let mut build = super::common::package_build(&dep_config.manifest, &cfg, shell)?;
     if wants_pic(&consumer.build) && pic_capable(consumer_config) && !wants_pic(&build) {
         build.extra_flags.push(PIC_FLAG.to_string());
     }
-    Ok(super::common::PackageCfg { cfg, build })
+    Ok(super::common::PackageCfg {
+        cfg,
+        build,
+        features: consumer.features.clone(),
+    })
 }
 
 /// How Clang and GCC compile position-independent code.
@@ -1605,7 +1624,7 @@ pub(crate) fn setup_compiler(
 /// Resolve which features are activated for the build.
 ///
 /// Returns a list of feature names that should be passed as `-DCMOD_FEATURE_*` flags.
-fn resolve_build_features(
+pub(crate) fn resolve_build_features(
     manifest: &cmod_core::manifest::Manifest,
     features: &[String],
     no_default_features: bool,
@@ -1943,15 +1962,20 @@ pub(crate) fn enforce_signature_policy(
 }
 
 /// Output the build plan as JSON without executing a build.
-pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodError> {
+pub fn plan(
+    shell: &Shell,
+    target_override: Option<String>,
+    features: &[String],
+    no_default_features: bool,
+) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let mut config = Config::load(&cwd)?;
     if target_override.is_some() {
         config.target = target_override;
     }
-    // The blocks are evaluated as `cmod build` evaluates them (debug, the
-    // default features).
-    let root = root_package(&config, &[], false, shell)?;
+    // The blocks are evaluated as `cmod build` evaluates them (debug, and
+    // `--features`).
+    let root = root_package(&config, features, no_default_features, shell)?;
 
     let src_dirs = root.build.source_dirs(&config.root);
     let sources = runner::discover_build_sources(&config.root, &root.build)?;
@@ -2006,9 +2030,10 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
             dep_config.profile = config.profile;
             let dep_cfg = super::common::dependency_cfg_context(
                 &root.cfg,
+                &root.features,
                 &config.manifest,
-                Some(lockfile),
                 &pkg.name,
+                &dep_dir,
                 &dep_config.manifest,
             );
             let dep_build = super::common::package_build(&dep_config.manifest, &dep_cfg, shell)?;

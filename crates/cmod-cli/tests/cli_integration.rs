@@ -1327,6 +1327,226 @@ fn test_emit_cmake_warns_about_cfg_build_blocks() {
     assert!(cmake.contains("-DMODE=1"), "{}", cmake);
 }
 
+/// A static library `name` in `dir` with a feature `fast` whose
+/// `[target.'cfg(feature = "fast")'.build]` block defines `DEP_FAST=1`;
+/// `<name>_fast()` returns it (0 otherwise).
+fn write_fast_dep(dir: &Path, name: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("cmod.toml"),
+        format!(
+            r#"[package]
+name = "{name}"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+
+[build]
+type = "static-lib"
+
+[features]
+fast = []
+
+[target.'cfg(feature = "fast")'.build]
+extra_flags = ["-DDEP_FAST=1"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/dep.cpp"),
+        format!(
+            "#ifndef DEP_FAST\n#define DEP_FAST 0\n#endif\nint {name}_fast() {{ return DEP_FAST; }}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// A binary `app` in `dir` that prints `<dep>_fast=<n>`, with
+/// `manifest_tail` (its features and dependencies) ending its manifest.
+fn write_fast_consumer(dir: &Path, dep: &str, manifest_tail: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[toolchain]\ncompiler = \"clang\"\n\n\
+             [build]\ntype = \"binary\"\n\n{manifest_tail}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.cpp"),
+        format!(
+            "#include <cstdio>\nint {dep}_fast();\n\
+             int main() {{ std::printf(\"{dep}_fast=%d\\n\", {dep}_fast()); return 0; }}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_dependency_features_come_from_this_builds_features() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("app");
+    write_fast_dep(&tmp.path().join("dep"), "dep");
+    write_fast_consumer(
+        &root,
+        "dep",
+        "[features]\nturbo = [\"dep/fast\"]\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+
+    // The root's `turbo` enables the dependency's `fast` in this build.
+    let output = run_cmod_with_llvm(&root, &["--verbose", "--features", "turbo", "run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {}", stderr);
+    assert!(
+        stderr.contains("[target.'cfg(feature = \"fast\")'.build] for dep"),
+        "{}",
+        stderr
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("dep_fast=1"), "{}", stdout);
+
+    // A lock resolved with `turbo` does not carry it into a build without.
+    let output = run_cmod_with_llvm(&root, &["--features", "turbo", "resolve"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run_cmod_with_llvm(&root, &["--verbose", "run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {}", stderr);
+    assert!(!stderr.contains("'.build] for dep"), "{}", stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("dep_fast=0"), "{}", stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_feature_blocks_follow_features_in_run_and_compile_commands() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+
+[build]
+type = "binary"
+
+[features]
+simd = []
+
+[target.'cfg(feature = "simd")'.build]
+extra_flags = ["-DSIMD=1"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/main.cpp"),
+        "#include <cstdio>\n#ifndef SIMD\n#define SIMD 0\n#endif\n\
+         int main() { std::printf(\"simd=%d\\n\", SIMD); return 0; }\n",
+    )
+    .unwrap();
+
+    for (args, want) in [
+        (&["--features", "simd", "run"][..], "simd=1"),
+        (&["run"][..], "simd=0"),
+    ] {
+        let output = run_cmod_with_llvm(tmp.path(), args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains(want), "{:?}: {}", args, stdout);
+    }
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--features", "simd", "compile-commands"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = fs::read_to_string(tmp.path().join("compile_commands.json")).unwrap();
+    assert!(json.contains("-DSIMD=1"), "{}", json);
+
+    let output = run_cmod_with_llvm(tmp.path(), &["compile-commands"]);
+    assert!(output.status.success());
+    let json = fs::read_to_string(tmp.path().join("compile_commands.json")).unwrap();
+    assert!(!json.contains("-DSIMD=1"), "{}", json);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_workspace_member_gets_the_features_its_dependents_ask_for() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"lib\", \"app\"]\n",
+    )
+    .unwrap();
+    write_fast_dep(&tmp.path().join("lib"), "lib");
+    write_fast_consumer(
+        &tmp.path().join("app"),
+        "lib",
+        "[dependencies]\nlib = { path = \"../lib\", features = [\"fast\"] }\n",
+    );
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--verbose", "run", "--package", "app"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {}", stderr);
+    assert!(
+        stderr.contains("[target.'cfg(feature = \"fast\")'.build] for lib"),
+        "{}",
+        stderr
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("lib_fast=1"), "{}", stdout);
+}
+
+#[test]
+fn test_emit_cmake_gives_a_dependency_the_features_its_consumer_asks_for() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("app");
+    write_fast_dep(&tmp.path().join("dep"), "dep");
+    write_fast_consumer(
+        &root,
+        "dep",
+        "[dependencies]\ndep = { path = \"../dep\", features = [\"fast\"] }\n",
+    );
+
+    let output = run_cmod(&root, &["emit-cmake"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cmake = fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("-DDEP_FAST=1"), "{}", cmake);
+}
+
 #[test]
 fn test_full_workflow_init_add_resolve_verify_clean() {
     let tmp = TempDir::new().unwrap();

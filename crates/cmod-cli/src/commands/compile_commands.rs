@@ -11,11 +11,21 @@ use cmod_core::types::Compiler;
 
 use cmod_workspace::WorkspaceManager;
 
-use super::build::{build_module_graph, member_build, root_package, setup_compiler, SourceScan};
+use super::build::{
+    build_module_graph, member_build, resolve_build_features, root_package, setup_compiler,
+    SourceScan,
+};
 use super::common::PackageCfg;
 
 /// Run `cmod compile-commands` — generate a compile_commands.json without building.
-pub fn run(shell: &Shell, target_override: Option<String>) -> Result<(), CmodError> {
+/// `features` and `no_default_features` are `--features` and
+/// `--no-default-features`, as `cmod build` takes them.
+pub fn run(
+    shell: &Shell,
+    target_override: Option<String>,
+    features: &[String],
+    no_default_features: bool,
+) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let mut config = Config::load(&cwd)?;
 
@@ -23,14 +33,16 @@ pub fn run(shell: &Shell, target_override: Option<String>) -> Result<(), CmodErr
         config.target = Some(t);
     }
 
-    // The context the blocks are evaluated in, as `cmod build` (debug, the
-    // default features) makes it: once, here.
-    let root = root_package(&config, &[], false, shell)?;
+    // The context the blocks are evaluated in, as `cmod build` (debug, and
+    // `--features`) makes it: once, here.
+    let root = root_package(&config, features, no_default_features, shell)?;
+    // The `-D` defines `cmod build` gives the root's active features.
+    let defines = resolve_build_features(&config.manifest, features, no_default_features);
 
     let commands = if config.manifest.is_workspace() {
         workspace_commands(&config, &root, shell)?
     } else {
-        match package_commands(&config, &root, shell)? {
+        match package_commands(&config, &root, &defines, shell)? {
             Some(commands) => commands,
             None => return Ok(()),
         }
@@ -60,6 +72,7 @@ pub fn run(shell: &Shell, target_override: Option<String>) -> Result<(), CmodErr
 fn package_commands(
     config: &Config,
     root: &PackageCfg,
+    defines: &[String],
     shell: &Shell,
 ) -> Result<Option<Vec<CompileCommand>>, CmodError> {
     let src_dirs = root.build.source_dirs(&config.root);
@@ -76,17 +89,15 @@ fn package_commands(
 
     // The build's own flags: the database must describe the commands
     // `cmod build` runs, or clangd sees different headers and macros.
-    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, &[]);
+    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, defines);
     let bmi_ext = make_backend(compiler_kind.clone(), &backend_cfg)?.bmi_extension();
 
     // Dependencies as the build sees them (without building them): path
     // dependencies, and git dependencies when there is a lockfile.
-    let lockfile = cmod_core::lockfile::Lockfile::load(&config.lockfile_path).ok();
-    let mut dep_artifacts =
-        super::common::collect_path_dep_artifacts(config, root, lockfile.as_ref(), bmi_ext)?;
-    if let Some(lockfile) = &lockfile {
+    let mut dep_artifacts = super::common::collect_path_dep_artifacts(config, root, bmi_ext)?;
+    if let Ok(lockfile) = cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
         dep_artifacts.merge(&super::common::collect_dep_artifacts(
-            config, root, lockfile, bmi_ext,
+            config, root, &lockfile, bmi_ext,
         )?);
     }
     add_module_files(&mut backend_cfg, &compiler_kind, &dep_artifacts.pcms);

@@ -3,8 +3,9 @@
 //! Functions in this module are used by `build`, `test`, `compile-commands`,
 //! and `plan` to locate vendored/resolved dependency artifacts on disk.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cmod_build::runner;
 use cmod_core::cfg::CfgContext;
@@ -30,17 +31,46 @@ pub fn warn_cfg(shell: &Shell, manifest: &Manifest, manifest_path: &Path) {
 }
 
 /// One package's view of a build: the context its `[target.*]` blocks are
-/// evaluated in and its `[build]` with the matching blocks folded in
-/// (ADR 0003).
+/// evaluated in, its `[build]` with the matching blocks folded in
+/// (ADR 0003), and the features of every package the build reaches.
 ///
 /// The root's is made once, where the build resolves its compiler
-/// (`build::root_package`), and passed down. A dependency's has the root's
-/// triple, profile and compiler with the dependency's own features (see
-/// [`dependency_cfg_context`]).
+/// ([`PackageCfg::root`], through `build::root_package`), and passed down.
+/// A dependency's has the root's triple, profile and compiler with the
+/// dependency's own features (see [`dependency_cfg_context`]) and shares
+/// the root's [`FeaturePlan`].
 #[derive(Debug, Clone)]
 pub struct PackageCfg {
     pub cfg: CfgContext,
     pub build: Build,
+    pub features: Arc<FeaturePlan>,
+}
+
+impl PackageCfg {
+    /// The root package of `config` in `cfg`: its `[build]` folded for
+    /// `cfg`, and the features of the packages it reaches worked out from
+    /// `cfg`'s (see [`FeaturePlan::new`]).
+    pub fn root(config: &Config, cfg: CfgContext, shell: &Shell) -> Result<Self, CmodError> {
+        let build = package_build(&config.manifest, &cfg, shell)?;
+        let features = Arc::new(FeaturePlan::new(config, &cfg)?);
+        Ok(PackageCfg {
+            cfg,
+            build,
+            features,
+        })
+    }
+
+    /// The context the workspace member in `dir` is evaluated in: this
+    /// (the workspace root's) context with the member's features from the
+    /// plan, which are its defaults plus what the members depending on it
+    /// ask for.
+    pub fn member_cfg(&self, dir: &Path, manifest: &Manifest) -> CfgContext {
+        self.cfg.with_features(
+            self.features
+                .features_of(dir, manifest)
+                .unwrap_or_else(|| manifest.activated_features(&[], true)),
+        )
+    }
 }
 
 /// `manifest`'s `[build]` folded for `cfg` (`Manifest::effective_build`).
@@ -61,34 +91,253 @@ pub fn package_build(
 
 /// The context a dependency's `[target.*]` blocks are evaluated in: the
 /// consuming build's triple, profile and compiler (`cfg`), with the
-/// dependency's own active features. Those are the features resolution
-/// recorded for it in `lockfile`, the ones `consumer`'s declaration of it
-/// asks for, and its `default` features unless that declaration sets
-/// `default_features = false`, each with the features they enable. The
+/// dependency's own active features from the build's `plan`. The
 /// consumer's `--features` are never among them.
+///
+/// A dependency the plan did not reach (its consumer's manifest was not on
+/// disk when the plan was made) gets what `consumer_manifest`'s
+/// declaration of it asks for, and its defaults unless that declaration
+/// sets `default_features = false`.
 pub fn dependency_cfg_context(
     cfg: &CfgContext,
-    consumer: &Manifest,
-    lockfile: Option<&Lockfile>,
+    plan: &FeaturePlan,
+    consumer_manifest: &Manifest,
     dep_name: &str,
+    dep_dir: &Path,
     dep_manifest: &Manifest,
 ) -> CfgContext {
-    let mut requested: Vec<String> = lockfile
-        .and_then(|l| l.find_package(dep_name))
-        .map(|pkg| pkg.features.clone())
-        .unwrap_or_default();
-    let declared = consumer.dependencies.get(dep_name).or_else(|| {
-        consumer
-            .target
-            .values()
-            .find_map(|t| t.dependencies.get(dep_name))
+    let features = plan.features_of(dep_dir, dep_manifest).unwrap_or_else(|| {
+        let declared = consumer_manifest.dependencies.get(dep_name).or_else(|| {
+            consumer_manifest
+                .target
+                .values()
+                .find_map(|t| t.dependencies.get(dep_name))
+        });
+        match declared {
+            Some(Dependency::Detailed(d)) => {
+                dep_manifest.activated_features(&d.features, d.default_features)
+            }
+            _ => dep_manifest.activated_features(&[], true),
+        }
     });
-    let mut defaults = true;
-    if let Some(Dependency::Detailed(d)) = declared {
-        requested.extend(d.features.iter().cloned());
-        defaults = d.default_features;
+    cfg.with_features(features)
+}
+
+/// The features each package a build reaches is built with (ADR 0003),
+/// worked out once per build from the root's active features. They are
+/// never read from `cmod.lock`, which holds the features of whichever
+/// `cmod resolve` wrote it, not those of this build.
+///
+/// A dependency gets the features every declaration of it asks for
+/// (`features = [...]`), those its consumers' active features enable
+/// through `dep/feature` entries, and its `default` features unless every
+/// declaration sets `default_features = false`; each of those then enables
+/// features further down, as far as the graph goes. A workspace member is
+/// also built on its own, so it keeps its defaults and adds what the
+/// members that depend on it ask for.
+///
+/// Packages are keyed by directory, so a path dependency and the
+/// workspace member it points at are one package. Git dependencies are
+/// read from their checkouts (`vendor/` or `build/deps/`): one not on disk
+/// cannot pass features on, so a build fetches them before making the plan.
+#[derive(Debug, Default)]
+pub struct FeaturePlan {
+    requests: HashMap<PathBuf, FeatureRequest>,
+}
+
+/// What a package's consumers ask of it.
+#[derive(Debug, Clone, Default)]
+struct FeatureRequest {
+    features: BTreeSet<String>,
+    default_features: bool,
+}
+
+impl FeatureRequest {
+    /// Add `other` to this request; whether that changed it.
+    fn merge(&mut self, other: &FeatureRequest) -> bool {
+        let before = (self.features.len(), self.default_features);
+        self.features.extend(other.features.iter().cloned());
+        self.default_features |= other.default_features;
+        before != (self.features.len(), self.default_features)
     }
-    cfg.with_features(dep_manifest.activated_features(&requested, defaults))
+}
+
+/// A package the plan visits: its manifest, and the package roots whose
+/// `vendor/` and `build/deps/` hold its git dependencies (its own first,
+/// for a path dependency, then its consumer's).
+struct PlannedPackage {
+    manifest: Manifest,
+    lock_roots: Vec<PathBuf>,
+}
+
+impl FeaturePlan {
+    /// The plan for a build of `config` in `cfg`: `cfg`'s features are the
+    /// root's active ones and its triple selects `[target.*.dependencies]`.
+    /// A dependency manifest that exists but does not load is an error.
+    pub fn new(config: &Config, cfg: &CfgContext) -> Result<Self, CmodError> {
+        let mut plan = FeaturePlan::default();
+        let mut packages: HashMap<PathBuf, PlannedPackage> = HashMap::new();
+        let mut todo: Vec<PathBuf> = Vec::new();
+        let lock_roots = vec![config.root.clone()];
+
+        let root_active = cfg.features().cloned().unwrap_or_default();
+        plan.request(
+            &config.manifest,
+            &config.root,
+            &root_active,
+            &lock_roots,
+            cfg.triple(),
+            &mut packages,
+            &mut todo,
+        )?;
+
+        if config.manifest.is_workspace() {
+            let root_dir = canonical(&config.root);
+            let ws = cmod_workspace::WorkspaceManager::load(&config.root)?;
+            for member in ws.members {
+                let dir = canonical(&member.path);
+                if dir == root_dir {
+                    continue;
+                }
+                plan.requests
+                    .entry(dir.clone())
+                    .or_default()
+                    .merge(&FeatureRequest {
+                        features: BTreeSet::new(),
+                        default_features: true,
+                    });
+                packages.entry(dir.clone()).or_insert(PlannedPackage {
+                    manifest: member.manifest,
+                    lock_roots: lock_roots.clone(),
+                });
+                todo.push(dir);
+            }
+        }
+
+        while let Some(dir) = todo.pop() {
+            let Some(package) = packages.get(&dir) else {
+                continue;
+            };
+            let manifest = package.manifest.clone();
+            let roots = package.lock_roots.clone();
+            let request = plan.requests.get(&dir).cloned().unwrap_or_default();
+            let requested: Vec<String> = request.features.into_iter().collect();
+            let active = manifest.activated_features(&requested, request.default_features);
+            plan.request(
+                &manifest,
+                &dir,
+                &active,
+                &roots,
+                cfg.triple(),
+                &mut packages,
+                &mut todo,
+            )?;
+        }
+        Ok(plan)
+    }
+
+    /// The active features of the package in `dir` (whose manifest is
+    /// `manifest`), or `None` when the plan did not reach it.
+    pub fn features_of(&self, dir: &Path, manifest: &Manifest) -> Option<BTreeSet<String>> {
+        self.requests.get(&canonical(dir)).map(|request| {
+            let requested: Vec<String> = request.features.iter().cloned().collect();
+            manifest.activated_features(&requested, request.default_features)
+        })
+    }
+
+    /// Record what `manifest` (the package in `dir`, with `active`
+    /// features) asks of each dependency it has on `triple`, and queue
+    /// every dependency whose request that changed.
+    #[allow(clippy::too_many_arguments)]
+    fn request(
+        &mut self,
+        manifest: &Manifest,
+        dir: &Path,
+        active: &BTreeSet<String>,
+        lock_roots: &[PathBuf],
+        triple: &str,
+        packages: &mut HashMap<PathBuf, PlannedPackage>,
+        todo: &mut Vec<PathBuf>,
+    ) -> Result<(), CmodError> {
+        let deps = manifest.effective_dependencies(triple);
+        let mut requests: BTreeMap<&str, FeatureRequest> = BTreeMap::new();
+        for (name, dep) in &deps {
+            let request = requests.entry(name.as_str()).or_default();
+            match dep {
+                Dependency::Detailed(d) => {
+                    request.features.extend(d.features.iter().cloned());
+                    request.default_features = d.default_features;
+                }
+                Dependency::Simple(_) => request.default_features = true,
+            }
+        }
+        for feature in active {
+            for entry in manifest.features.get(feature).into_iter().flatten() {
+                if let Some((dep, dep_feature)) = entry.split_once('/') {
+                    if let Some(request) = requests.get_mut(dep.trim_end_matches('?')) {
+                        request.features.insert(dep_feature.to_string());
+                    }
+                }
+            }
+        }
+
+        for (name, request) in requests {
+            let (dep_dir, dep_roots) = match deps[name].path() {
+                Some(path) => {
+                    let dep_dir = dir.join(path);
+                    let mut roots = vec![dep_dir.clone()];
+                    roots.extend(lock_roots.iter().cloned());
+                    (dep_dir, roots)
+                }
+                None => {
+                    let found = lock_roots.iter().find_map(|root| {
+                        find_dep_on_disk(
+                            &root.join("vendor"),
+                            &root.join("build").join("deps"),
+                            name,
+                        )
+                    });
+                    match found {
+                        Some(dep_dir) => (dep_dir, lock_roots.to_vec()),
+                        None => continue,
+                    }
+                }
+            };
+            let manifest_path = dep_dir.join("cmod.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let key = canonical(&dep_dir);
+            let changed = match self.requests.entry(key.clone()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(request);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().merge(&request)
+                }
+            };
+            if !packages.contains_key(&key) {
+                packages.insert(
+                    key.clone(),
+                    PlannedPackage {
+                        manifest: Manifest::load(&manifest_path)?,
+                        lock_roots: dep_roots,
+                    },
+                );
+            }
+            if changed {
+                todo.push(key);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `path` with symlinks and `..` resolved, or as given when it does not
+/// exist.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Collected artifacts from a built dependency.
@@ -532,14 +781,13 @@ pub fn detect_include_dirs(dep_dir: &Path, build: &Build) -> Vec<PathBuf> {
 /// with the root's compiler, so `bmi_ext` is the root backend's extension.
 /// Each dependency's `[target.*.build]` blocks are evaluated as the build
 /// evaluates them: in `root`'s context with the dependency's own features
-/// (from `lockfile`, when there is one).
+/// from the build's [`FeaturePlan`].
 ///
 /// A dependency without a `cmod.toml` is skipped; one whose `cmod.toml` does
 /// not load is an error, so its artifacts are never dropped silently.
 pub fn collect_path_dep_artifacts(
     config: &Config,
     root: &PackageCfg,
-    lockfile: Option<&Lockfile>,
     bmi_ext: &str,
 ) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
@@ -558,9 +806,10 @@ pub fn collect_path_dep_artifacts(
         dep_config.profile = config.profile;
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
+            &root.features,
             &config.manifest,
-            lockfile,
             dep_name,
+            &dep_path,
             &dep_config.manifest,
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
@@ -623,9 +872,10 @@ pub fn collect_dep_artifacts(
         dep_config.profile = config.profile;
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
+            &root.features,
             &config.manifest,
-            Some(lockfile),
             &pkg.name,
+            &dep_dir,
             &dep_config.manifest,
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
@@ -852,11 +1102,13 @@ mod tests {
         );
     }
 
-    /// The root package in the default context.
+    /// The root package in the default context, with an empty feature plan
+    /// (dependencies get what the root's declarations ask for).
     fn default_pkg(config: &Config) -> PackageCfg {
         PackageCfg {
             cfg: config.manifest.default_cfg_context(),
             build: config.default_build().unwrap(),
+            features: Default::default(),
         }
     }
 
@@ -890,8 +1142,7 @@ mod tests {
     #[test]
     fn path_dep_bmis_use_the_backend_extension() {
         let (tmp, config) = root_with_built_path_dep("gcm");
-        let artifacts =
-            collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm").unwrap();
+        let artifacts = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm").unwrap();
         assert_eq!(
             artifacts.pcms.get("dep.core"),
             Some(&tmp.path().join("app/../dep/build/debug/pcm/dep_core.gcm")),
@@ -901,8 +1152,7 @@ mod tests {
     #[test]
     fn path_dep_bmis_ignore_other_extensions() {
         let (_tmp, config) = root_with_built_path_dep("pcm");
-        let artifacts =
-            collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm").unwrap();
+        let artifacts = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm").unwrap();
         assert!(artifacts.pcms.is_empty(), "{:?}", artifacts.pcms);
     }
 
@@ -917,7 +1167,7 @@ mod tests {
         text.push_str("x = { path = \"../x\" }\n");
         std::fs::write(&manifest, text).unwrap();
 
-        let err = collect_path_dep_artifacts(&config, &default_pkg(&config), None, "gcm")
+        let err = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm")
             .unwrap_err()
             .to_string();
         assert!(err.contains("taget_os"), "{}", err);
@@ -956,5 +1206,123 @@ mod tests {
             vec![tmp.path().join("liba.a"), tmp.path().join("libz.a")]
         );
         assert!(linkable_artifacts(&tmp.path().join("missing")).is_empty());
+    }
+
+    /// Write `dir/cmod.toml` for package `name` with `body` after
+    /// `[package]`.
+    fn write_manifest(dir: &Path, name: &str, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{body}"),
+        )
+        .unwrap();
+    }
+
+    /// The features the plan gives the package in `dir`.
+    fn planned(plan: &FeaturePlan, dir: &Path) -> Vec<String> {
+        let manifest = Manifest::load(&dir.join("cmod.toml")).unwrap();
+        plan.features_of(dir, &manifest)
+            .unwrap_or_else(|| panic!("{} not planned", dir.display()))
+            .into_iter()
+            .collect()
+    }
+
+    /// `app` → `a` (path) → `b` (path), `c` (path, no defaults) and a git
+    /// dependency checked out in `app/build/deps`.
+    fn feature_graph() -> (TempDir, Config) {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write_manifest(
+            &t.join("app"),
+            "app",
+            "[features]\nturbo = [\"a/x\"]\n\n[dependencies]\na = { path = \"../a\" }\n",
+        );
+        write_manifest(
+            &t.join("a"),
+            "a",
+            "[features]\nx = [\"b/fast\"]\n\n[dependencies]\n\
+             b = { path = \"../b\" }\n\
+             c = { path = \"../c\", default_features = false }\n\
+             \"github.com/acme/g\" = { version = \"1\", features = [\"gf\"] }\n",
+        );
+        write_manifest(
+            &t.join("b"),
+            "b",
+            "[features]\ndefault = [\"slow\"]\nfast = []\nslow = []\n",
+        );
+        write_manifest(
+            &t.join("c"),
+            "c",
+            "[features]\ndefault = [\"d1\"]\nd1 = []\n",
+        );
+        write_manifest(
+            &t.join("app/build/deps/github.com_acme_g"),
+            "g",
+            "[features]\ngf = []\n",
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        (tmp, config)
+    }
+
+    #[test]
+    fn feature_plan_follows_the_builds_features_down_the_graph() {
+        let (tmp, config) = feature_graph();
+        let t = tmp.path();
+        let cfg = CfgContext::platform("x86_64-unknown-linux-gnu")
+            .with_features(config.manifest.activated_features(&["turbo".into()], true));
+        let plan = FeaturePlan::new(&config, &cfg).unwrap();
+        assert_eq!(planned(&plan, &t.join("a")), ["x"]);
+        assert_eq!(planned(&plan, &t.join("b")), ["default", "fast", "slow"]);
+        assert!(planned(&plan, &t.join("c")).is_empty());
+        assert_eq!(
+            planned(&plan, &t.join("app/build/deps/github.com_acme_g")),
+            ["gf"]
+        );
+
+        // Without `turbo`, nothing asks for `x`, so nothing asks for `fast`.
+        let cfg = CfgContext::platform("x86_64-unknown-linux-gnu")
+            .with_features(config.manifest.activated_features(&[], true));
+        let plan = FeaturePlan::new(&config, &cfg).unwrap();
+        assert!(planned(&plan, &t.join("a")).is_empty());
+        assert_eq!(planned(&plan, &t.join("b")), ["default", "slow"]);
+    }
+
+    #[test]
+    fn feature_plan_keeps_defaults_when_any_declaration_wants_them() {
+        let (tmp, _) = feature_graph();
+        let t = tmp.path();
+        // The root also depends on `c`, with its defaults.
+        write_manifest(
+            &t.join("app"),
+            "app",
+            "[dependencies]\na = { path = \"../a\" }\nc = { path = \"../c\" }\n",
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        let plan = FeaturePlan::new(&config, &config.manifest.default_cfg_context()).unwrap();
+        assert_eq!(planned(&plan, &t.join("c")), ["d1", "default"]);
+    }
+
+    #[test]
+    fn feature_plan_gives_a_member_what_its_dependents_ask_for() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write_manifest(t, "ws", "[workspace]\nmembers = [\"lib\", \"app\"]\n");
+        write_manifest(
+            &t.join("lib"),
+            "lib",
+            "[features]\ndefault = [\"base\"]\nbase = []\nfast = []\n",
+        );
+        write_manifest(
+            &t.join("app"),
+            "app",
+            "[dependencies]\nlib = { path = \"../lib\", features = [\"fast\"], \
+             default_features = false }\n",
+        );
+        let config = Config::load(t).unwrap();
+        let plan = FeaturePlan::new(&config, &config.manifest.default_cfg_context()).unwrap();
+        // A member is built on its own too, so it keeps its defaults.
+        assert_eq!(planned(&plan, &t.join("lib")), ["base", "default", "fast"]);
+        assert!(planned(&plan, &t.join("app")).is_empty());
     }
 }
