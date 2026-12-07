@@ -271,12 +271,7 @@ fn validate_module_graph(
             if !all_modules.contains(import) {
                 external_imports.insert(import.clone());
             } else if in_default_build && !default_modules.contains(import) {
-                let file = node
-                    .source
-                    .strip_prefix(&config.root)
-                    .unwrap_or(&node.source)
-                    .display()
-                    .to_string();
+                let file = super::fmt::relative_to(&node.source, &config.root);
                 other_target_imports.insert((import.clone(), file));
             }
         }
