@@ -248,8 +248,15 @@ linked; the others stay in the lockfile untouched. `cmod build`, `test`,
 Commands about the lockfile as a whole (`cmod vendor`, `sbom`, `deps`,
 `audit`, `verify`) cover every target's packages.
 
-A name declared in more than one place keeps its first declaration:
-`[dependencies]`, then the target blocks in the order of their keys.
+The lockfile holds one package per name for every target, so a name
+declared in more than one place (`[dependencies]` and target blocks, or two
+target blocks) must name the same package each time: the same source
+(`git` or `path`), version requirement, `branch`/`tag`/`rev`, `optional`
+and `default_features`. Only `features` may differ; the features of every
+declaration are locked, and a build enables those of the declarations that
+match its target. A manifest that declares a name differently in two places
+does not load, and the error names both tables: declare the dependency once,
+or give one of the declarations another name.
 
 ## Validation Rules
 

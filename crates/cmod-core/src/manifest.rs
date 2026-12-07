@@ -560,9 +560,16 @@ impl Manifest {
     ///   `opt = ["dep:opt"]`;
     /// - a block with dependencies may only use platform keys, so the set of
     ///   packages to fetch never depends on the profile, the compiler or the
-    ///   features (optional dependencies go under `[features]` and `dep:`).
+    ///   features (optional dependencies go under `[features]` and `dep:`);
+    /// - a dependency declared in more than one of `[dependencies]` and the
+    ///   `[target.*.dependencies]` blocks must name the same package each
+    ///   time: the same source, version requirement, pin, `optional` and
+    ///   `default_features` (only `features` may differ). `cmod.lock` holds
+    ///   one package per name for every target, so it could not honour a
+    ///   block that asks for another.
     pub fn check_target_keys(&self) -> Result<(), String> {
         let mut errors = Vec::new();
+        errors.extend(self.conflicting_declarations());
         for (key, spec) in &self.target {
             let at = format!("[target.'{}']", key);
             let expr = match TargetSelector::parse(key) {
@@ -607,6 +614,42 @@ impl Manifest {
         } else {
             Err(errors.join("\n"))
         }
+    }
+
+    /// One message per dependency declared differently in two places (see
+    /// [`Manifest::check_target_keys`]).
+    fn conflicting_declarations(&self) -> Vec<String> {
+        let mut first: BTreeMap<&str, (String, &Dependency)> = BTreeMap::new();
+        let mut errors = Vec::new();
+        let blocks = std::iter::once(("[dependencies]".to_string(), &self.dependencies)).chain(
+            self.target.iter().map(|(key, spec)| {
+                (
+                    format!("[target.'{}'.dependencies]", key),
+                    &spec.dependencies,
+                )
+            }),
+        );
+        for (at, deps) in blocks {
+            for (name, dep) in deps {
+                match first.get(name.as_str()) {
+                    None => {
+                        first.insert(name, (at.clone(), dep));
+                    }
+                    Some((first_at, first_dep)) => {
+                        if declaration_identity(first_dep) != declaration_identity(dep) {
+                            errors.push(format!(
+                                "dependency `{}` is declared differently in {} and {}: \
+                                 cmod.lock holds one `{}` for every target, so each declaration \
+                                 must name the same source, version and pin (only `features` \
+                                 may differ); declare it once, or give one of them another name",
+                                name, first_at, at, name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        errors
     }
 
     /// Notes about `[target.*]` keys that still work but should change,
@@ -747,13 +790,13 @@ impl Manifest {
     ///
     /// This is what the resolver locks (Cargo's rule), so `cmod.lock` does
     /// not depend on `--target` or the host. A name declared more than once
-    /// keeps its first declaration: `[dependencies]` first, then the target
-    /// blocks in the order of their keys.
+    /// names the same package each time (loading rejects anything else, see
+    /// [`Manifest::check_target_keys`]); its declarations' features add up.
     pub fn all_dependencies(&self) -> BTreeMap<String, Dependency> {
         let mut deps = self.dependencies.clone();
         for spec in self.target.values() {
             for (name, dep) in &spec.dependencies {
-                deps.entry(name.clone()).or_insert_with(|| dep.clone());
+                merge_declaration(&mut deps, name, dep);
             }
         }
         deps
@@ -765,8 +808,8 @@ impl Manifest {
     /// Dependency blocks may only use platform keys (see
     /// [`Manifest::check_target_keys`]), so [`CfgContext::platform`] of the
     /// build's triple is enough. A key that cannot be evaluated does not
-    /// match. As in [`Manifest::all_dependencies`], the first declaration of
-    /// a name wins.
+    /// match. As in [`Manifest::all_dependencies`], the features of a name's
+    /// matching declarations add up.
     pub fn dependencies_for(&self, ctx: &CfgContext) -> BTreeMap<String, Dependency> {
         let mut deps = self.dependencies.clone();
         for (key, spec) in &self.target {
@@ -780,7 +823,7 @@ impl Manifest {
                 continue;
             }
             for (name, dep) in &spec.dependencies {
-                deps.entry(name.clone()).or_insert_with(|| dep.clone());
+                merge_declaration(&mut deps, name, dep);
             }
         }
         deps
@@ -820,6 +863,86 @@ impl Manifest {
                 } else {
                     to_url(key)
                 }
+            }
+        }
+    }
+}
+
+/// What makes two declarations of a dependency name the same package, the
+/// same way: everything but `features`. `"^1"` and `{ version = "^1" }` are
+/// the same.
+#[derive(PartialEq)]
+struct DeclarationIdentity<'a> {
+    version: Option<&'a str>,
+    git: Option<&'a str>,
+    path: Option<&'a Path>,
+    branch: Option<&'a str>,
+    tag: Option<&'a str>,
+    rev: Option<&'a str>,
+    optional: bool,
+    default_features: bool,
+    workspace: bool,
+}
+
+fn declaration_identity(dep: &Dependency) -> DeclarationIdentity<'_> {
+    match dep {
+        Dependency::Simple(v) => DeclarationIdentity {
+            version: Some(v),
+            git: None,
+            path: None,
+            branch: None,
+            tag: None,
+            rev: None,
+            optional: false,
+            default_features: true,
+            workspace: false,
+        },
+        Dependency::Detailed(d) => DeclarationIdentity {
+            version: d.version.as_deref(),
+            git: d.git.as_deref(),
+            path: d.path.as_deref(),
+            branch: d.branch.as_deref(),
+            tag: d.tag.as_deref(),
+            rev: d.rev.as_deref(),
+            optional: d.optional,
+            default_features: d.default_features,
+            workspace: d.workspace,
+        },
+    }
+}
+
+/// Add `dep`, a declaration of `name`, to `deps`. A name already there is the
+/// same package ([`Manifest::check_target_keys`]), so only `dep`'s features
+/// are added to it.
+fn merge_declaration(deps: &mut BTreeMap<String, Dependency>, name: &str, dep: &Dependency) {
+    let Some(existing) = deps.get_mut(name) else {
+        deps.insert(name.to_string(), dep.clone());
+        return;
+    };
+    let Dependency::Detailed(extra) = dep else {
+        return;
+    };
+    if extra.features.is_empty() {
+        return;
+    }
+    if let Dependency::Simple(version) = existing {
+        *existing = Dependency::Detailed(DetailedDependency {
+            version: Some(version.clone()),
+            git: None,
+            branch: None,
+            rev: None,
+            tag: None,
+            path: None,
+            features: Vec::new(),
+            optional: false,
+            default_features: true,
+            workspace: false,
+        });
+    }
+    if let Dependency::Detailed(d) = existing {
+        for f in &extra.features {
+            if !d.features.contains(f) {
+                d.features.push(f.clone());
             }
         }
     }
@@ -2167,34 +2290,42 @@ dep = "^1.0""#,
 base = "^1.0"
 
 [target.'cfg(unix)'.dependencies]
-base = "^2.0"
+base = { version = "^1.0", features = ["posix"] }
 unixy = "^1.0"
 
 [target.'cfg(windows)'.dependencies]
+base = { version = "^1.0", features = ["win32"] }
 win = "^1.0"
 
 [target.'cfg(windows)'.build]"#,
         ))
         .unwrap();
         assert!(manifest.has_target_dependencies());
+        let features = |dep: &Dependency| match dep {
+            Dependency::Detailed(d) => d.features.clone(),
+            Dependency::Simple(_) => vec![],
+        };
         let all = manifest.all_dependencies();
         assert_eq!(
             all.keys().map(String::as_str).collect::<Vec<_>>(),
             ["base", "unixy", "win"]
         );
-        // `[dependencies]` comes first.
+        // One package, with every declaration's features.
         assert_eq!(all["base"].version_req(), Some("^1.0"));
+        assert_eq!(features(&all["base"]), ["posix", "win32"]);
 
         let linux = manifest.dependencies_for(&CfgContext::platform("x86_64-unknown-linux-gnu"));
         assert_eq!(
             linux.keys().map(String::as_str).collect::<Vec<_>>(),
             ["base", "unixy"]
         );
+        assert_eq!(features(&linux["base"]), ["posix"]);
         let windows = manifest.dependencies_for(&CfgContext::platform("x86_64-pc-windows-msvc"));
         assert_eq!(
             windows.keys().map(String::as_str).collect::<Vec<_>>(),
             ["base", "win"]
         );
+        assert_eq!(features(&windows["base"]), ["win32"]);
 
         let plain = Manifest::from_str(&manifest_with(
             "[dependencies]\nbase = \"^1.0\"\n\n[target.'cfg(unix)']",
@@ -2202,6 +2333,48 @@ win = "^1.0"
         .unwrap();
         assert!(!plain.has_target_dependencies());
         assert_eq!(plain.all_dependencies(), plain.dependencies);
+    }
+
+    /// `cmod.lock` holds one package per name for every target, so a name
+    /// declared in two places must name the same package both times.
+    #[test]
+    fn test_dependency_declared_differently_is_rejected() {
+        for (table, other) in [
+            // Another version in a target block than in [dependencies].
+            ("[dependencies]", "\"^2.0\""),
+            // Another pin in each of two target blocks.
+            (
+                "[target.'cfg(windows)'.dependencies]",
+                "{ git = \"https://github.com/acme/lib\", tag = \"v2.0.0\" }",
+            ),
+            // Another source.
+            ("[dependencies]", "{ path = \"../lib\" }"),
+        ] {
+            let first = if table == "[dependencies]" {
+                "\"^1.0\""
+            } else {
+                "{ git = \"https://github.com/acme/lib\", tag = \"v1.0.0\" }"
+            };
+            let text = manifest_with(&format!(
+                "{table}\nlib = {first}\n\n[target.'cfg(unix)'.dependencies]\nlib = {other}\n"
+            ));
+            let err = Manifest::from_str(&text).unwrap_err().to_string();
+            assert!(
+                err.contains("dependency `lib` is declared differently in")
+                    && err.contains(table)
+                    && err.contains("[target.'cfg(unix)'.dependencies]"),
+                "{}",
+                err
+            );
+        }
+
+        // The same package, written either way, with other features: fine.
+        Manifest::from_str(&manifest_with(
+            "[dependencies]\nlib = \"^1.0\"\n\n\
+             [target.'cfg(unix)'.dependencies]\nlib = { version = \"^1.0\", features = [\"x\"] }\n\n\
+             [target.'cfg(windows)'.dependencies]\nlib = \"^1.0\"\n",
+        ))
+        .unwrap();
     }
 
     #[test]
