@@ -13,10 +13,12 @@
 //! - **Config keys** come from the build: `profile` (`debug`, `release`),
 //!   `compiler` (`clang`, `gcc`, `msvc`) and `feature`.
 //!
-//! Parsing is strict: an unknown key, an unknown bare word, or a `profile` or
-//! `compiler` value outside its set is an error, never `false`. Whether a
-//! `feature` value is declared is checked against the manifest
-//! (`Manifest::from_str`), not here.
+//! Parsing is strict: an unknown key, an unknown bare word, or a
+//! `target_family`, `profile` or `compiler` value outside its set is an
+//! error, never `false`. `target_arch`, `target_os` and `target_env` values
+//! are open-ended (there are too many targets to list), so a misspelled one
+//! is simply false. Whether a `feature` value is declared is checked against
+//! the manifest (`Manifest::from_str`), not here.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -91,7 +93,10 @@ impl CfgPredicate {
         Ok(match key {
             "target_arch" => CfgPredicate::TargetArch(value.to_string()),
             "target_os" => CfgPredicate::TargetOs(value.to_string()),
-            "target_family" => CfgPredicate::TargetFamily(value.to_string()),
+            "target_family" => match value {
+                "unix" | "windows" => CfgPredicate::TargetFamily(value.to_string()),
+                _ => return Err(invalid_value(key, value, WORDS)),
+            },
             "target_env" => CfgPredicate::TargetEnv(value.to_string()),
             "profile" => CfgPredicate::Profile(match value {
                 "debug" => Profile::Debug,
@@ -233,7 +238,11 @@ impl CfgExpr {
     pub fn parse(expr: &str) -> Result<Self, CfgError> {
         let wrap = |reason: String| CfgError::Invalid(format!("in `{}`: {}", expr.trim(), reason));
         let tokens = tokenize(expr).map_err(wrap)?;
-        let mut p = Parser { tokens, pos: 0 };
+        let mut p = Parser {
+            tokens,
+            pos: 0,
+            depth: 0,
+        };
         match p.next() {
             Some(Token::Ident(ref s)) if s == "cfg" => {}
             _ => return Err(wrap("expected `cfg(...)`".to_string())),
@@ -542,6 +551,14 @@ fn parse_triple(triple: &str) -> ParsedTriple {
         parts[i] = triple_os.to_string();
         os = cfg_os.to_string();
         env = parts.get(i + 1).cloned().unwrap_or_default();
+        // Android triples name the kernel as the OS and Android as the
+        // environment (`aarch64-linux-android21`, `armv7a-linux-androideabi`).
+        // As in Rust, `target_os` is `android` (not `linux`) and the
+        // environment is empty.
+        if os == "linux" && strip_version(&env).starts_with("android") {
+            os = "android".to_string();
+            env.clear();
+        }
     }
 
     let family = match os.as_str() {
@@ -698,9 +715,17 @@ impl From<String> for ParseError {
     }
 }
 
+/// How deeply `all`/`any`/`not` may nest. Parsing (and evaluating) recurses
+/// once per level, and every manifest loaded, a dependency's included, is
+/// parsed, so a pathological key must be an error rather than a stack
+/// overflow. No real expression comes near this.
+const MAX_DEPTH: usize = 64;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// How many `all`/`any`/`not` lists enclose the current position.
+    depth: usize,
 }
 
 impl Parser {
@@ -737,7 +762,16 @@ impl Parser {
         match self.peek() {
             Some(Token::LParen) => {
                 self.next();
+                if self.depth >= MAX_DEPTH {
+                    return Err(format!(
+                        "cfg expression nested too deeply (more than {} levels)",
+                        MAX_DEPTH
+                    )
+                    .into());
+                }
+                self.depth += 1;
                 let args = self.list()?;
+                self.depth -= 1;
                 match name.as_str() {
                     "all" => Ok(CfgExpr::All(args)),
                     "any" => Ok(CfgExpr::Any(args)),
@@ -924,6 +958,45 @@ mod tests {
         assert_eq!(platform("i686-pc-windows-msvc").arch(), "x86");
         assert_eq!(platform("amd64-unknown-freebsd14.0").arch(), "x86_64");
         assert_eq!(platform("amd64-unknown-freebsd14.0").os(), "freebsd");
+    }
+
+    #[test]
+    fn test_normalise_android() {
+        for triple in [
+            "aarch64-linux-android",
+            "aarch64-linux-android21",
+            "armv7a-linux-androideabi",
+            "x86_64-linux-android",
+            "aarch64-unknown-linux-android",
+        ] {
+            let ctx = platform(triple);
+            assert_eq!(
+                (ctx.os(), ctx.env(), ctx.family()),
+                ("android", "", "unix"),
+                "{}",
+                triple
+            );
+            assert!(
+                matches(r#"cfg(target_os = "android")"#, triple),
+                "{}",
+                triple
+            );
+            assert!(
+                !matches(r#"cfg(target_os = "linux")"#, triple),
+                "{}",
+                triple
+            );
+            assert!(matches("cfg(unix)", triple), "{}", triple);
+        }
+        // The literal triple is kept, so a `[target.<triple>]` key still
+        // matches it.
+        assert_eq!(
+            platform("aarch64-linux-android").triple(),
+            "aarch64-linux-android"
+        );
+        // Linux proper is unaffected.
+        let gnu = platform("x86_64-linux-gnu");
+        assert_eq!((gnu.os(), gnu.env()), ("linux", "gnu"));
     }
 
     #[test]
@@ -1138,6 +1211,28 @@ mod tests {
         assert!(msg.contains("not a known compiler"), "{}", msg);
         assert!(msg.contains(r#""clang", "gcc", "msvc""#), "{}", msg);
         assert!(parse_err(r#"cfg(feature = "")"#).contains("feature name"));
+        let msg = parse_err(r#"cfg(target_family = "Unix")"#);
+        assert!(msg.contains("not a known target_family"), "{}", msg);
+        assert!(msg.contains(r#"did you mean `"unix"`"#), "{}", msg);
+        let msg = parse_err(r#"cfg(target_family = "unxi")"#);
+        assert!(msg.contains(r#""unix", "windows""#), "{}", msg);
+        assert!(matches(
+            r#"cfg(target_family = "windows")"#,
+            "x86_64-pc-windows-msvc"
+        ));
+    }
+
+    #[test]
+    fn test_nesting_depth_is_limited() {
+        let nested =
+            |depth: usize| format!("cfg({}unix{})", "not(".repeat(depth), ")".repeat(depth));
+        // Deep, but within the limit.
+        assert!(TargetSelector::parse(&nested(MAX_DEPTH)).is_ok());
+        let msg = parse_err(&nested(MAX_DEPTH + 1));
+        assert!(msg.contains("nested too deeply"), "{}", msg);
+        // Far past it: an error, not a stack overflow.
+        let msg = parse_err(&nested(50_000));
+        assert!(msg.contains("nested too deeply"), "{}", msg);
     }
 
     #[test]

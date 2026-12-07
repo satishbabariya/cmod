@@ -554,7 +554,10 @@ impl Manifest {
     ///
     /// - the key must be a valid `cfg(...)` expression or a target triple,
     ///   with no unknown key, bare word, `profile` or `compiler` value;
-    /// - a `feature` it names must be declared in `[features]`;
+    /// - a `feature` it names must be declared in `[features]`. The name of an
+    ///   optional dependency, which `--features` also accepts, is not enough:
+    ///   such a feature is visible to `cfg` only once declared, as in
+    ///   `opt = ["dep:opt"]`;
     /// - a block with dependencies may only use platform keys, so the set of
     ///   packages to fetch never depends on the profile, the compiler or the
     ///   features (optional dependencies go under `[features]` and `dep:`).
@@ -573,10 +576,20 @@ impl Manifest {
             for p in expr.predicates() {
                 if let crate::cfg::CfgPredicate::Feature(f) = p {
                     if !self.features.contains_key(f) {
-                        errors.push(format!(
-                            "{}: feature `{}` is not declared in [features]",
-                            at, f
-                        ));
+                        let mut msg =
+                            format!("{}: feature `{}` is not declared in [features]", at, f);
+                        let optional_dep = matches!(
+                            self.dependencies.get(f),
+                            Some(Dependency::Detailed(d)) if d.optional
+                        );
+                        if optional_dep {
+                            msg.push_str(&format!(
+                                " (`{}` is an optional dependency; to test it in `cfg`, \
+                                 declare `{} = [\"dep:{}\"]` in [features])",
+                                f, f, f
+                            ));
+                        }
+                        errors.push(msg);
                     }
                 }
             }
@@ -2045,6 +2058,37 @@ b = "^1.0""#,
         );
         // A declared feature in a block without dependencies is fine.
         assert!(Manifest::from_str(&manifest_with(r#"[target.'cfg(feature = "simd")']"#)).is_ok());
+    }
+
+    /// An optional dependency's name is a feature for `--features`, but not
+    /// for `cfg` until it is declared in [features]; the error says how.
+    #[test]
+    fn test_load_rejects_optional_dependency_as_cfg_feature() {
+        let manifest = |features: &str| {
+            format!(
+                r#"[package]
+name = "x"
+version = "0.1.0"
+
+[dependencies]
+opt = {{ git = "https://github.com/a/b", version = "^1", optional = true }}
+
+[features]
+{}
+
+[target.'cfg(feature = "opt")']
+"#,
+                features
+            )
+        };
+        let msg = load_err(&manifest(""));
+        assert!(
+            msg.contains("feature `opt` is not declared in [features]"),
+            "{}",
+            msg
+        );
+        assert!(msg.contains(r#"declare `opt = ["dep:opt"]`"#), "{}", msg);
+        assert!(Manifest::from_str(&manifest(r#"opt = ["dep:opt"]"#)).is_ok());
     }
 
     #[test]
