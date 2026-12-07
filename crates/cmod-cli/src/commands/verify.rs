@@ -147,14 +147,16 @@ fn validate_lockfile(
 ) {
     shell.verbose("Checking", "lockfile...");
 
-    if config.manifest.dependencies.is_empty() {
+    // The lockfile covers every target's dependencies, not only the host's.
+    let declared = config.manifest.all_dependencies();
+    if declared.is_empty() {
         shell.verbose("Lockfile", "no dependencies to check");
         return;
     }
 
     match Lockfile::load(&config.lockfile_path) {
         Ok(lockfile) => {
-            for name in config.manifest.dependencies.keys() {
+            for name in declared.keys() {
                 if lockfile.find_package(name).is_none() {
                     errors.push(format!(
                         "dependency '{}' is not in the lockfile; run `cmod resolve`",
@@ -164,7 +166,7 @@ fn validate_lockfile(
             }
 
             for pkg in &lockfile.packages {
-                if !config.manifest.dependencies.contains_key(&pkg.name) {
+                if !declared.contains_key(&pkg.name) {
                     warnings.push(format!(
                         "lockfile contains '{}' which is not in dependencies; run `cmod resolve`",
                         pkg.name

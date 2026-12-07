@@ -292,6 +292,10 @@ winapi = "^0.3"
 unix-utils = "^1.0"
 ```
 
+`cmod.lock` locks every block, whatever the host or `--target`, so one
+lockfile serves every platform. A build fetches, builds and links only the
+blocks that match its target.
+
 See the [Configuration Reference](configuration.md#target-specific-dependencies) for the full `cfg()` syntax.
 
 ## Workspace Dependencies

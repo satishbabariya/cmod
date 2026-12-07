@@ -1005,6 +1005,108 @@ fn test_resolve_with_target_flag() {
     );
 }
 
+/// `cmod.lock` covers every `[target.*.dependencies]` block, whatever
+/// `--target` says, and one made for any target passes `--locked` for
+/// another (ADR 0003, acceptance 4).
+#[test]
+fn test_resolve_locks_every_target_whatever_target_says() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(
+        tmp.path(),
+        &["init", "--name", "locktargets", "--vcs", "none"],
+    );
+    for (dir, inner) in [
+        (
+            "libs/unixdep",
+            "[target.'cfg(windows)'.dependencies]\nnested = { path = \"../nested\" }\n",
+        ),
+        ("libs/windep", ""),
+        ("libs/nested", ""),
+    ] {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        fs::write(
+            path.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{inner}"),
+        )
+        .unwrap();
+    }
+    append_target(
+        tmp.path(),
+        "[target.'cfg(unix)'.dependencies]\nunixdep = { path = \"libs/unixdep\" }\n\n\
+         [target.'cfg(windows)'.dependencies]\nwindep = { path = \"libs/windep\" }",
+    );
+
+    let lock_path = tmp.path().join("cmod.lock");
+    let mut locks = Vec::new();
+    for args in [
+        &["resolve"][..],
+        &["resolve", "--target", "x86_64-pc-windows-msvc"],
+        &["resolve", "--target", "aarch64-apple-darwin"],
+        &["resolve", "--target", "x86_64-unknown-linux-gnu"],
+    ] {
+        let _ = fs::remove_file(&lock_path);
+        let output = run_cmod(tmp.path(), args);
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        locks.push(fs::read_to_string(&lock_path).unwrap());
+    }
+    for name in ["unixdep", "windep", "nested"] {
+        assert!(
+            locks[0].contains(&format!("name = \"{name}\"")),
+            "{name} not locked:\n{}",
+            locks[0]
+        );
+    }
+    for lock in &locks[1..] {
+        assert_eq!(lock, &locks[0], "the lock depends on --target");
+    }
+
+    let output = run_cmod(
+        tmp.path(),
+        &["--locked", "resolve", "--target", "x86_64-pc-windows-msvc"],
+    );
+    assert!(
+        output.status.success(),
+        "--locked on another target: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), locks[0]);
+}
+
+/// A locked git package that only another target needs is never fetched:
+/// its repository does not exist, so fetching it would fail.
+#[test]
+fn test_plan_does_not_fetch_other_targets_packages() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(
+        tmp.path(),
+        &["init", "--name", "otherplan", "--vcs", "none"],
+    );
+    append_target(
+        tmp.path(),
+        "[target.'cfg(not(any(unix, windows)))'.dependencies]\n\"github.com/acme/never\" = \"^1\"",
+    );
+    fs::write(
+        tmp.path().join("cmod.lock"),
+        "version = 1\n\n[[package]]\nname = \"github.com/acme/never\"\nversion = \"1.0.0\"\n\
+         source = \"git\"\nrepo = \"file:///nonexistent/cmod-test/never\"\n\
+         commit = \"0123456789abcdef0123456789abcdef01234567\"\n",
+    )
+    .unwrap();
+
+    let output = run_cmod(tmp.path(), &["plan"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+    assert!(!tmp.path().join("build/deps").exists());
+}
+
 /// Append a `[target.*]` table to the manifest `cmod init` wrote.
 fn append_target(dir: &Path, table: &str) {
     let path = dir.join("cmod.toml");

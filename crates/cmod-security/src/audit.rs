@@ -72,8 +72,9 @@ pub fn audit_dependencies(
         .map(|p| (p.name.as_str(), p))
         .collect();
 
-    // Check each declared dependency
-    for (name, dep) in &manifest.dependencies {
+    // Check each declared dependency, every target's: all are locked.
+    let declared = manifest.all_dependencies();
+    for (name, dep) in &declared {
         // Check if dependency is in lockfile
         if let Some(pkg) = locked.get(name.as_str()) {
             // Check for unpinned commits
@@ -107,7 +108,7 @@ pub fn audit_dependencies(
 
     // Check for orphaned lockfile entries
     for pkg in &lockfile.packages {
-        if !manifest.dependencies.contains_key(&pkg.name) {
+        if !declared.contains_key(&pkg.name) {
             findings.push(AuditFinding {
                 severity: Severity::Info,
                 package: pkg.name.clone(),
@@ -118,13 +119,13 @@ pub fn audit_dependencies(
     }
 
     // Warn if many dependencies
-    if manifest.dependencies.len() > 50 {
+    if declared.len() > 50 {
         findings.push(AuditFinding {
             severity: Severity::Info,
             package: String::new(),
             message: format!(
                 "project has {} dependencies — consider auditing for unnecessary deps",
-                manifest.dependencies.len()
+                declared.len()
             ),
         });
     }

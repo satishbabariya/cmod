@@ -3,10 +3,11 @@
 //! Functions in this module are used by `build`, `test`, `compile-commands`,
 //! and `plan` to locate vendored/resolved dependency artifacts on disk.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use cmod_build::runner;
+use cmod_core::cfg::CfgContext;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, Lockfile};
@@ -388,6 +389,140 @@ fn not_fetched_offline(pkg: &LockedPackage) -> CmodError {
     }
 }
 
+/// The `cfg` context that selects the dependencies of a build for
+/// `config`: its target triple alone ([`CfgContext::platform`]), since a
+/// dependency block may only use platform keys.
+pub fn deps_cfg(config: &Config) -> CfgContext {
+    CfgContext::platform(&super::build::build_triple(config))
+}
+
+/// The manifests a build of `config` starts from, with their directories:
+/// the package, or for a workspace the root and every member.
+fn build_roots(config: &Config) -> Result<Vec<(Manifest, PathBuf)>, CmodError> {
+    let mut roots = vec![(config.manifest.clone(), config.root.clone())];
+    if config.manifest.is_workspace() {
+        let ws = cmod_workspace::WorkspaceManager::load(&config.root)?;
+        roots.extend(
+            ws.members
+                .into_iter()
+                .filter(|m| m.path != config.root)
+                .map(|m| (m.manifest, m.path)),
+        );
+    }
+    Ok(roots)
+}
+
+/// The locked packages a build in `ctx` leaves out: those it reaches only
+/// through `[target.*.dependencies]` blocks that do not match.
+///
+/// `cmod.lock` covers every target (the resolver locks `[dependencies]` and
+/// every target block), so the build picks its own packages. Starting from
+/// `roots` (each manifest with its directory), it follows the dependencies
+/// each manifest has in `ctx` ([`Manifest::dependencies_for`]), reading the
+/// manifest of each package it reaches: a path dependency from its
+/// directory, a git one from `checkout` (which may fetch it). A package
+/// whose manifest cannot be read keeps every dependency the lockfile lists
+/// for it. The packages left out are those reachable, through the
+/// lockfile's `deps`, from a dependency of a non-matching block, and not
+/// reached by the walk.
+///
+/// Every other locked package stays, including any the walk never sees, so
+/// a manifest without target dependencies builds exactly what it did
+/// before, and nothing left out is ever fetched.
+pub fn inactive_lock_packages(
+    roots: &[(Manifest, PathBuf)],
+    lockfile: &Lockfile,
+    ctx: &CfgContext,
+    mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+) -> Result<BTreeSet<String>, CmodError> {
+    let mut active = BTreeSet::new();
+    let mut queue: Vec<(String, Option<PathBuf>)> = Vec::new();
+    let mut seeds: Vec<String> = Vec::new();
+
+    let follow = |manifest: &Manifest,
+                  dir: &Path,
+                  queue: &mut Vec<(String, Option<PathBuf>)>,
+                  seeds: &mut Vec<String>| {
+        let used = manifest.dependencies_for(ctx);
+        for name in manifest.all_dependencies().keys() {
+            if !used.contains_key(name) {
+                seeds.push(name.clone());
+            }
+        }
+        // Reversed so the walk pops them in key order.
+        for (name, dep) in used.into_iter().rev() {
+            queue.push((name, dep.path().map(|p| dir.join(p))));
+        }
+    };
+
+    for (manifest, dir) in roots {
+        follow(manifest, dir, &mut queue, &mut seeds);
+    }
+
+    while let Some((name, path_dir)) = queue.pop() {
+        if !active.insert(name.clone()) {
+            continue;
+        }
+        let pkg = lockfile.find_package(&name);
+        let dir = match (path_dir, pkg) {
+            (Some(dir), _) => Some(dir),
+            (None, Some(pkg)) if is_fetched(pkg) => checkout(pkg)?,
+            (None, _) => None,
+        };
+        match dir.filter(|d| d.join("cmod.toml").is_file()) {
+            Some(dir) => {
+                let manifest = Manifest::load(&dir.join("cmod.toml"))?;
+                follow(&manifest, &dir, &mut queue, &mut seeds);
+            }
+            // Without its manifest, every locked dependency counts.
+            None => {
+                if let Some(pkg) = pkg {
+                    for dep in pkg.deps.iter().rev() {
+                        queue.push((dep.clone(), None));
+                    }
+                }
+            }
+        }
+    }
+
+    // What the non-matching blocks pull in, through the lockfile alone:
+    // nothing of it is fetched.
+    let mut inactive = BTreeSet::new();
+    while let Some(name) = seeds.pop() {
+        let Some(pkg) = lockfile.find_package(&name) else {
+            continue;
+        };
+        if active.contains(&name) || !inactive.insert(name) {
+            continue;
+        }
+        seeds.extend(pkg.deps.iter().cloned());
+    }
+    Ok(inactive)
+}
+
+/// The locked packages a build of `config` uses, dependencies first: every
+/// package in `lockfile` but those only another target needs (see
+/// [`inactive_lock_packages`]). `cmod build`, `cmod test`, `cmod run`,
+/// `cmod plan` and `cmod compile-commands` all pick their packages here.
+///
+/// `checkout` finds (or fetches) a git package's directory, for its
+/// manifest: only packages the build uses reach it.
+pub fn packages_for_build<'a>(
+    config: &Config,
+    lockfile: &'a Lockfile,
+    checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+) -> Result<Vec<&'a LockedPackage>, CmodError> {
+    let inactive = if lockfile.packages.is_empty() {
+        BTreeSet::new()
+    } else {
+        inactive_lock_packages(&build_roots(config)?, lockfile, &deps_cfg(config), checkout)?
+    };
+    Ok(topo_sort_packages(&lockfile.packages)
+        .into_iter()
+        .filter(|pkg| !inactive.contains(&pkg.name))
+        .collect())
+}
+
 /// Topologically sort lockfile packages so dependencies are built before dependents.
 ///
 /// Uses a DFS-based topological sort on the `deps` field of each package.
@@ -464,9 +599,11 @@ pub fn detect_include_dirs(dep_dir: &Path, config: &Config) -> Vec<PathBuf> {
 
 /// Collect already-built artifacts (PCMs, objects, include dirs) from path dependencies.
 ///
-/// Walks `[dependencies]` entries with `path = "..."`, loads their config,
-/// and collects BMIs, static archives, and include dirs. Dependencies are built
-/// with the root's compiler, so `bmi_ext` is the root backend's extension.
+/// Walks the build's dependencies with `path = "..."` (`[dependencies]` and
+/// the matching `[target.*.dependencies]`, see [`deps_cfg`]), loads their
+/// config, and collects BMIs, static archives, and include dirs.
+/// Dependencies are built with the root's compiler, so `bmi_ext` is the root
+/// backend's extension.
 ///
 /// A dependency without a `cmod.toml` is skipped; one whose `cmod.toml` does
 /// not load is an error, so its artifacts are never dropped silently.
@@ -476,7 +613,7 @@ pub fn collect_path_dep_artifacts(
 ) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
 
-    for dep in config.manifest.dependencies.values() {
+    for dep in config.manifest.dependencies_for(&deps_cfg(config)).values() {
         let dep_path = match dep.path() {
             Some(p) => config.root.join(p),
             None => continue,
@@ -511,8 +648,9 @@ pub fn collect_path_dep_artifacts(
     Ok(result)
 }
 
-/// Collect already-built artifacts (PCMs, objects, include dirs) for all lockfile
-/// git dependencies without triggering a build.
+/// Collect already-built artifacts (PCMs, objects, include dirs) for the
+/// lockfile git dependencies the build uses ([`packages_for_build`]),
+/// without triggering a build or a fetch.
 ///
 /// This is useful for commands like `compile-commands` and `test` that need to
 /// reference dependency artifacts without building them.
@@ -529,7 +667,9 @@ pub fn collect_dep_artifacts(
 
     let vendor_dir = config.root.join("vendor");
     let deps_dir = config.deps_dir();
-    let ordered = topo_sort_packages(&lockfile.packages);
+    let ordered = packages_for_build(config, lockfile, |pkg| {
+        Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name))
+    })?;
 
     for pkg in &ordered {
         if pkg.source.as_deref() != Some("git") {
@@ -862,5 +1002,155 @@ mod tests {
             vec![tmp.path().join("liba.a"), tmp.path().join("libz.a")]
         );
         assert!(linkable_artifacts(&tmp.path().join("missing")).is_empty());
+    }
+
+    const LINUX: &str = "x86_64-unknown-linux-gnu";
+    const WINDOWS: &str = "x86_64-pc-windows-msvc";
+
+    /// A locked git package `github.com/acme/<name>` depending on `deps`
+    /// (also under `github.com/acme/`).
+    fn locked(name: &str, deps: &[&str]) -> LockedPackage {
+        serde_json::from_value(serde_json::json!({
+            "name": format!("github.com/acme/{}", name),
+            "version": "1.0.0",
+            "source": "git",
+            "repo": format!("https://github.com/acme/{}", name),
+            "commit": COMMIT,
+            "deps": deps.iter().map(|d| format!("github.com/acme/{}", d)).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    fn lock_of(packages: Vec<LockedPackage>) -> Lockfile {
+        let mut lock = Lockfile::new();
+        for p in packages {
+            lock.upsert_package(p);
+        }
+        lock
+    }
+
+    fn manifest(dir: &Path, text: &str) -> Manifest {
+        std::fs::create_dir_all(dir).unwrap();
+        let text = format!("[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n{}", text);
+        std::fs::write(dir.join("cmod.toml"), &text).unwrap();
+        Manifest::from_str(&text).unwrap()
+    }
+
+    fn names(set: &BTreeSet<String>) -> Vec<&str> {
+        set.iter()
+            .map(|n| n.strip_prefix("github.com/acme/").unwrap_or(n))
+            .collect()
+    }
+
+    /// The lockfile holds every target's packages; a build leaves out those
+    /// only another target needs, and never asks for them.
+    #[test]
+    fn inactive_lock_packages_leaves_out_other_targets_packages() {
+        let tmp = TempDir::new().unwrap();
+        let root = manifest(
+            &tmp.path().join("app"),
+            "[dependencies]\n\"github.com/acme/base\" = \"^1\"\n\n\
+             [target.'cfg(windows)'.dependencies]\n\
+             \"github.com/acme/win\" = \"^1\"\n\n\
+             [target.'cfg(unix)'.dependencies]\n\
+             \"github.com/acme/unixy\" = \"^1\"\n",
+        );
+        let lock = lock_of(vec![
+            locked("base", &["shared"]),
+            locked("win", &["shared", "winonly"]),
+            locked("winonly", &[]),
+            locked("shared", &[]),
+            locked("unixy", &[]),
+            // In the lockfile, reached by nothing: kept, as before.
+            locked("orphan", &[]),
+        ]);
+        let roots = vec![(root, tmp.path().join("app"))];
+
+        let mut asked = Vec::new();
+        let inactive = inactive_lock_packages(&roots, &lock, &CfgContext::platform(LINUX), |pkg| {
+            asked.push(pkg.name.clone());
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(names(&inactive), ["win", "winonly"]);
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                "github.com/acme/base",
+                "github.com/acme/shared",
+                "github.com/acme/unixy"
+            ],
+            "only packages the build uses are fetched"
+        );
+
+        let inactive =
+            inactive_lock_packages(&roots, &lock, &CfgContext::platform(WINDOWS), |_| Ok(None))
+                .unwrap();
+        assert_eq!(names(&inactive), ["unixy"]);
+    }
+
+    /// A dependency's own target blocks count, read from its manifest: a
+    /// git dependency's from its checkout, a path dependency's from its
+    /// directory. Without the manifest, all its locked dependencies stay.
+    #[test]
+    fn inactive_lock_packages_reads_dependencies_target_blocks() {
+        let tmp = TempDir::new().unwrap();
+        let app = tmp.path().join("app");
+        let root = manifest(
+            &app,
+            "[dependencies]\n\"github.com/acme/base\" = \"^1\"\n\n\
+             [target.'cfg(unix)'.dependencies]\nlocal = { path = \"../local\" }\n",
+        );
+        manifest(
+            &tmp.path().join("local"),
+            "[target.'cfg(windows)'.dependencies]\n\"github.com/acme/localwin\" = \"^1\"\n",
+        );
+        let base_dir = tmp.path().join("checkouts/base");
+        manifest(
+            &base_dir,
+            "[target.'cfg(windows)'.dependencies]\n\"github.com/acme/basewin\" = \"^1\"\n",
+        );
+        let mut local: LockedPackage = locked("x", &["localwin"]);
+        local.name = "local".into();
+        local.repo = Some("path:../local".into());
+        local.commit = Some("local".into());
+        let lock = lock_of(vec![
+            locked("base", &["basewin"]),
+            locked("basewin", &[]),
+            local,
+            locked("localwin", &[]),
+        ]);
+        let roots = vec![(root, app)];
+        let linux = CfgContext::platform(LINUX);
+
+        let inactive = inactive_lock_packages(&roots, &lock, &linux, |pkg| {
+            assert_eq!(pkg.name, "github.com/acme/base", "{}", pkg.name);
+            Ok(Some(base_dir.clone()))
+        })
+        .unwrap();
+        assert_eq!(names(&inactive), ["basewin", "localwin"]);
+
+        // Without base's checkout, its locked dependencies all stay.
+        let inactive = inactive_lock_packages(&roots, &lock, &linux, |_| Ok(None)).unwrap();
+        assert_eq!(names(&inactive), ["localwin"]);
+    }
+
+    /// A manifest without target dependencies keeps every locked package.
+    #[test]
+    fn inactive_lock_packages_is_empty_without_target_dependencies() {
+        let tmp = TempDir::new().unwrap();
+        let root = manifest(
+            &tmp.path().join("app"),
+            "[dependencies]\n\"github.com/acme/base\" = \"^1\"\n\n[target.'cfg(windows)']\n",
+        );
+        let lock = lock_of(vec![locked("base", &["dep"]), locked("dep", &[])]);
+        let roots = vec![(root, tmp.path().join("app"))];
+        for triple in [LINUX, WINDOWS] {
+            let inactive =
+                inactive_lock_packages(&roots, &lock, &CfgContext::platform(triple), |_| Ok(None))
+                    .unwrap();
+            assert!(inactive.is_empty(), "{:?}", inactive);
+        }
     }
 }

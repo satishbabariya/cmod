@@ -25,12 +25,15 @@ pub struct FeaturePropagation {
 }
 
 /// Resolve features across the entire dependency tree, including transitive propagation.
+///
+/// The tree is every target's: `[dependencies]` and every
+/// `[target.*.dependencies]` block, as the resolver locks them, so the
+/// features recorded in `cmod.lock` do not depend on the target either.
 pub fn resolve_transitive_features(
     root_manifest: &Manifest,
     dep_manifests: &BTreeMap<String, Manifest>,
     requested_features: &[String],
     no_default_features: bool,
-    target_triple: &str,
 ) -> Result<TransitiveFeatureMap, CmodError> {
     let mut feature_map = TransitiveFeatureMap::default();
 
@@ -53,7 +56,7 @@ pub fn resolve_transitive_features(
 
     // Process each dependency and propagate features
     let mut visited = BTreeSet::new();
-    let mut queue: Vec<String> = root_manifest.dependencies.keys().cloned().collect();
+    let mut queue: Vec<String> = root_manifest.all_dependencies().into_keys().collect();
 
     while let Some(dep_name) = queue.pop() {
         if !visited.insert(dep_name.clone()) {
@@ -96,9 +99,8 @@ pub fn resolve_transitive_features(
             feature_map.activated_optional.insert(opt_dep.clone());
         }
 
-        // Evaluate platform-specific deps
-        let effective_deps = dep_manifest.effective_dependencies(target_triple);
-        for sub_dep in effective_deps.keys() {
+        // Every target's dependencies, as the resolver locks them
+        for sub_dep in dep_manifest.all_dependencies().keys() {
             if !visited.contains(sub_dep) {
                 queue.push(sub_dep.clone());
             }
@@ -243,14 +245,7 @@ mod tests {
     #[test]
     fn test_resolve_transitive_features_empty() {
         let manifest = test_manifest("root", BTreeMap::new(), BTreeMap::new());
-        let result = resolve_transitive_features(
-            &manifest,
-            &BTreeMap::new(),
-            &[],
-            false,
-            "x86_64-unknown-linux-gnu",
-        )
-        .unwrap();
+        let result = resolve_transitive_features(&manifest, &BTreeMap::new(), &[], false).unwrap();
         assert!(result.dep_features.is_empty());
         assert!(result.conflicts.is_empty());
     }
@@ -274,14 +269,9 @@ mod tests {
         let mut dep_manifests = BTreeMap::new();
         dep_manifests.insert("math".to_string(), math);
 
-        let result = resolve_transitive_features(
-            &root,
-            &dep_manifests,
-            &["fast".to_string()],
-            true,
-            "x86_64-unknown-linux-gnu",
-        )
-        .unwrap();
+        let result =
+            resolve_transitive_features(&root, &dep_manifests, &["fast".to_string()], true)
+                .unwrap();
 
         assert!(result.dep_features.get("math").unwrap().contains("avx2"));
         assert!(result.dep_features.get("simd").unwrap().contains("avx2"));

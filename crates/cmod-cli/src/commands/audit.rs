@@ -13,7 +13,7 @@ pub fn run(shell: &Shell) -> Result<(), CmodError> {
 
     let lockfile = if config.lockfile_path.exists() {
         Lockfile::load(&config.lockfile_path)?
-    } else if config.manifest.dependencies.is_empty() {
+    } else if config.manifest.all_dependencies().is_empty() {
         shell.status("Audited", "no dependencies to audit");
         return Ok(());
     } else {

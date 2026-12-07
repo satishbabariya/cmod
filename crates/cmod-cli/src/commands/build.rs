@@ -418,8 +418,10 @@ fn build_module(
 
 /// Build path dependencies and collect their PCMs, object files, and include dirs.
 ///
-/// For each dependency with `path = "..."`, load its config, build it,
-/// and return the aggregated artifacts for the parent project.
+/// For each dependency with `path = "..."` the build uses (`[dependencies]`
+/// and the `[target.*.dependencies]` blocks that match its target), load
+/// its config, build it, and return the aggregated artifacts for the parent
+/// project.
 fn build_path_dependencies(
     config: &Config,
     shell: &Shell,
@@ -431,7 +433,10 @@ fn build_path_dependencies(
 ) -> Result<super::common::DepArtifacts, CmodError> {
     let mut artifacts = super::common::DepArtifacts::default();
 
-    for (dep_name, dep) in &config.manifest.dependencies {
+    let deps = config
+        .manifest
+        .dependencies_for(&super::common::deps_cfg(config));
+    for (dep_name, dep) in &deps {
         let dep_path = match dep.path() {
             Some(p) => config.root.join(p),
             None => continue,
@@ -533,8 +538,9 @@ fn build_path_dependencies(
 
 /// Build vendored/resolved git dependencies and collect their artifacts.
 ///
-/// Iterates over the lockfile packages in topological order (so transitive deps
-/// are built first), locates each git dependency on disk (in `vendor/` or
+/// Iterates over the lockfile packages the build's target uses
+/// ([`super::common::packages_for_build`]) in topological order (so
+/// transitive deps are built first), locates each git dependency on disk (in `vendor/` or
 /// `build/deps/`), builds it, and accumulates the resulting PCM, object files,
 /// and include directories.
 #[allow(clippy::too_many_arguments)]
@@ -553,8 +559,20 @@ fn build_vendored_dependencies(
     let vendor_dir = config.root.join("vendor");
     let deps_dir = config.deps_dir();
 
-    // Build packages in topological order so deps are ready before dependents
-    let ordered = super::common::topo_sort_packages(&lockfile.packages);
+    // The packages this target uses, in topological order so deps are
+    // ready before dependents. Finding them fetches the ones it uses (a dry
+    // run only looks), and never one only another target needs.
+    let ordered = super::common::packages_for_build(config, lockfile, |pkg| {
+        if dry_run.is_some() {
+            Ok(super::common::locked_checkout_on_disk(
+                pkg,
+                &vendor_dir,
+                &deps_dir,
+            ))
+        } else {
+            super::common::ensure_dep_on_disk(pkg, &vendor_dir, &deps_dir, config.offline, shell)
+        }
+    })?;
 
     for pkg in &ordered {
         // Only handle git-sourced dependencies
@@ -1446,11 +1464,7 @@ fn wants_pic(build: Option<&cmod_core::manifest::Build>) -> bool {
 /// Whether `config`'s compiler takes `-fPIC`: MSVC and Windows targets
 /// have no such flag.
 fn pic_capable(config: &Config) -> bool {
-    let target = config
-        .target
-        .clone()
-        .or_else(|| config.manifest.toolchain.as_ref()?.target.clone())
-        .unwrap_or_else(default_target);
+    let target = build_triple(config);
     manifest_compiler(config) != Compiler::Msvc && !target.contains("windows")
 }
 
@@ -1496,17 +1510,7 @@ pub(crate) fn setup_compiler(
         }
     }
 
-    let target = config
-        .target
-        .clone()
-        .or_else(|| {
-            config
-                .manifest
-                .toolchain
-                .as_ref()
-                .and_then(|tc| tc.target.clone())
-        })
-        .unwrap_or_else(default_target);
+    let target = build_triple(config);
 
     backend_cfg.target = Some(target.clone());
 
@@ -1609,7 +1613,8 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
     } else if config.locked {
         Err(CmodError::LockfileNotFound)
     } else {
-        // Auto-resolve with target-specific dependency filtering
+        // Auto-resolve. The lockfile covers every target; the build picks
+        // the packages its own target needs (see `active_lock_packages`).
         shell.status("Resolving", "dependencies...");
         // Use vendor dir as deps dir if vendored deps exist
         let deps_dir = if is_vendored {
@@ -1618,14 +1623,13 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
             config.deps_dir()
         };
         let mut resolver = Resolver::new(deps_dir);
-        let mut lockfile = resolver.resolve_with_target(
+        let mut lockfile = resolver.resolve_with_features(
             &config.manifest,
             None,
             false,
             config.offline,
             &[],
             false,
-            config.target.as_deref(),
         )?;
         lockfile.save(&config.lockfile_path)?;
         Ok(lockfile)
@@ -1705,6 +1709,16 @@ fn extract_imports_from_source(path: &std::path::Path) -> Result<Vec<String>, Cm
     }
 
     Ok(imports)
+}
+
+/// The target triple a build of `config` compiles for: `--target`, then
+/// `[toolchain] target`, then the host's.
+pub(crate) fn build_triple(config: &Config) -> String {
+    config
+        .target
+        .clone()
+        .or_else(|| config.manifest.toolchain.as_ref()?.target.clone())
+        .unwrap_or_else(default_target)
 }
 
 /// Detect the default target triple for the current platform.
@@ -1888,7 +1902,7 @@ pub(crate) fn enforce_signature_policy(
 /// Output the build plan as JSON without executing a build.
 pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let mut config = Config::load(&cwd)?;
 
     let src_dirs = config.src_dirs();
     let exclude = config.exclude_patterns();
@@ -1901,15 +1915,10 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
         });
     }
 
-    let target = target_override
-        .or_else(|| {
-            config
-                .manifest
-                .toolchain
-                .as_ref()
-                .and_then(|tc| tc.target.clone())
-        })
-        .unwrap_or_else(default_target);
+    if target_override.is_some() {
+        config.target = target_override;
+    }
+    let target = build_triple(&config);
 
     let build_dir = config.build_dir();
     // Resolve the configured backend so plan output reflects its BMI naming
@@ -1935,7 +1944,10 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
     if let Some(ref lockfile) = lockfile {
         let vendor_dir = config.root.join("vendor");
         let deps_dir = config.deps_dir();
-        let ordered = super::common::topo_sort_packages(&lockfile.packages);
+        // The packages this target uses, as `cmod build` picks them.
+        let ordered = super::common::packages_for_build(&config, lockfile, |pkg| {
+            super::common::ensure_dep_on_disk(pkg, &vendor_dir, &deps_dir, config.offline, shell)
+        })?;
 
         for pkg in &ordered {
             if pkg.source.as_deref() != Some("git") {

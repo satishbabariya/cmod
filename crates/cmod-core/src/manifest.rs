@@ -742,40 +742,59 @@ impl Manifest {
         Ok(())
     }
 
-    /// Get the effective set of dependencies for a given target triple.
+    /// Every dependency the manifest can name: `[dependencies]` and every
+    /// `[target.*.dependencies]` block, whatever they match.
     ///
-    /// Merges the base `[dependencies]` with any matching `[target.'cfg(...)'.dependencies]`.
-    ///
-    /// Optimized to avoid unnecessary cloning when there are no target-specific deps.
-    pub fn effective_dependencies(&self, target_triple: &str) -> BTreeMap<String, Dependency> {
-        // Fast path: if no target-specific deps, return a reference-based view
-        // or clone only once at the end
-        if self.target.is_empty() {
-            return self.dependencies.clone();
-        }
-
-        // Check if any target configs match before cloning
-        let matching_targets: Vec<_> = self
-            .target
-            .iter()
-            .filter(|(cfg_expr, _)| eval_cfg(cfg_expr, target_triple))
-            .collect();
-
-        if matching_targets.is_empty() {
-            // No matching targets, just return base deps
-            return self.dependencies.clone();
-        }
-
-        // Only clone if we actually need to merge
+    /// This is what the resolver locks (Cargo's rule), so `cmod.lock` does
+    /// not depend on `--target` or the host. A name declared more than once
+    /// keeps its first declaration: `[dependencies]` first, then the target
+    /// blocks in the order of their keys.
+    pub fn all_dependencies(&self) -> BTreeMap<String, Dependency> {
         let mut deps = self.dependencies.clone();
-
-        for (_, spec) in matching_targets {
+        for spec in self.target.values() {
             for (name, dep) in &spec.dependencies {
                 deps.entry(name.clone()).or_insert_with(|| dep.clone());
             }
         }
-
         deps
+    }
+
+    /// The dependencies a build in `ctx` uses: `[dependencies]` and the
+    /// `[target.*.dependencies]` blocks whose key matches `ctx`.
+    ///
+    /// Dependency blocks may only use platform keys (see
+    /// [`Manifest::check_target_keys`]), so [`CfgContext::platform`] of the
+    /// build's triple is enough. A key that cannot be evaluated does not
+    /// match. As in [`Manifest::all_dependencies`], the first declaration of
+    /// a name wins.
+    pub fn dependencies_for(&self, ctx: &CfgContext) -> BTreeMap<String, Dependency> {
+        let mut deps = self.dependencies.clone();
+        for (key, spec) in &self.target {
+            if spec.dependencies.is_empty() {
+                continue;
+            }
+            let matches = TargetSelector::parse(key)
+                .and_then(|sel| sel.eval(ctx))
+                .unwrap_or(false);
+            if !matches {
+                continue;
+            }
+            for (name, dep) in &spec.dependencies {
+                deps.entry(name.clone()).or_insert_with(|| dep.clone());
+            }
+        }
+        deps
+    }
+
+    /// Whether any `[target.*]` block declares dependencies.
+    pub fn has_target_dependencies(&self) -> bool {
+        self.target.values().any(|s| !s.dependencies.is_empty())
+    }
+
+    /// The dependencies a build for `target_triple` uses: shorthand for
+    /// [`Manifest::dependencies_for`] in [`CfgContext::platform`].
+    pub fn effective_dependencies(&self, target_triple: &str) -> BTreeMap<String, Dependency> {
+        self.dependencies_for(&CfgContext::platform(target_triple))
     }
 
     /// Resolve a dependency key to a Git URL.
@@ -2139,6 +2158,50 @@ apple-silicon = "^1.0""#,
 dep = "^1.0""#,
         ));
         assert!(msg.contains("did you mean `cfg(unix)`"), "{}", msg);
+    }
+
+    #[test]
+    fn test_all_dependencies_is_every_targets() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[dependencies]
+base = "^1.0"
+
+[target.'cfg(unix)'.dependencies]
+base = "^2.0"
+unixy = "^1.0"
+
+[target.'cfg(windows)'.dependencies]
+win = "^1.0"
+
+[target.'cfg(windows)'.build]"#,
+        ))
+        .unwrap();
+        assert!(manifest.has_target_dependencies());
+        let all = manifest.all_dependencies();
+        assert_eq!(
+            all.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["base", "unixy", "win"]
+        );
+        // `[dependencies]` comes first.
+        assert_eq!(all["base"].version_req(), Some("^1.0"));
+
+        let linux = manifest.dependencies_for(&CfgContext::platform("x86_64-unknown-linux-gnu"));
+        assert_eq!(
+            linux.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["base", "unixy"]
+        );
+        let windows = manifest.dependencies_for(&CfgContext::platform("x86_64-pc-windows-msvc"));
+        assert_eq!(
+            windows.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["base", "win"]
+        );
+
+        let plain = Manifest::from_str(&manifest_with(
+            "[dependencies]\nbase = \"^1.0\"\n\n[target.'cfg(unix)']",
+        ))
+        .unwrap();
+        assert!(!plain.has_target_dependencies());
+        assert_eq!(plain.all_dependencies(), plain.dependencies);
     }
 
     #[test]

@@ -720,35 +720,10 @@ fn test_backend(config: &Config) -> Result<Box<dyn CompilerBackend>, CmodError> 
             .and_then(|tc| tc.cxx_standard.clone())
             .unwrap_or_else(|| "20".to_string()),
         profile: config.profile,
-        target: Some(resolve_target_triple(config)),
+        target: Some(super::build::build_triple(config)),
         ..Default::default()
     };
     make_backend(compiler, &backend_cfg)
-}
-
-fn resolve_target_triple(config: &Config) -> String {
-    config
-        .target
-        .clone()
-        .or_else(|| {
-            config
-                .manifest
-                .toolchain
-                .as_ref()
-                .and_then(|tc| tc.target.clone())
-        })
-        .unwrap_or_else(|| {
-            let arch = std::env::consts::ARCH;
-            let os = std::env::consts::OS;
-            match (arch, os) {
-                ("x86_64", "linux") => "x86_64-unknown-linux-gnu".to_string(),
-                ("x86_64", "macos") => "x86_64-apple-darwin".to_string(),
-                ("aarch64", "linux") => "aarch64-unknown-linux-gnu".to_string(),
-                ("aarch64", "macos") => "arm64-apple-darwin".to_string(),
-                ("x86_64", "windows") => "x86_64-pc-windows-msvc".to_string(),
-                _ => format!("{}-unknown-{}", arch, os),
-            }
-        })
 }
 
 /// BMIs the build left in `pcm_dir` (files ending in `.<bmi_ext>`), as

@@ -137,7 +137,12 @@ impl<'a> PackageGraph<'a> {
 
         let mut deps = Vec::new();
         if let Some(ref config) = config {
-            for (name, dep) in &config.manifest.dependencies {
+            // The dependencies of the root's target, as `cmod build` picks
+            // them: `[dependencies]` and the matching target blocks.
+            let used = config
+                .manifest
+                .dependencies_for(&super::common::deps_cfg(self.root));
+            for (name, dep) in &used {
                 let dep_dir = match dep.path() {
                     Some(path) => Some(dir.join(path)),
                     None => self.admitted_checkout(name, shell),

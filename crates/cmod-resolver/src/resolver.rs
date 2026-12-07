@@ -92,7 +92,11 @@ impl Resolver {
     ///
     /// `requested_features` are explicitly enabled features (from --features).
     /// `no_default_features` disables the `[features] default = [...]` set.
-    /// `target_triple` filters target-specific dependencies (e.g., `x86_64-unknown-linux-gnu`).
+    ///
+    /// The lockfile covers `[dependencies]` and every
+    /// `[target.*.dependencies]` block, of this manifest and of every
+    /// dependency's, whatever they match: it is the same on every host and
+    /// for every `--target`. The build picks the packages its target needs.
     pub fn resolve_with_features(
         &mut self,
         manifest: &Manifest,
@@ -101,29 +105,6 @@ impl Resolver {
         offline: bool,
         requested_features: &[String],
         no_default_features: bool,
-    ) -> Result<Lockfile, CmodError> {
-        self.resolve_with_target(
-            manifest,
-            existing_lock,
-            locked,
-            offline,
-            requested_features,
-            no_default_features,
-            None,
-        )
-    }
-
-    /// Resolve all dependencies with feature flags and target-specific filtering.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resolve_with_target(
-        &mut self,
-        manifest: &Manifest,
-        existing_lock: Option<&Lockfile>,
-        locked: bool,
-        offline: bool,
-        requested_features: &[String],
-        no_default_features: bool,
-        target_triple: Option<&str>,
     ) -> Result<Lockfile, CmodError> {
         if locked {
             if let Some(lock) = existing_lock {
@@ -141,14 +122,13 @@ impl Resolver {
         let mut lockfile = Lockfile::new();
         let mut resolved = BTreeMap::new();
 
-        // Merge target-specific dependencies when a target triple is given
-        let effective_deps = match target_triple {
-            Some(triple) => manifest.effective_dependencies(triple),
-            None => manifest.dependencies.clone(),
-        };
+        // Lock every target's dependencies, not only the host's or
+        // `--target`'s (Cargo's rule): the lockfile must not depend on where
+        // or for what it was resolved.
+        let all_deps = manifest.all_dependencies();
 
         // Resolve each dependency, filtering optional deps that are not activated
-        for (name, dep) in &effective_deps {
+        for (name, dep) in &all_deps {
             if !should_include_dep(name, dep, &resolved_features) {
                 continue;
             }
@@ -167,13 +147,11 @@ impl Resolver {
         }
 
         // Resolve transitive features across the dependency tree
-        let target_str = target_triple.unwrap_or("x86_64-unknown-linux-gnu");
         let transitive = resolve_transitive_features(
             manifest,
             &dep_manifests,
             requested_features,
             no_default_features,
-            target_str,
         )?;
 
         // Surface feature conflicts as warnings (stored on lockfile metadata)
@@ -436,7 +414,8 @@ impl Resolver {
             // Check compat constraints of the dependency against our toolchain
             check_dep_compat(name, &dep_manifest, _manifest)?;
 
-            for (trans_name, trans_dep) in &dep_manifest.dependencies {
+            // Every target's dependencies, as for the root.
+            for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
                 transitive_deps.push(trans_name.clone());
                 // Recursively resolve transitive dependencies
                 self.resolve_dep(
@@ -501,7 +480,7 @@ impl Resolver {
                 None
             };
 
-            for (trans_name, trans_dep) in &dep_manifest.dependencies {
+            for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
                 transitive_deps.push(trans_name.clone());
                 self.resolve_dep(
                     trans_name,
@@ -532,9 +511,10 @@ impl Resolver {
 
     /// Validate that a lockfile satisfies the current manifest's constraints.
     fn validate_lockfile(&self, manifest: &Manifest, lockfile: &Lockfile) -> Result<(), CmodError> {
-        // Note: we validate base dependencies only; target-specific deps
-        // are validated at build time when the target is known.
-        for (name, dep) in &manifest.dependencies {
+        // The lockfile covers every target's dependencies, so a lockfile
+        // made on one host satisfies `--locked` for any target, and one that
+        // lacks another target's dependencies is outdated.
+        for (name, dep) in &manifest.all_dependencies() {
             let locked = lockfile
                 .find_package(name)
                 .ok_or(CmodError::LockfileOutdated)?;
@@ -1323,87 +1303,92 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_with_target_includes_target_deps() {
+    fn test_resolve_locks_every_targets_dependencies() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut resolver = Resolver::new(tmp.path().to_path_buf());
-        let mut manifest = minimal_manifest();
+        let dir = tmp.path();
+        // `win_dep`'s own manifest has a target block of its own.
+        std::fs::create_dir_all(dir.join("win_dep")).unwrap();
+        std::fs::write(
+            dir.join("win_dep/cmod.toml"),
+            format!(
+                "[package]\nname = \"win_dep\"\nversion = \"0.1.0\"\n\n\
+                 [target.'cfg(target_env = \"msvc\")'.dependencies]\n\
+                 msvc_only = {{ path = \"{}\" }}\n",
+                dir.join("msvc_only").display()
+            ),
+        )
+        .unwrap();
+        let manifest = Manifest::from_str(&format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\nbase_lib = {{ path = \"{base}\" }}\n\n\
+             [target.'cfg(target_os = \"linux\")'.dependencies]\n\
+             linux_only = {{ path = \"{linux}\" }}\n\n\
+             [target.'cfg(windows)'.dependencies]\n\
+             win_dep = {{ path = \"{win}\" }}\n\n\
+             [target.aarch64-apple-darwin.dependencies]\n\
+             mac_only = {{ path = \"{mac}\" }}\n",
+            base = dir.join("base").display(),
+            linux = dir.join("linux_only").display(),
+            win = dir.join("win_dep").display(),
+            mac = dir.join("mac_only").display(),
+        ))
+        .unwrap();
 
-        // Base dependency
-        manifest.dependencies.insert(
-            "base_lib".to_string(),
-            Dependency::Detailed(DetailedDependency {
-                version: Some("0.1.0".to_string()),
-                git: None,
-                branch: None,
-                rev: None,
-                tag: None,
-                path: Some(PathBuf::from("./base")),
-                features: vec![],
-                optional: false,
-                default_features: true,
-                workspace: false,
-            }),
-        );
-
-        // Linux-only dependency via target section
-        let mut linux_deps = BTreeMap::new();
-        linux_deps.insert(
-            "linux_only".to_string(),
-            Dependency::Detailed(DetailedDependency {
-                version: Some("0.1.0".to_string()),
-                git: None,
-                branch: None,
-                rev: None,
-                tag: None,
-                path: Some(PathBuf::from("./linux_only")),
-                features: vec![],
-                optional: false,
-                default_features: true,
-                workspace: false,
-            }),
-        );
-        manifest.target.insert(
-            "cfg(target_os = \"linux\")".to_string(),
-            cmod_core::manifest::TargetSpec {
-                dependencies: linux_deps,
-            },
-        );
-
-        // Resolve for linux — should include both deps
+        let mut resolver = Resolver::new(dir.join("deps"));
         let lock = resolver
-            .resolve_with_target(
-                &manifest,
-                None,
-                false,
-                false,
-                &[],
-                false,
-                Some("x86_64-unknown-linux-gnu"),
-            )
+            .resolve_with_features(&manifest, None, false, false, &[], false)
             .unwrap();
-        assert_eq!(lock.packages.len(), 2);
+        let names: Vec<&str> = lock.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["base_lib", "linux_only", "mac_only", "msvc_only", "win_dep"],
+            "every target block is locked, the dependencies' own included"
+        );
+        assert_eq!(
+            lock.find_package("win_dep").unwrap().deps,
+            vec!["msvc_only".to_string()]
+        );
 
-        // Resolve for macOS — should only include base
-        let lock_mac = resolver
-            .resolve_with_target(
-                &manifest,
-                None,
-                false,
-                false,
-                &[],
-                false,
-                Some("aarch64-apple-darwin"),
-            )
+        // The same lock again, whatever the host: nothing reads the target.
+        let again = Resolver::new(dir.join("deps"))
+            .resolve_with_features(&manifest, Some(&lock), false, false, &[], false)
             .unwrap();
-        assert_eq!(lock_mac.packages.len(), 1);
-        assert_eq!(lock_mac.packages[0].name, "base_lib");
+        assert_eq!(
+            toml::to_string(&again).unwrap(),
+            toml::to_string(&lock).unwrap()
+        );
 
-        // Resolve without target — should only include base (no target filtering)
-        let lock_none = resolver
-            .resolve_with_target(&manifest, None, false, false, &[], false, None)
+        // A lock made on any host passes `--locked`.
+        assert!(resolver
+            .resolve_with_features(&manifest, Some(&lock), true, false, &[], false)
+            .is_ok());
+        // One that lacks another target's dependency (as `cmod resolve
+        // --target` used to write) is outdated.
+        let mut filtered = lock.clone();
+        filtered.packages.retain(|p| p.name != "win_dep");
+        assert!(matches!(
+            resolver.resolve_with_features(&manifest, Some(&filtered), true, false, &[], false),
+            Err(CmodError::LockfileOutdated)
+        ));
+    }
+
+    /// Without `[target.*.dependencies]` the lock is what it always was.
+    #[test]
+    fn test_resolve_without_target_dependencies_is_unchanged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let manifest = Manifest::from_str(&format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\nbase_lib = {{ path = \"{}\" }}\n\n\
+             [target.'cfg(unix)']\n",
+            tmp.path().join("base").display()
+        ))
+        .unwrap();
+        assert!(!manifest.has_target_dependencies());
+        let lock = Resolver::new(tmp.path().join("deps"))
+            .resolve_with_features(&manifest, None, false, false, &[], false)
             .unwrap();
-        assert_eq!(lock_none.packages.len(), 1);
-        assert_eq!(lock_none.packages[0].name, "base_lib");
+        let names: Vec<&str> = lock.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["base_lib"]);
     }
 
     #[test]

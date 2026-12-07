@@ -231,6 +231,26 @@ A literal triple key matches when it names the same target as the build,
 after normalising both (`aarch64-apple-darwin` matches `arm64-apple-darwin`).
 It must look like a triple: two or more `-`-separated parts.
 
+### Target dependencies: locked for every target, built for one
+
+`cmod.lock` covers `[dependencies]` and every `[target.*.dependencies]`
+block, matching or not, of the package and of each dependency (ADR 0003,
+section 5; Cargo's rule). The lockfile is therefore the same on every host
+and with or without `--target`, and a lockfile made on one host satisfies
+`--locked` for any target. The lockfile format has no field for this.
+
+A build uses the packages its target needs: `[dependencies]` and the
+blocks whose key matches the build's triple (`--target`, else
+`[toolchain] target`, else the host), and the same for each dependency's
+own manifest, evaluated with that triple. Only those are fetched, built and
+linked; the others stay in the lockfile untouched. `cmod build`, `test`,
+`run`, `plan`, `compile-commands` and `emit-cmake` pick them the same way.
+Commands about the lockfile as a whole (`cmod vendor`, `sbom`, `deps`,
+`audit`, `verify`) cover every target's packages.
+
+A name declared in more than one place keeps its first declaration:
+`[dependencies]`, then the target blocks in the order of their keys.
+
 ## Validation Rules
 
 1. **Module name must match `[module].name`**: The `export module` declaration must match the configured module name

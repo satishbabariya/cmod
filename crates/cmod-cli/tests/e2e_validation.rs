@@ -3091,6 +3091,68 @@ fn test_e2e_resolve_with_path_dep() {
     assert!(lockfile.contains("pathlib"));
 }
 
+/// `cmod.lock` holds every target's dependencies, but the build fetches,
+/// builds and links only those of its own target: a matching
+/// `[target.*.dependencies]` block's path dependency is built and linked,
+/// a non-matching one's is not, even though its sources do not compile.
+/// The predicates hold on every host CI runs on.
+#[test]
+fn test_e2e_build_uses_only_its_targets_dependencies() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(
+        tmp.path(),
+        "tgt",
+        "\n[target.'cfg(any(unix, windows))'.dependencies]\n\
+         dep = { path = \"libs/dep\" }\n\n\
+         [target.'cfg(not(any(unix, windows)))'.dependencies]\n\
+         broken = { path = \"libs/broken\" }\n",
+    );
+    for (name, module, body) in [
+        ("dep", "local.dep", "export inline int f() { return 7; }\n"),
+        ("broken", "local.broken", "this is not C++;\n"),
+    ] {
+        let dir = tmp.path().join("libs").join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2023\"\n\n\
+                 [module]\nname = \"{module}\"\nroot = \"src/lib.cppm\"\n\n\
+                 [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+                 [build]\ntype = \"static-lib\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.cppm"),
+            format!("export module {module};\n\n{body}"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        tmp.path().join("src/main.cpp"),
+        "import local.dep;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", f()); }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(tmp.path().join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"broken\""), "{}", lock);
+    assert!(lock.contains("name = \"dep\""), "{}", lock);
+
+    assert_eq!(build_and_run(tmp.path(), "tgt", &["build"]), "7");
+    assert!(tmp.path().join("libs/dep/build").exists());
+    assert!(
+        !tmp.path().join("libs/broken/build").exists(),
+        "the other target's dependency was built"
+    );
+}
+
 // ─── Group 29: Rebuild Correctness ──────────────────────────────────────────
 //
 // Each of these failed on v0.1.0-alpha.6: the build succeeded and linked a
