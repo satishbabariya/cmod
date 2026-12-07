@@ -562,7 +562,7 @@ fn build_path_dependencies(
 /// Build vendored/resolved git dependencies and collect their artifacts.
 ///
 /// Iterates over the lockfile packages the build's target uses
-/// ([`super::common::packages_for_build`]) in topological order (so
+/// ([`super::common::BuildPackages::packages`]) in topological order (so
 /// transitive deps are built first), locates each git dependency on disk (in `vendor/` or
 /// `build/deps/`), builds it, and accumulates the resulting PCM, object files,
 /// and include directories. Each is evaluated in `consumer`'s context with
@@ -1700,7 +1700,7 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
         Err(CmodError::LockfileNotFound)
     } else {
         // Auto-resolve. The lockfile covers every target; the build picks
-        // the packages its own target needs (see `active_lock_packages`).
+        // the packages its own target needs (see `BuildPackages::packages`).
         shell.status("Resolving", "dependencies...");
         // Use vendor dir as deps dir if vendored deps exist
         let deps_dir = if is_vendored {

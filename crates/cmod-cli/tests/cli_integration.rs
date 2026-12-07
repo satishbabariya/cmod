@@ -1231,6 +1231,40 @@ fn test_build_with_features_does_not_fetch_other_targets_packages() {
     assert!(!stderr.contains("Fetching"), "{}", stderr);
 }
 
+/// `cmod run` builds with the global `--offline`, as `cmod build` does: a
+/// locked git package the build uses and that is not on disk is an error,
+/// not a fetch.
+#[test]
+fn test_run_offline_does_not_fetch() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let output = run_cmod(tmp.path(), &["init", "--name", "offrun", "--vcs", "none"]);
+    assert!(output.status.success(), "{:?}", output);
+    let manifest_path = tmp.path().join("cmod.toml");
+    let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+    manifest = manifest.replace(
+        "[dependencies]\n",
+        "[dependencies]\n\"github.com/acme/dep\" = \"^1\"\n",
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    fs::write(
+        tmp.path().join("cmod.lock"),
+        "version = 1\n\n[[package]]\nname = \"github.com/acme/dep\"\nversion = \"1.0.0\"\n\
+         source = \"git\"\nrepo = \"file:///nonexistent/cmod-test/dep\"\n\
+         commit = \"0123456789abcdef0123456789abcdef01234567\"\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--offline", "run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", stderr);
+    assert!(stderr.contains("--offline does not fetch"), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+}
+
 /// `cmod.lock` holds one package per name, so a dependency's manifest that
 /// declares a name differently in two target blocks is rejected, rather
 /// than locking one of them for both targets.
