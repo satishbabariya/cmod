@@ -1,0 +1,8 @@
+/* CRLF template: output keeps CRLF */
+#cmakedefine ON_PLAIN
+#cmakedefine OFF_PLAIN value
+#cmakedefine01 D01_ON
+#cmakedefine01 D01_OFF
+#define S "${STR_ABC}" @INT_TWO@
+
+/* the last line has no newline */
