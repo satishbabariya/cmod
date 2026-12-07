@@ -13,6 +13,10 @@ The commands around the build now do what they say. `cmod emit-cmake` writes a C
 
 Upgrading: workspace members are now named by their `[package] name`, so `-p crates/a` becomes `-p a`, and member build directories move (`build/debug/crates/a` → `build/debug/a`), so the first workspace build rebuilds those members. Two members sharing a package name are now an error. Run `cmod vendor` again to rewrite `vendor/` in the new layout. The first Clang build after upgrading may scan every source again. Manifest, lockfile and cache formats are unchanged.
 
+### Security
+
+- **rustls 0.23.46** — the TLS library behind cmod's HTTPS connections (remote cache, BMI distribution, distributed build workers) is updated from 0.23.37 (rustls-webpki 0.103.13 → 0.103.16) for three advisories: `Debug` formatting of a session could print TLS master secrets and resumption PSKs, an unauthenticated ServerHello could poison the key-exchange record later handshakes to that host reuse, and Brotli certificate decompression could allocate an attacker-chosen amount of memory.
+
 ### Fixed
 
 - **Every lockfile cmod writes verifies** — only `cmod resolve` recomputed the lockfile's integrity hash. `cmod remove` and `cmod add` kept the hash of the lockfile they loaded, so `cmod build --verify` rejected the lockfile they had just written ("integrity hash mismatch"). `cmod update` and a build's own resolve dropped the hash, which silently turned the check off. Saving a lockfile now always writes the hash of what it saves.
