@@ -259,6 +259,21 @@ blocks whose key matches the build's triple (`--target`, else
 own manifest, evaluated with that triple. Only those are fetched, built and
 linked; the others stay in the lockfile untouched. `cmod build`, `test`,
 `run`, `plan`, `compile-commands` and `emit-cmake` pick them the same way.
+
+A build picks them with one walk of its dependency graph, made once where
+the build sets up its context: from the package (or the workspace root and
+every member) it follows each manifest's dependencies for the build's
+triple, reading a path dependency's manifest from its directory and a git
+dependency's from its checkout, fetched only when the walk reaches it. A
+package whose manifest is not on disk keeps every dependency `cmod.lock`
+lists for it. The locked packages left out are those reachable, through
+`cmod.lock`, only from a non-matching block's dependencies; every other
+locked package stays. The features each dependency is built with (see
+[Target Build Blocks](#target-build-blocks-targetbuild)) are worked out
+over the packages of that walk, from the manifests it read, so a package
+only another target needs is never fetched for its manifest either. A path
+dependency's own `cmod.lock` is filtered by the same walk. `--dry-run`
+only looks at what is on disk, and `--offline` fails rather than fetch.
 Commands about the lockfile as a whole (`cmod vendor`, `sbom`, `deps`,
 `audit`, `verify`) cover every target's packages.
 
@@ -313,7 +328,8 @@ The context a block is evaluated in:
 |---|---|---|---|---|
 | `cmod build`, `test`, `run`, `compile-commands`, `plan`, `explain` | `--target`, `[toolchain] target`, or the host's | `--release` or debug | the root package's (ADR 0002) | the root's `--features` and `default` |
 | A dependency (git or path) or workspace member in that build | the build's | the build's | the build's | its own, worked out for this build: the `features` every declaration of it lists, those its consumers' active features enable through `dep/feature` entries, and its `default` unless every declaration sets `default_features = false`, on down the graph (a workspace member keeps its `default`: it is also built on its own). Never the root's `--features` as such, and never the `features` recorded in `cmod.lock` |
-| `cmod fmt`, `lint`, `check`, `tidy`, `status`, `verify`, `graph`, `emit-cmake`, the LSP | the host's | debug | `[toolchain] compiler`, or clang | `default` (a dependency's own, as in a build) |
+| `cmod status`, `verify`, `graph`, `emit-cmake`, the LSP | the host's | debug | `[toolchain] compiler`, or clang | `default` (a dependency's own, as in a build) |
+| `cmod fmt`, `lint`, `check`, `tidy` | every context at once: see below | | | |
 
 A feature counts as active with every feature it enables through
 `[features]`, transitively (`dep:` and `dep/feature` entries aside).
@@ -324,6 +340,36 @@ context and warns that the blocks are not translated to CMake conditions.
 The blocks enter no cache key themselves: what they select does, through
 the sources, flags and include directories every compile is already keyed
 on. A package without blocks keeps its keys.
+
+### Reading every platform's sources
+
+`cmod tidy`, `cmod fmt`, `cmod lint` and `cmod check` must see the files
+of every platform, not only the host's: `cmod tidy --apply` would
+otherwise remove a dependency that only another platform's sources use,
+and `fmt --check` would pass over that platform's files. They read every
+context at once, whatever their keys match:
+
+- **Directories:** the base `[build] sources` (or `src`), then every
+  block's `sources`, matching or not. `fmt` and `lint` also add `tests/`
+  and their own `include_dirs`, and keep their own `[format]` and `[lint]`
+  excludes. `tidy` also reads every block's `include_dirs` for the headers
+  the package includes.
+- **Files** (`tidy`, `check`): a file is read unless every place it could
+  be compiled from excludes it. A file under a directory that only blocks
+  name is read unless the base `exclude` or that block's own `exclude`
+  matches it; when several blocks name directories that hold it, it is
+  left out only if each of them excludes it. Any other file is read unless
+  the base `exclude` matches it. The `exclude` of a block without `sources`
+  never applies here: it only narrows what that block's context compiles,
+  and the file is compiled in another context.
+
+`cmod tidy` also counts a module or header a dependency provides on any
+platform. `cmod check` classifies every platform's files and matches their
+imports against every target's declared dependencies, but validates the
+module graph (cycles, one interface per module, partitions) of the host's
+default build: two platforms' files may each define the same module, which
+no single build sees. The LSP keeps the default context: it describes the
+build the editor's host would run.
 
 ## Validation Rules
 
