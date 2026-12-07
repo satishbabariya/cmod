@@ -1107,6 +1107,47 @@ fn test_plan_does_not_fetch_other_targets_packages() {
     assert!(!tmp.path().join("build/deps").exists());
 }
 
+/// `cmod.lock` holds one package per name, so a dependency's manifest that
+/// declares a name differently in two target blocks is rejected, rather
+/// than locking one of them for both targets.
+#[test]
+fn test_resolve_rejects_a_name_declared_differently_per_target() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "twice", "--vcs", "none"]);
+    for dir in ["libs/inner", "libs/v1", "libs/v2"] {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        let extra = if name == "inner" {
+            "[target.'cfg(unix)'.dependencies]\nlib = { path = \"../v1\" }\n\n\
+             [target.'cfg(windows)'.dependencies]\nlib = { path = \"../v2\" }\n"
+        } else {
+            ""
+        };
+        fs::write(
+            path.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{extra}"),
+        )
+        .unwrap();
+    }
+    append_target(
+        tmp.path(),
+        "[target.'cfg(any(unix, windows))'.dependencies]\ninner = { path = \"libs/inner\" }",
+    );
+
+    let output = run_cmod(tmp.path(), &["resolve"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", stderr);
+    assert!(
+        stderr.contains("dependency `lib` is declared differently in")
+            && stderr.contains("[target.'cfg(unix)'.dependencies]")
+            && stderr.contains("[target.'cfg(windows)'.dependencies]"),
+        "{}",
+        stderr
+    );
+    assert!(!tmp.path().join("cmod.lock").exists());
+}
+
 /// Append a `[target.*]` table to the manifest `cmod init` wrote.
 fn append_target(dir: &Path, table: &str) {
     let path = dir.join("cmod.toml");
