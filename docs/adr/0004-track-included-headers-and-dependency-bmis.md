@@ -1,6 +1,6 @@
 # ADR 0004: Track included headers and dependency BMIs as build inputs
 
-- Status: Proposed
+- Status: Accepted (implemented in v0.1.0-alpha.7; accepted 2026-12-08)
 - Date: 2026-10-01
 - Found by: PR #131 ("Found on the way: header changes do not rebuild, even with `--force`")
 
