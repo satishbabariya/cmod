@@ -3447,3 +3447,97 @@ fn test_llvm_abibreak_fixture_configures_each_profile() {
         );
     }
 }
+
+/// ADR 0006's `calc` and `mkinc` as path packages in `dir`: `calc`, a
+/// binary, has `mkinc` (a binary) as a build-dependency, and `step` as its
+/// only `[[generate]]` entry when given.
+fn calc_with_tool(dir: &Path, step: Option<&str>) -> std::path::PathBuf {
+    for (name, extra) in [
+        ("mkinc", String::new()),
+        (
+            "calc",
+            format!(
+                "\n[build-dependencies]\nmkinc = {{ path = \"../mkinc\" }}\n{}",
+                step.map(|s| format!("\n[[generate]]\n{s}\n"))
+                    .unwrap_or_default()
+            ),
+        ),
+    ] {
+        let pkg = dir.join(name);
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(
+            pkg.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[toolchain]\n\
+                 compiler = \"clang\"\ncxx_standard = \"20\"\n\n[build]\ntype = \"binary\"\n{extra}"
+            ),
+        )
+        .unwrap();
+        fs::write(pkg.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+    }
+    fs::write(dir.join("calc/ops.def"), "add\nsub\nmul\n").unwrap();
+    dir.join("calc")
+}
+
+/// ADR 0006, until tool steps run: a tool step is parsed and locked, and
+/// every command that would build, describe or export the graph fails up
+/// front, naming the package and the step, and builds nothing.
+#[test]
+fn test_tool_steps_fail_up_front_until_they_run() {
+    let tmp = TempDir::new().unwrap();
+    let calc = calc_with_tool(
+        tmp.path(),
+        Some(
+            "tool = \"mkinc\"\nargs = [\"{input}\", \"{output}\"]\ninputs = [\"ops.def\"]\n\
+             outputs = [\"calc/ops.inc\"]",
+        ),
+    );
+    for args in [
+        &["build"][..],
+        &["build", "--dry-run"],
+        &["plan"],
+        &["compile-commands"],
+        &["test"],
+        &["run"],
+        &["emit-cmake"],
+    ] {
+        let output = run_cmod(&calc, args);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} succeeded");
+        assert!(
+            err.contains("calc: [[generate]] step 1 (`calc/ops.inc`) runs the tool `mkinc`")
+                && err.contains("not supported by this version yet (ADR 0006)"),
+            "{args:?}: {err}"
+        );
+        assert!(!calc.join("build").exists(), "{args:?} built calc");
+        assert!(
+            !tmp.path().join("mkinc/build").exists(),
+            "{args:?} built mkinc"
+        );
+        assert!(!calc.join("CMakeLists.txt").exists(), "{args:?}");
+    }
+    // `cmod resolve` locks the tool.
+    let output = run_cmod(&calc, &["resolve"]);
+    assert!(output.status.success(), "{:?}", output);
+    let lock = fs::read_to_string(calc.join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"mkinc\""), "{lock}");
+}
+
+/// ADR 0006: `[build-dependencies]` without a tool step changes nothing a
+/// target build reads: `mkinc` is locked, and neither built nor linked
+/// into `calc` (two `main`s would not link).
+#[test]
+fn test_build_dependencies_without_steps_build_as_before() {
+    if !has_llvm_clang() {
+        eprintln!("skipping: LLVM clang not available");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let calc = calc_with_tool(tmp.path(), None);
+    let output = run_cmod_with_llvm(&calc, &["build", "--no-cache"]);
+    assert!(output.status.success(), "{:?}", output);
+    assert!(calc.join("build/debug").exists());
+    assert!(!tmp.path().join("mkinc/build").exists());
+    let lock = fs::read_to_string(calc.join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"mkinc\""), "{lock}");
+}

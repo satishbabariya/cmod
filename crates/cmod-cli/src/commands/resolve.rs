@@ -154,7 +154,11 @@ fn resolve_workspace(
 }
 
 /// The manifest `config`'s lockfile is resolved from: the package's own,
-/// or for a workspace a synthetic one with every member's dependencies.
+/// or for a workspace a synthetic one with every member's dependencies and
+/// build-dependencies (ADR 0006). A member's path build-dependency is
+/// relative to the member, so it is rebased onto the workspace root; the
+/// first declaration of a name wins, and the resolver checks the others
+/// name the same package when it resolves each member's manifest.
 pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError> {
     if !config.manifest.is_workspace() {
         return Ok(config.manifest.clone());
@@ -162,5 +166,23 @@ pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError
     let ws = WorkspaceManager::load(&config.root)?;
     let mut combined = config.manifest.clone();
     combined.dependencies = ws.all_dependencies()?;
+    for member in &ws.members {
+        let rel = member
+            .path
+            .strip_prefix(&config.root)
+            .unwrap_or(&member.path);
+        for (name, dep) in &member.manifest.build_dependencies {
+            let mut dep = dep.clone();
+            if let cmod_core::manifest::Dependency::Detailed(d) = &mut dep {
+                if let Some(path) = d.path.as_mut() {
+                    *path = rel.join(&*path);
+                }
+            }
+            combined
+                .build_dependencies
+                .entry(name.clone())
+                .or_insert(dep);
+        }
+    }
     Ok(combined)
 }

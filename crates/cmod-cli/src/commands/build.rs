@@ -2024,7 +2024,10 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
             )?;
         }
         Ok(lockfile)
-    } else if config.manifest.dependencies.is_empty() && config.manifest.target.is_empty() {
+    } else if config.manifest.dependencies.is_empty()
+        && config.manifest.target.is_empty()
+        && config.manifest.build_dependencies.is_empty()
+    {
         Ok(Lockfile::new())
     } else if config.locked {
         Err(CmodError::LockfileNotFound)
