@@ -383,7 +383,7 @@ cmod compile-commands
 
 ### `cmod plan`
 
-Output the build plan as JSON without executing it.
+Output the build plan as JSON without executing it: an array of build nodes or, when the package has `[[generate]]` tool steps, an object with the nodes in `nodes` and the steps in `generate` (each step's tool and its executable, arguments, inputs, installed outputs and staging directory).
 
 ```
 cmod plan

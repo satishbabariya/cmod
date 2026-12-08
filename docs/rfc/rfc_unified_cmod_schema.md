@@ -116,8 +116,8 @@ MYLIB_ENABLE_ASSERTIONS = true
 template = "include/mylib/config.h.in"  # Relative to the package root
 output = "mylib/config.h"               # Relative to the generated include directory
 
-# Or a step that runs a [build-dependencies] tool (ADR 0006); see
-# "Tool steps". Parsed and locked by this version, not run yet.
+# Or a step that runs a [build-dependencies] tool, built for the host
+# (ADR 0006); see "Tool steps". Run for local packages.
 [[generate]]
 tool = "llvm-tblgen"
 args = ["-gen-intrinsic-enums", "-I", "{root}/include/llvm/IR", "-I", "{root}/include",
@@ -664,19 +664,62 @@ entries, counted from 1, and its first output, with the offending value:
 ``[[generate]] step 2 (`calc/ops.inc`): tool `mkinc` is not a key of
 [build-dependencies]``.
 
-**This version parses and locks tool steps but does not run them.**
-`cmod build`, `test`, `run`, `plan`, `compile-commands`, `explain` and
-`build --dry-run` fail before building anything when a package of the
-build has one, naming the package and the step; `cmod emit-cmake` fails
-the same way. A local package (the root, a workspace member, or a path
-dependency reached only through them) with `[build-dependencies]` and no
-tool step builds as before. A fetched package, one reached through a git
-or vendored package whatever its own declaration, that declares
-`[build-dependencies]`, is one, or is in a tool's host closure stops the
-build before anything is built: running its code at build time will need
-the root's consent (`[security] build_tools`), which a later version adds.
-The error lists each such package with its repository, commit and why it
-runs at build time.
+**Running a step.** Per package, in the build's order: the tools its steps
+run are built for the host, its templates are rendered, its steps run,
+then its sources are scanned (`build`, `test`, `run`; `compile-commands`
+runs a step only when its tool is already built and up to date, and warns
+otherwise; the LSP server never runs one).
+
+- **Host build.** The tool's package and its host closure are built in
+  `release` with the root's compiler family, for the host triple (the
+  host compiler's default: Clang's `-print-target-triple`, GCC's
+  `-dumpmachine`, the `Host<arch>` directory of MSVC's `cl.exe`;
+  `HOST_TARGET` overrides it), with their own settings and their
+  host-side features, and nothing of the root's sysroot, target,
+  `--features` or PIC. A local package's host build goes to
+  `<package root>/build/host/<triple>-<compiler>/`; the tool is
+  `<that directory>/<package name>` (`.exe` on Windows). The hash of the
+  linked executable is recorded; a tool that no longer matches it is
+  relinked before a step runs it. Host compiles use the artifact cache
+  under keys with the host triple and `release`.
+- **The run.** `<tool> <args...>`, no shell, in an empty
+  `build/<profile>/gen/.steps/<n>/` holding `tmp/`; stdin is the null
+  device; output is captured (shown on failure and with `--verbose`); no
+  time limit. The environment is cleared to `PATH`; on Windows
+  `SystemRoot`, `windir`, `PATHEXT` and `COMSPEC`; `TMPDIR`, `TMP` and
+  `TEMP` (the staging `tmp/`); `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`,
+  `CMOD_HOST`, `CMOD_TARGET`, `CMOD_PROFILE`, `CMOD_COMPILER` and
+  `CMOD_PACKAGE`.
+- **Checks.** A non-zero exit fails the build with the tool, its
+  arguments and its stderr. Each declared output must exist as a regular
+  file; any other file left in staging but the depfile and `tmp/` is an
+  undeclared output; with `depfile = true` the depfile must exist, and the
+  files it names are inputs too. Each fails the build naming the step, and
+  installs nothing.
+- **Install.** Each output is compared with the installed one under
+  `build/<profile>/gen/include/` and written only when it differs, never
+  through a symbolic link. Outputs never enter the artifact cache.
+- **Incremental.** `.cmod-generate.json` keeps per step the tool's hash,
+  the arguments and environment (but `PATH`) with package roots and the
+  build directory as markers, declared inputs' and depfile inputs' hash
+  and mtime, and each output's hash. A step reruns when an output is
+  missing or edited, the tool, arguments or environment changed, an input
+  changed (mtime, then hash), the step is new, or with `--force`.
+- `build --dry-run` runs nothing and reports each step with its reason;
+  `cmod plan` lists the root's steps in a `generate` array (the plan is
+  then an object with `nodes` and `generate`); `cmod emit-cmake` fails
+  naming the step, as it cannot export one yet.
+
+**Local packages only, in this version.** Steps run for the root,
+workspace members and path dependencies reached only through them. A
+fetched package, one reached through a git or vendored package whatever
+its own declaration, that has a step, is a tool, or is in a tool's host
+closure stops the build before anything is built: running its code at
+build time will need the root's consent (`[security] build_tools`), which
+a later version adds. The error lists each such package with its
+repository, commit and why it runs at build time. A cross build
+(`--target` or `[toolchain] target` naming another platform than the
+host) with steps fails up front too; under MSVC that stays so.
 
 ## Validation Rules
 

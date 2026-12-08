@@ -34,6 +34,7 @@ cmod/
 │   │   │       ├── common.rs              # Shared helpers: dep clone, topo sort, artifact collection
 │   │   │       ├── build.rs               # cmod build + plan + lifecycle hooks
 │   │   │       ├── emit_cmake.rs          # cmod emit-cmake (CMake 3.28+ CXX_MODULES targets)
+│   │   │       ├── host.rs                # Build-time packages by origin, host builds of tools (ADR 0006)
 │   │   │       ├── migrate.rs             # cmod migrate (from CMake)
 │   │   │       ├── plugin.rs              # cmod plugin
 │   │   │       ├── plugin_sandbox.rs      # Plugin sandbox enforcement
@@ -68,7 +69,8 @@ cmod/
 │   │       ├── compiler.rs                # CompilerBackend trait + Clang/GCC/MSVC backends + factory
 │   │       ├── depfile.rs                 # Compiler-reported header deps (-MD depfiles, MSVC /sourceDependencies)
 │   │       ├── distributed.rs             # Remote worker pool for distributed builds
-│   │       ├── generate.rs                # [[generate]] step: render, write-if-changed, dry-run reasons
+│   │       ├── generate.rs                # [[generate]]: templates, tool steps (staging, record), write-if-changed
+│   │       ├── host.rs                    # Host triple, host directories, tool hash records (ADR 0006)
 │   │       ├── graph.rs                   # ModuleGraph DAG + topological/critical-path sort
 │   │       ├── incremental.rs             # BuildState + rebuild detection (sources, headers, dep BMIs)
 │   │       ├── plan.rs                    # BuildPlan IR + compile_commands generation
