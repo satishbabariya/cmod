@@ -1345,8 +1345,11 @@ impl HostBuilds {
             })
             .and_then(|p| p.checkout.as_deref())
             .map(canonical);
+        // The comparisons above use canonical paths, which are verbatim
+        // (`\\?\C:\...`) on Windows: compilers cannot open those, so the
+        // directory the tool is built in is given in the ordinary form.
         cmod_resolver::resolver::path_dependency_dir(checkout.as_deref(), &declarer_dir, key, path)
-            .map(Some)
+            .map(|dir| Some(plain(&dir)))
     }
 
     /// [`HostBuilds::build_tool`] for the package in `dir`.
@@ -1801,6 +1804,21 @@ fn not_on_disk(declarer: &Manifest, key: &str) -> CmodError {
 
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` without the verbatim prefix `canonicalize` gives on Windows
+/// (`\\?\C:\x` is `C:\x`, `\\?\UNC\server\share` is
+/// `\\server\share`), for paths handed to compilers and other tools,
+/// which do not all accept verbatim paths. Unchanged elsewhere.
+fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", rest));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2615,6 +2633,21 @@ mod tests {
                 "{at}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn plain_drops_the_verbatim_prefix() {
+        assert_eq!(plain(Path::new(r"\\?\C:\a\b")), Path::new(r"C:\a\b"));
+        assert_eq!(
+            plain(Path::new(r"\\?\UNC\srv\share\x")),
+            Path::new(r"\\srv\share\x")
+        );
+        assert_eq!(plain(Path::new("/tmp/a")), Path::new("/tmp/a"));
+        // A verbatim path that is not a drive path keeps its prefix.
+        assert_eq!(
+            plain(Path::new(r"\\?\Volume{x}\a")),
+            Path::new(r"\\?\Volume{x}\a")
+        );
     }
 
     /// A refused change puts back only checkouts cmod cloned: a repository
