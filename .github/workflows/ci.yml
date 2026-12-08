@@ -152,6 +152,14 @@ jobs:
             ./scripts/generator-cross-smoke.sh "$CMOD" x86_64-apple-darwin \
               arm64 x86_64 x86_64-apple-darwin
           fi
+      # ADR 0006, acceptance 8: the native export of calc builds with CMake
+      # 3.28+ and Ninja; a cross configure of calc-lib's export fails naming
+      # MKINC_EXECUTABLE, and builds an AArch64 object with it set.
+      - name: Generator steps, emit-cmake (ADR 0006)
+        if: runner.os == 'Linux'
+        run: |
+          command -v ninja || { sudo apt-get update && sudo apt-get install -y ninja-build; }
+          ./scripts/generator-cmake-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" clang++
 
   msrv:
     name: MSRV (1.80)
