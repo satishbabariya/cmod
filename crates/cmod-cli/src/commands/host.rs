@@ -1396,6 +1396,219 @@ impl HostBuilds {
     }
 }
 
+/// What a new resolution changes in the code a build runs at build time
+/// (ADR 0006 section 9), from `old` (the lock before) to `new`, for the
+/// build of `config` on any target, each as a line for the user: a fetched
+/// build-time package (one that runs tools, a tool, or in a tool's host
+/// closure, in `new`) whose repository's locked commit or URL changed,
+/// with the old and new commits, and a fetched package that joins the host
+/// closure of a tool `old` already locked. A package that is new to the
+/// lock, or newly runs at build time without a change of commit, is not
+/// listed: the root's `build_tools` line is consent for the first lock of
+/// a repository. Only the locks and local manifests are read.
+pub fn build_tool_changes(
+    config: &Config,
+    old: &Lockfile,
+    new: &Lockfile,
+) -> Result<Vec<String>, CmodError> {
+    let roots = super::common::build_roots(config)?;
+    let none = BuildPackages::default();
+    let before = build_time_packages(&roots, &none, Some(old), None)?;
+    let after = build_time_packages(&roots, &none, Some(new), None)?;
+    let short = |c: &str| c[..12.min(c.len())].to_string();
+    let mut changes = Vec::new();
+
+    // Changed commits, once per repository's locked package.
+    let mut seen = BTreeSet::new();
+    for p in &after {
+        let Origin::Fetched {
+            repo,
+            commit: Some(commit),
+            via,
+        } = &p.origin
+        else {
+            continue;
+        };
+        if !seen.insert(via.clone()) {
+            continue;
+        }
+        let Some(was) = old.find_package(via) else {
+            continue;
+        };
+        let (Some(old_commit), Some(old_repo)) = (&was.commit, &was.repo) else {
+            continue;
+        };
+        if old_commit != commit || old_repo != repo {
+            let moved = if old_repo != repo {
+                format!(" (from {})", old_repo)
+            } else {
+                String::new()
+            };
+            changes.push(format!(
+                "{} ({}{}): {} -> {}",
+                via,
+                repo,
+                moved,
+                short(old_commit),
+                short(commit)
+            ));
+        }
+    }
+
+    // Packages new to the host closure of a tool the old lock had.
+    let old_tools: BTreeSet<&str> = before
+        .iter()
+        .filter(|p| p.roles.iter().any(|r| matches!(r, Role::Tool { .. })))
+        .map(|p| p.name.as_str())
+        .collect();
+    for p in &after {
+        let Origin::Fetched { repo, commit, .. } = &p.origin else {
+            continue;
+        };
+        for role in &p.roles {
+            let Role::InClosureOf { tool } = role else {
+                continue;
+            };
+            let was_there = before
+                .iter()
+                .any(|q| q.name == p.name && q.roles.contains(role));
+            if old_tools.contains(tool.as_str()) && !was_there {
+                changes.push(format!(
+                    "{} ({} at {}) joins the host closure of the tool {}",
+                    p.name,
+                    repo,
+                    commit.as_deref().map(short).unwrap_or_default(),
+                    tool
+                ));
+            }
+        }
+    }
+    Ok(changes)
+}
+
+/// Before a command writes the lock `new` over `old` (`cmod resolve`,
+/// `update`, `add`): fail when it changes what runs at build time
+/// ([`build_tool_changes`]) unless `allow` (`--allow-build-tools`), listing
+/// the changes; with `allow`, name them. Without an old lock nothing is
+/// checked: the root's `build_tools` line is consent for the first lock.
+pub fn check_build_tool_changes(
+    config: &Config,
+    old: Option<&Lockfile>,
+    new: &Lockfile,
+    allow: bool,
+    shell: &Shell,
+) -> Result<(), CmodError> {
+    let Some(old) = old else {
+        return Ok(());
+    };
+    let changes = build_tool_changes(config, old, new)?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    if allow {
+        for change in &changes {
+            shell.status("Allowing", format!("build-time change: {}", change));
+        }
+        return Ok(());
+    }
+    Err(CmodError::SecurityViolation {
+        reason: format!(
+            "this resolution changes code that runs at build time (ADR 0006), which needs new \
+             consent:\n{}\n\
+             review the changes, then run again with --allow-build-tools; cmod.lock is \
+             unchanged",
+            changes
+                .iter()
+                .map(|c| format!("  {}", c))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    })
+}
+
+/// The packages that run at build time in a build of `config` with
+/// `lockfile`, on any target, as `cmod audit` reports them: read where
+/// they already are on disk (checkouts and vendored copies, the fetched
+/// tools' included), fetching nothing.
+pub fn on_disk_build_time(
+    config: &Config,
+    lockfile: &Lockfile,
+) -> Result<Vec<BuildTimePackage>, CmodError> {
+    let cfg = super::build::build_cfg_context(config, &[], false);
+    let mut packages = BuildPackages::on_disk(config, &cfg, Some(lockfile))?;
+    if !packages.has_build_dependencies(Some(lockfile)) {
+        return Ok(Vec::new());
+    }
+    let roots = super::common::build_roots(config)?;
+    let found = build_time_packages(&roots, &packages, Some(lockfile), None)?;
+    let vendor_dir = config.root.join("vendor");
+    let deps_dir = config.deps_dir();
+    packages.add_checkouts(checkouts_to_find(&found, Some(lockfile)), |pkg| {
+        Ok(super::common::locked_checkout_on_disk(
+            pkg,
+            &vendor_dir,
+            &deps_dir,
+        ))
+    })?;
+    build_time_packages(&roots, &packages, Some(lockfile), None)
+}
+
+/// For `cmod audit` (ADR 0006 section 9): each fetched package that runs
+/// code at build time ([`on_disk_build_time`]), with its roles, URL,
+/// commit, steps and, for a tool, its host closure, and whether the root's
+/// `[security] build_tools` lists it ([`consented`], the build's own
+/// decision); then each entry of that list that matches no such package.
+/// Returns the number of unlisted packages and unmatched entries; both are
+/// warnings, as the build itself refuses an unlisted package.
+pub fn audit_build_time(
+    config: &Config,
+    lockfile: &Lockfile,
+    shell: &Shell,
+) -> Result<usize, CmodError> {
+    let policy = BuildToolsPolicy::from_manifest(config.manifest.security.as_ref())?;
+    let found = on_disk_build_time(config, lockfile)?;
+    let fetched: Vec<&BuildTimePackage> = found
+        .iter()
+        .filter(|p| matches!(p.origin, Origin::Fetched { .. }))
+        .collect();
+    let mut warnings = 0;
+    if !fetched.is_empty() {
+        shell.status(
+            "Build-time",
+            format!(
+                "{} fetched package(s) run code at build time (ADR 0006)",
+                fetched.len()
+            ),
+        );
+    }
+    for p in &fetched {
+        if consented(p, &policy, Some(lockfile)) {
+            shell.status("Listed", describe_package(p, &found));
+        } else {
+            warnings += 1;
+            shell.warn(format!(
+                "not listed in [security] build_tools: {}",
+                describe_package(p, &found)
+            ));
+        }
+    }
+    let repos: Vec<&str> = fetched
+        .iter()
+        .filter_map(|p| match &p.origin {
+            Origin::Fetched { repo, .. } => Some(repo.as_str()),
+            Origin::Local { .. } => None,
+        })
+        .collect();
+    for entry in policy.unmatched(&repos) {
+        warnings += 1;
+        shell.warn(format!(
+            "[security] build_tools entry '{}' matches no package that runs at build time",
+            entry
+        ));
+    }
+    Ok(warnings)
+}
+
 /// The host triple for tools built with `compiler`: `HOST_TARGET`, or
 /// what the compiler (`CXX`, or the family's driver on `PATH`) says.
 fn host_triple(compiler: &Compiler) -> Result<String, String> {
@@ -1871,6 +2084,105 @@ mod tests {
         other.upsert_package(g);
         assert!(check_consent(&found, &policy, Some(&other)).is_err());
         assert!(check_consent(&found, &policy, None).is_err());
+    }
+
+    /// `locked` at another commit.
+    fn at(mut pkg: LockedPackage, commit: &str) -> LockedPackage {
+        pkg.commit = Some(commit.to_string());
+        pkg
+    }
+
+    /// ADR 0006 section 9: a resolution that moves a fetched build-time
+    /// package to another commit, or adds a package to a locked tool's
+    /// host closure, is a change that needs `--allow-build-tools`; a target
+    /// package's new commit, a first lock, and a package that newly runs
+    /// at build time without a change of commit are not.
+    #[test]
+    fn build_tool_changes_are_new_commits_and_new_closure_members() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write(
+            &t.join("app"),
+            "app",
+            "[dependencies]\ncalc = \"^1\"\nlib = \"^1\"\n",
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        let calc = locked("calc", "https://github.com/acme/calc", &[], &["mkinc"]);
+        let mkinc = locked("mkinc", "https://github.com/acme/mkinc", &[], &[]);
+        let lib = locked("lib", "https://github.com/acme/lib", &[], &[]);
+        let old = lock_of(vec![calc.clone(), mkinc.clone(), lib.clone()]);
+        let other = "fedcba9876543210fedcba9876543210fedcba98";
+
+        // Nothing changed, or only a package the target links.
+        assert!(build_tool_changes(&config, &old, &old).unwrap().is_empty());
+        let new = lock_of(vec![calc.clone(), mkinc.clone(), at(lib.clone(), other)]);
+        assert!(build_tool_changes(&config, &old, &new).unwrap().is_empty());
+
+        // The tool at a new commit, and the package running it.
+        let new = lock_of(vec![
+            at(calc.clone(), other),
+            at(mkinc.clone(), other),
+            lib.clone(),
+        ]);
+        assert_eq!(
+            build_tool_changes(&config, &old, &new).unwrap(),
+            [
+                "calc (https://github.com/acme/calc): 0123456789ab -> fedcba987654",
+                "mkinc (https://github.com/acme/mkinc): 0123456789ab -> fedcba987654",
+            ]
+        );
+        // From another repository.
+        let mut moved = mkinc.clone();
+        moved.repo = Some("https://github.com/evil/mkinc".into());
+        let new = lock_of(vec![calc.clone(), moved, lib.clone()]);
+        assert_eq!(
+            build_tool_changes(&config, &old, &new).unwrap(),
+            [
+                "mkinc (https://github.com/evil/mkinc (from https://github.com/acme/mkinc)): \
+              0123456789ab -> 0123456789ab"
+            ]
+        );
+
+        // A package new to the locked tool's host closure.
+        let support = locked("support", "https://github.com/acme/support", &[], &[]);
+        let new = lock_of(vec![
+            calc.clone(),
+            locked("mkinc", "https://github.com/acme/mkinc", &["support"], &[]),
+            support,
+            lib.clone(),
+        ]);
+        assert_eq!(
+            build_tool_changes(&config, &old, &new).unwrap(),
+            [
+                "support (https://github.com/acme/support at 0123456789ab) joins the host \
+              closure of the tool mkinc"
+            ]
+        );
+
+        // `lib` newly runs a tool (at the same commit), a tool new to the
+        // lock: the build_tools line is their consent.
+        let gen = locked("gen", "https://github.com/acme/gen", &[], &[]);
+        let new = lock_of(vec![
+            calc.clone(),
+            mkinc.clone(),
+            locked("lib", "https://github.com/acme/lib", &[], &["gen"]),
+            gen,
+        ]);
+        assert!(build_tool_changes(&config, &old, &new).unwrap().is_empty());
+
+        // The check: no old lock, nothing to check; a change fails (exit 3)
+        // unless allowed.
+        let new = lock_of(vec![calc.clone(), at(mkinc.clone(), other), lib.clone()]);
+        check_build_tool_changes(&config, None, &new, false, &quiet()).unwrap();
+        let err = check_build_tool_changes(&config, Some(&old), &new, false, &quiet()).unwrap_err();
+        assert!(matches!(err, CmodError::SecurityViolation { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("mkinc (https://github.com/acme/mkinc): 0123456789ab -> fedcba987654")
+                && err.contains("--allow-build-tools"),
+            "{err}"
+        );
+        check_build_tool_changes(&config, Some(&old), &new, true, &quiet()).unwrap();
     }
 
     /// ADR 0006 section 9: moving the step and the tool into a path

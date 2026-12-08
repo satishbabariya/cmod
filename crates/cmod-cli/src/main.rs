@@ -105,6 +105,11 @@ enum Commands {
         /// Features to enable
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
+
+        /// Write the lock even when it changes code that runs at build time
+        /// (a new commit of a fetched tool, or of a package that runs one)
+        #[arg(long)]
+        allow_build_tools: bool,
     },
 
     /// Remove a dependency
@@ -114,7 +119,12 @@ enum Commands {
     },
 
     /// Resolve dependencies and generate/update the lockfile
-    Resolve,
+    Resolve {
+        /// Write the lock even when it changes code that runs at build time
+        /// (a new commit of a fetched tool, or of a package that runs one)
+        #[arg(long)]
+        allow_build_tools: bool,
+    },
 
     /// Build the current module or workspace
     Build {
@@ -210,6 +220,11 @@ enum Commands {
         /// Only allow patch-level updates (e.g., 1.2.3 → 1.2.4)
         #[arg(long)]
         patch: bool,
+
+        /// Write the lock even when it changes code that runs at build time
+        /// (a new commit of a fetched tool, or of a package that runs one)
+        #[arg(long)]
+        allow_build_tools: bool,
     },
 
     /// Inspect the dependency graph
@@ -542,6 +557,7 @@ fn main() {
             rev,
             path,
             features,
+            allow_build_tools,
         } => commands::add::run(
             dep,
             git,
@@ -549,18 +565,20 @@ fn main() {
             rev,
             path,
             features,
+            allow_build_tools,
             cli.locked,
             cli.offline,
             &shell,
         ),
         Commands::Remove { name } => commands::remove::run(name, &shell),
-        Commands::Resolve => commands::resolve::run(
+        Commands::Resolve { allow_build_tools } => commands::resolve::run(
             cli.locked,
             cli.offline,
             &shell,
             &cli.features,
             cli.no_default_features,
             cli.untrusted,
+            allow_build_tools,
         ),
         Commands::Build {
             release,
@@ -630,7 +648,11 @@ fn main() {
             sanitize,
             format,
         ),
-        Commands::Update { name, patch } => commands::update::run(name, patch, &shell),
+        Commands::Update {
+            name,
+            patch,
+            allow_build_tools,
+        } => commands::update::run(name, patch, allow_build_tools, &shell),
         Commands::Deps {
             tree,
             why,
