@@ -2528,6 +2528,87 @@ mod tests {
         assert_ne!(a.flags_hash(), b.flags_hash());
     }
 
+    /// ADR 0005, acceptance 7: assembly support leaves the keys of C and C++
+    /// units as they were. The fingerprint, the flags hash and the base
+    /// cache key of a C unit and a C++ unit, in a package with feature
+    /// defines, include directories and user flags, are pinned to the
+    /// values cmod computed before it (main at 84b6092). No path enters
+    /// them, and the compiler does not exist, so its version is empty on
+    /// every host.
+    #[test]
+    fn test_unit_keys_are_pinned() {
+        let tmp = TempDir::new().unwrap();
+        let config = crate::compiler::BackendConfig {
+            cxx_standard: "20".to_string(),
+            profile: cmod_core::types::Profile::Debug,
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+            extra_flags: [
+                "-DCMOD_FEATURE_FAST=1",
+                "-Ibuild/debug/gen/include",
+                "-Iinclude",
+                "-Ithird_party/include",
+                "-DUSER_DEFINE=2",
+                "-Wall",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut backend = crate::compiler::ClangBackend::from_config(&config);
+        backend.clang_path = PathBuf::from("/nonexistent/clang++");
+        backend.scan_deps_path = PathBuf::from("/nonexistent/clang-scan-deps");
+        let fingerprint = CompilerBackend::fingerprint(&backend);
+        let runner = BuildRunner::new(Box::new(backend), None);
+        assert_eq!(
+            fingerprint,
+            "clang|std=20|stdlib=|target=x86_64-unknown-linux-gnu|sysroot=|profile=Debug|\
+             lto=false:Thin|opt=None|flags=-DCMOD_FEATURE_FAST=1 -Ibuild/debug/gen/include \
+             -Iinclude -Ithird_party/include -DUSER_DEFINE=2 -Wall"
+        );
+        assert_eq!(
+            runner.flags_hash(),
+            "e9a190951968e90c0f561f3f79e2a7dfb232399fa09e6fb399426eb4db710615"
+        );
+
+        let plan = BuildPlan {
+            target: "x86_64-unknown-linux-gnu".to_string(),
+            profile: cmod_core::types::Profile::Debug,
+            build_type: BuildType::StaticLib,
+            nodes: Vec::new(),
+            build_dir: tmp.path().join("build"),
+        };
+        let unit = |file: &str, content: &str, module: &str| {
+            let source = tmp.path().join(file);
+            fs::write(&source, content).unwrap();
+            BuildNode {
+                id: format!("object:{module}:{file}"),
+                kind: NodeKind::Object,
+                module_name: Some(module.to_string()),
+                source: Some(source),
+                dependencies: Vec::new(),
+                outputs: vec![tmp.path().join(format!("{file}.o"))],
+                external_imports: Vec::new(),
+            }
+        };
+        let c = unit("unit.c", "int c_unit(void) { return 1; }\n", "unit");
+        let cxx = unit("unit.cpp", "int cxx_unit() { return 2; }\n", "unit");
+        let key = |node: &BuildNode| {
+            runner
+                .compute_cache_key(node, &plan, &["0123abcd".to_string()])
+                .unwrap()
+                .1
+                .to_string()
+        };
+        assert_eq!(
+            key(&c),
+            "2714b84776c984b1de8d07674c42f1497c3c8c08634a07851ffd544c2c9421a8"
+        );
+        assert_eq!(
+            key(&cxx),
+            "ea5d715fb446e3c243077b2bb6ded9ae1a0844e97bde4e7e9b24816e5f68a6b9"
+        );
+    }
+
     #[test]
     fn test_effective_jobs_auto() {
         let backend = crate::compiler::ClangBackend::new("20", cmod_core::types::Profile::Debug);

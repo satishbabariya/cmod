@@ -1399,16 +1399,11 @@ impl<'a> SourceScan<'a> {
         let scan = self
             .backend
             .scan_command(source, std::path::Path::new("scan.d"), as_module)?;
-        let mut inputs = scan.command.get_program().to_string_lossy().into_owned();
-        for arg in scan.command.get_args() {
-            inputs.push('\0');
-            inputs.push_str(&arg.to_string_lossy());
-        }
-        inputs.push('\0');
-        inputs.push_str(&self.compiler_version);
-        inputs.push('\0');
-        inputs.push_str(&cmod_cache::key::hash_file(source).ok()?);
-        Some(cmod_cache::key::hash_bytes(inputs.as_bytes()))
+        Some(scan_key(
+            &scan.command,
+            &self.compiler_version,
+            &cmod_cache::key::hash_file(source).ok()?,
+        ))
     }
 
     /// Scan `source`, writing its depfile to `depfile`. Returns the imports
@@ -1462,6 +1457,21 @@ impl<'a> SourceScan<'a> {
         });
         Ok((imports, headers))
     }
+}
+
+/// The key of a scan result ([`SourceScan`]): the scan's command line, the
+/// compiler's version and the content hash of the source.
+fn scan_key(command: &std::process::Command, compiler_version: &str, source_hash: &str) -> String {
+    let mut inputs = command.get_program().to_string_lossy().into_owned();
+    for arg in command.get_args() {
+        inputs.push('\0');
+        inputs.push_str(&arg.to_string_lossy());
+    }
+    inputs.push('\0');
+    inputs.push_str(compiler_version);
+    inputs.push('\0');
+    inputs.push_str(source_hash);
+    cmod_cache::key::hash_bytes(inputs.as_bytes())
 }
 
 fn epoch_millis() -> u64 {
@@ -2318,6 +2328,56 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use tempfile::TempDir;
+
+    /// ADR 0005, acceptance 7: the scan keys of a C unit and a C++ unit, in
+    /// a package with feature defines, include directories and user flags,
+    /// are pinned to the values cmod computed before assembly support (main
+    /// at 84b6092). The paths are relative literals and the compiler does
+    /// not exist, so the key is the same on every host.
+    #[test]
+    fn test_scan_keys_are_pinned() {
+        let config = BackendConfig {
+            cxx_standard: "20".to_string(),
+            profile: Profile::Debug,
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+            extra_flags: [
+                "-DCMOD_FEATURE_FAST=1",
+                "-Ibuild/debug/gen/include",
+                "-Iinclude",
+                "-Ithird_party/include",
+                "-DUSER_DEFINE=2",
+                "-Wall",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut backend = cmod_build::compiler::ClangBackend::from_config(&config);
+        backend.clang_path = std::path::PathBuf::from("/nonexistent/clang++");
+        backend.scan_deps_path = std::path::PathBuf::from("/nonexistent/clang-scan-deps");
+        let key = |source: &str, content: &str| {
+            let scan = cmod_build::compiler::CompilerBackend::scan_command(
+                &backend,
+                std::path::Path::new(source),
+                std::path::Path::new("scan.d"),
+                false,
+            )
+            .unwrap();
+            scan_key(
+                &scan.command,
+                "",
+                &cmod_cache::key::hash_bytes(content.as_bytes()),
+            )
+        };
+        assert_eq!(
+            key("src/unit.c", "int c_unit(void) { return 1; }\n"),
+            "109b2f85297b73b4ce188a3b51c9a1b5f93892a41d773590502c09a20e131ed5"
+        );
+        assert_eq!(
+            key("src/unit.cpp", "int cxx_unit() { return 2; }\n"),
+            "14ef45b3add7d71db46f753a3095fee8edfc95ea1e79331aeed0af48821f93f1"
+        );
+    }
 
     #[test]
     fn test_extract_imports_module() {
