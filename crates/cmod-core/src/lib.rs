@@ -1,3 +1,4 @@
+pub mod cfg;
 pub mod config;
 pub mod configure;
 pub mod error;

@@ -83,11 +83,11 @@ fn package_commands(
 
     // Dependencies as the build sees them (without building them): path
     // dependencies, and git dependencies when there is a lockfile.
-    let mut dep_artifacts = super::common::collect_path_dep_artifacts(config, bmi_ext);
+    let mut dep_artifacts = super::common::collect_path_dep_artifacts(config, bmi_ext)?;
     if let Ok(lockfile) = cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
         dep_artifacts.merge(&super::common::collect_dep_artifacts(
             config, &lockfile, bmi_ext,
-        ));
+        )?);
     }
     add_module_files(&mut backend_cfg, &compiler_kind, &dep_artifacts.pcms);
     for inc_dir in &dep_artifacts.include_dirs {
@@ -122,7 +122,7 @@ fn workspace_commands(config: &Config) -> Result<Vec<CompileCommand>, CmodError>
     let (root_cfg, root_compiler, _) = setup_compiler(config, &[]);
     let bmi_ext = make_backend(root_compiler, &root_cfg)?.bmi_extension();
     let git_deps = match cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
-        Ok(lockfile) => super::common::collect_dep_artifacts(config, &lockfile, bmi_ext),
+        Ok(lockfile) => super::common::collect_dep_artifacts(config, &lockfile, bmi_ext)?,
         Err(_) => Default::default(),
     };
 

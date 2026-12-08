@@ -10,7 +10,23 @@ use cmod_build::runner;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, Lockfile};
+use cmod_core::manifest::Manifest;
+use cmod_core::shell::Shell;
 use cmod_core::types::sanitize_package_name_for_path;
+
+/// Print a manifest's notes about `[target.*]` keys that still work but
+/// should change, such as the deprecated `target_os = "darwin"`.
+pub fn warn_cfg(shell: &Shell, manifest: &Manifest, manifest_path: &Path) {
+    let warnings = manifest.cfg_warnings();
+    if warnings.is_empty() {
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let shown = manifest_path.strip_prefix(&cwd).unwrap_or(manifest_path);
+    for w in warnings {
+        shell.warn(format!("{}: {}", shown.display(), w));
+    }
+}
 
 /// Collected artifacts from a built dependency.
 #[derive(Debug, Default, Clone)]
@@ -451,7 +467,13 @@ pub fn detect_include_dirs(dep_dir: &Path, config: &Config) -> Vec<PathBuf> {
 /// Walks `[dependencies]` entries with `path = "..."`, loads their config,
 /// and collects BMIs, static archives, and include dirs. Dependencies are built
 /// with the root's compiler, so `bmi_ext` is the root backend's extension.
-pub fn collect_path_dep_artifacts(config: &Config, bmi_ext: &str) -> DepArtifacts {
+///
+/// A dependency without a `cmod.toml` is skipped; one whose `cmod.toml` does
+/// not load is an error, so its artifacts are never dropped silently.
+pub fn collect_path_dep_artifacts(
+    config: &Config,
+    bmi_ext: &str,
+) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
 
     for dep in config.manifest.dependencies.values() {
@@ -464,13 +486,8 @@ pub fn collect_path_dep_artifacts(config: &Config, bmi_ext: &str) -> DepArtifact
             continue;
         }
 
-        let dep_config = match Config::load(&dep_path) {
-            Ok(mut c) => {
-                c.profile = config.profile;
-                c
-            }
-            Err(_) => continue,
-        };
+        let mut dep_config = Config::load(&dep_path)?;
+        dep_config.profile = config.profile;
 
         // Include directories
         let inc_dirs = detect_include_dirs(&dep_path, &dep_config);
@@ -491,7 +508,7 @@ pub fn collect_path_dep_artifacts(config: &Config, bmi_ext: &str) -> DepArtifact
         result.objs.extend(linkable_artifacts(&dep_build_dir));
     }
 
-    result
+    Ok(result)
 }
 
 /// Collect already-built artifacts (PCMs, objects, include dirs) for all lockfile
@@ -501,8 +518,13 @@ pub fn collect_path_dep_artifacts(config: &Config, bmi_ext: &str) -> DepArtifact
 /// reference dependency artifacts without building them.
 ///
 /// `bmi_ext` is the root backend's BMI extension, as for
-/// [`collect_path_dep_artifacts`].
-pub fn collect_dep_artifacts(config: &Config, lockfile: &Lockfile, bmi_ext: &str) -> DepArtifacts {
+/// [`collect_path_dep_artifacts`]. As there, a dependency whose `cmod.toml`
+/// does not load is an error.
+pub fn collect_dep_artifacts(
+    config: &Config,
+    lockfile: &Lockfile,
+    bmi_ext: &str,
+) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
 
     let vendor_dir = config.root.join("vendor");
@@ -520,13 +542,8 @@ pub fn collect_dep_artifacts(config: &Config, lockfile: &Lockfile, bmi_ext: &str
         };
 
         // Load dep config to determine build dir and include dirs
-        let dep_config = match Config::load(&dep_dir) {
-            Ok(mut c) => {
-                c.profile = config.profile;
-                c
-            }
-            Err(_) => continue,
-        };
+        let mut dep_config = Config::load(&dep_dir)?;
+        dep_config.profile = config.profile;
 
         // Collect include directories
         let inc_dirs = detect_include_dirs(&dep_dir, &dep_config);
@@ -547,7 +564,7 @@ pub fn collect_dep_artifacts(config: &Config, lockfile: &Lockfile, bmi_ext: &str
         result.objs.extend(linkable_artifacts(&dep_build_dir));
     }
 
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -781,7 +798,7 @@ mod tests {
     #[test]
     fn path_dep_bmis_use_the_backend_extension() {
         let (tmp, config) = root_with_built_path_dep("gcm");
-        let artifacts = collect_path_dep_artifacts(&config, "gcm");
+        let artifacts = collect_path_dep_artifacts(&config, "gcm").unwrap();
         assert_eq!(
             artifacts.pcms.get("dep.core"),
             Some(&tmp.path().join("app/../dep/build/debug/pcm/dep_core.gcm")),
@@ -791,8 +808,25 @@ mod tests {
     #[test]
     fn path_dep_bmis_ignore_other_extensions() {
         let (_tmp, config) = root_with_built_path_dep("pcm");
-        let artifacts = collect_path_dep_artifacts(&config, "gcm");
+        let artifacts = collect_path_dep_artifacts(&config, "gcm").unwrap();
         assert!(artifacts.pcms.is_empty(), "{:?}", artifacts.pcms);
+    }
+
+    /// A path dependency whose manifest does not load is an error, not a
+    /// dependency without artifacts.
+    #[test]
+    fn path_dep_with_invalid_manifest_is_an_error() {
+        let (tmp, config) = root_with_built_path_dep("gcm");
+        let manifest = tmp.path().join("dep/cmod.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str("\n[target.'cfg(taget_os = \"linux\")'.dependencies]\n");
+        text.push_str("x = { path = \"../x\" }\n");
+        std::fs::write(&manifest, text).unwrap();
+
+        let err = collect_path_dep_artifacts(&config, "gcm")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("taget_os"), "{}", err);
     }
 
     #[test]

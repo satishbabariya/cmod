@@ -70,6 +70,16 @@ incremental = true                  # Incremental builds
 sources = ["src/"]                  # Source directories (default: ["src"])
 exclude = ["*_test.cc", "test/**"]  # Glob patterns to exclude from source discovery
 
+# === Target-Specific Dependencies (ADR 0003) ===
+[target.'cfg(target_os = "linux")'.dependencies]
+github.com/axboe/liburing = "^2.0"
+
+[target.'cfg(all(unix, target_arch = "aarch64"))'.dependencies]
+github.com/acme/neon-kernels = "^1.0"
+
+[target.x86_64-pc-windows-msvc.dependencies]  # A literal target triple
+github.com/acme/win-shim = "^1.0"
+
 # === Testing Configuration ===
 [test]
 framework = "catch2"                # catch2, gtest, custom
@@ -171,6 +181,56 @@ profiler = "perf"                   # Profiling plugin
 - `[ide]`: IDE integration (RFC-0010)
 - `[plugins]`: Plugin system (RFC-0018)
 
+## Target Keys: `cfg(...)`
+
+The key of a `[target.*]` table is a `cfg(...)` expression or a literal
+target triple (ADR 0003, section 1).
+
+An expression combines predicates with `all(...)` (true for an empty list),
+`any(...)` (false for an empty list) and `not(...)` (exactly one argument).
+Values are double-quoted strings: `target_os = "linux"`, not
+`target_os = linux`. Expressions nest at most 64 levels deep.
+
+Platform keys come from the target triple:
+
+| Key | Values | Notes |
+|---|---|---|
+| `target_arch` | `x86_64`, `aarch64`, `arm`, `x86`, `riscv64`, ... | `arm64` reads as `aarch64`, `amd64` as `x86_64`, `i386`-`i686` as `x86` |
+| `target_os` | `linux`, `macos`, `windows`, `android`, `freebsd`, ... | `darwin`, `darwin23.1.0`, `macosx14.0` read as `macos`; Android triples (`aarch64-linux-android21`, `armv7a-linux-androideabi`) as `android`, with an empty `target_env`; MinGW triples keep their OS as written (`x86_64-w64-mingw32` is `mingw32`, with an empty `target_env`); other version suffixes are dropped |
+| `target_family` | `unix`, `windows` | MinGW triples (`x86_64-w64-mingw32`) are `windows`; any other value is an error |
+| `target_env` | `gnu`, `musl`, `msvc`, `gnueabihf`, ... | as written in the triple |
+| `unix`, `windows` | (bare words) | the same as `target_family = "unix"` / `"windows"` |
+
+The values of `target_arch`, `target_os` and `target_env` are open-ended,
+as there are too many targets to list: a misspelled value (`target_os =
+"lunix"`) is not an error, it matches nothing.
+
+So `target_arch = "aarch64"` and `target_os = "macos"` match
+`arm64-apple-darwin`, the default triple on Apple Silicon.
+`target_os = "darwin"` still matches macOS triples, with a deprecation
+warning, and will stop matching in a later release.
+
+Config keys come from the build:
+
+| Key | Values | Source |
+|---|---|---|
+| `profile` | `debug`, `release` | `--release` |
+| `compiler` | `clang`, `gcc`, `msvc` | the build's compiler |
+| `feature` | any feature declared in `[features]` | `--features`, `default` |
+
+The name of an optional dependency, which `--features` also accepts, is
+not a feature to `cfg` until `[features]` declares it, as in
+`opt = ["dep:opt"]`.
+
+Config keys are not allowed in a block with `dependencies`: the set of
+packages to fetch never depends on the profile, the compiler or the active
+features. Make such a dependency `optional = true` and enable it from
+`[features]` with `dep:`.
+
+A literal triple key matches when it names the same target as the build,
+after normalising both (`aarch64-apple-darwin` matches `arm64-apple-darwin`).
+It must look like a triple: two or more `-`-separated parts.
+
 ## Validation Rules
 
 1. **Module name must match `[module].name`**: The `export module` declaration must match the configured module name
@@ -178,6 +238,7 @@ profiler = "perf"                   # Profiling plugin
 3. **Dependencies must be resolvable**: All external dependencies must be valid Git URLs or local paths
 4. **Compatibility constraints must be satisfiable**: Toolchain requirements must be compatible
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
+6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
 
 ## Migration Path
 

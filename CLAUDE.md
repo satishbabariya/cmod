@@ -45,10 +45,11 @@ cmod/
 │   │                                      #   example_projects, real_projects
 │   ├── cmod-core/                         # Core types and config (no internal deps)
 │   │   └── src/
+│   │       ├── cfg.rs                     # cfg(...) parser/evaluator, CfgContext, triple normalisation
 │   │       ├── config.rs                  # Global session context (Config)
 │   │       ├── error.rs                   # CmodError enum + exit codes
 │   │       ├── lockfile.rs                # cmod.lock parsing/writing + integrity hash
-│   │       ├── manifest.rs                # cmod.toml parsing/writing + cfg() evaluator
+│   │       ├── manifest.rs                # cmod.toml parsing/writing + [target.*] key validation
 │   │       ├── shell.rs                   # Colored status output (Shell, Verbosity)
 │   │       └── types.rs                   # ModuleId, BuildType, Profile, ToolchainSpec, etc.
 │   ├── cmod-resolver/                     # Dependency resolution

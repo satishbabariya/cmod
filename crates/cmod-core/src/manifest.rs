@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::cfg::{CfgContext, TargetSelector};
 use crate::error::CmodError;
 use crate::types::{Abi, BuildType, Compiler, OptimizationLevel};
 
@@ -80,6 +81,9 @@ pub struct Manifest {
     /// [target.'cfg(target_os = "linux")'.dependencies]
     /// liburing = "^2.0"
     /// ```
+    ///
+    /// Every key is checked when the manifest is parsed (see
+    /// [`crate::cfg::TargetSelector`]).
     #[serde(default)]
     pub target: BTreeMap<String, TargetSpec>,
 }
@@ -511,19 +515,113 @@ pub struct Hooks {
 
 impl Manifest {
     /// Load a manifest from a `cmod.toml` file path.
+    ///
+    /// Like [`Manifest::from_str`], this rejects invalid `[target.*]` keys;
+    /// the error names the file.
     pub fn load(path: &Path) -> Result<Self, CmodError> {
         let content = std::fs::read_to_string(path).map_err(|_| CmodError::ManifestNotFound {
             path: path.display().to_string(),
         })?;
-        Self::from_str(&content)
+        let manifest = Self::parse_toml(&content)?;
+        manifest
+            .check_target_keys()
+            .map_err(|reason| CmodError::InvalidManifest {
+                reason: format!("{}: {}", path.display(), reason),
+            })?;
+        Ok(manifest)
     }
 
     /// Parse a manifest from a TOML string.
+    ///
+    /// Fails on invalid TOML and on invalid `[target.*]` keys (see
+    /// [`Manifest::check_target_keys`]).
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(content: &str) -> Result<Self, CmodError> {
+        let manifest = Self::parse_toml(content)?;
+        manifest
+            .check_target_keys()
+            .map_err(|reason| CmodError::InvalidManifest { reason })?;
+        Ok(manifest)
+    }
+
+    fn parse_toml(content: &str) -> Result<Self, CmodError> {
         toml::from_str(content).map_err(|e| CmodError::InvalidManifest {
             reason: e.to_string(),
         })
+    }
+
+    /// Check every `[target.*]` key, reporting all problems at once:
+    ///
+    /// - the key must be a valid `cfg(...)` expression or a target triple,
+    ///   with no unknown key, bare word, `profile` or `compiler` value;
+    /// - a `feature` it names must be declared in `[features]`. The name of an
+    ///   optional dependency, which `--features` also accepts, is not enough:
+    ///   such a feature is visible to `cfg` only once declared, as in
+    ///   `opt = ["dep:opt"]`;
+    /// - a block with dependencies may only use platform keys, so the set of
+    ///   packages to fetch never depends on the profile, the compiler or the
+    ///   features (optional dependencies go under `[features]` and `dep:`).
+    pub fn check_target_keys(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for (key, spec) in &self.target {
+            let at = format!("[target.'{}']", key);
+            let expr = match TargetSelector::parse(key) {
+                Ok(TargetSelector::Cfg(expr)) => expr,
+                Ok(TargetSelector::Triple(_)) => continue,
+                Err(e) => {
+                    errors.push(format!("{}: {}", at, e));
+                    continue;
+                }
+            };
+            for p in expr.predicates() {
+                if let crate::cfg::CfgPredicate::Feature(f) = p {
+                    if !self.features.contains_key(f) {
+                        let mut msg =
+                            format!("{}: feature `{}` is not declared in [features]", at, f);
+                        let optional_dep = matches!(
+                            self.dependencies.get(f),
+                            Some(Dependency::Detailed(d)) if d.optional
+                        );
+                        if optional_dep {
+                            msg.push_str(&format!(
+                                " (`{}` is an optional dependency; to test it in `cfg`, \
+                                 declare `{} = [\"dep:{}\"]` in [features])",
+                                f, f, f
+                            ));
+                        }
+                        errors.push(msg);
+                    }
+                }
+            }
+            if !spec.dependencies.is_empty() && expr.uses_config_keys() {
+                errors.push(format!(
+                    "{}.dependencies: `profile`, `compiler` and `feature` cannot select \
+                     dependencies; declare the dependency `optional = true` and enable it \
+                     from [features] with `dep:` instead",
+                    at
+                ));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+
+    /// Notes about `[target.*]` keys that still work but should change,
+    /// such as the deprecated `target_os = "darwin"`. Keys that do not parse
+    /// are skipped; loading reports them.
+    pub fn cfg_warnings(&self) -> Vec<String> {
+        self.target
+            .keys()
+            .filter_map(|key| Some((key, TargetSelector::parse(key).ok()?)))
+            .flat_map(|(key, sel)| {
+                sel.warnings()
+                    .into_iter()
+                    .map(move |w| format!("[target.'{}']: {}", key, w))
+            })
+            .collect()
     }
 
     /// Serialize manifest back to TOML.
@@ -708,151 +806,19 @@ impl Manifest {
     }
 }
 
-/// Evaluate a `cfg(...)` expression against a target triple.
+/// Evaluate a `[target.*]` key against a target triple alone.
 ///
-/// Supports:
-/// - `cfg(target_os = "linux")` — matches the OS portion of the triple
-/// - `cfg(target_arch = "x86_64")` — matches the arch portion
-/// - `cfg(target_family = "unix")` — unix = linux/macos/freebsd; windows = windows
-/// - `cfg(unix)` — shorthand for unix family
-/// - `cfg(windows)` — shorthand for windows family
-/// - `cfg(all(...))` — all conditions must match
-/// - `cfg(any(...))` — at least one condition must match
-/// - `cfg(not(...))` — negation
-/// - Plain triple matching: `x86_64-unknown-linux-gnu` (literal target key)
+/// The key is a `cfg(...)` expression or a literal triple, as parsed by
+/// [`TargetSelector`], and is evaluated in [`CfgContext::platform`]. Anything
+/// that cannot be decided from the triple is `false`: a key that does not
+/// parse (which [`Manifest::from_str`] already rejects) and a key that uses
+/// `profile`, `compiler` or `feature`. Use [`TargetSelector::eval`] to tell
+/// those cases apart.
 pub fn eval_cfg(expr: &str, target_triple: &str) -> bool {
-    let trimmed = expr.trim();
-
-    // If it looks like a cfg() expression, parse it
-    if let Some(inner) = trimmed
-        .strip_prefix("cfg(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return eval_cfg_inner(inner.trim(), target_triple);
-    }
-
-    // Otherwise, treat as a literal target triple match
-    trimmed == target_triple
-}
-
-fn eval_cfg_inner(expr: &str, target: &str) -> bool {
-    let expr = expr.trim();
-
-    // all(...)
-    if let Some(inner) = expr.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
-        return split_cfg_args(inner)
-            .iter()
-            .all(|arg| eval_cfg_inner(arg, target));
-    }
-
-    // any(...)
-    if let Some(inner) = expr.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
-        return split_cfg_args(inner)
-            .iter()
-            .any(|arg| eval_cfg_inner(arg, target));
-    }
-
-    // not(...)
-    if let Some(inner) = expr.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
-        return !eval_cfg_inner(inner.trim(), target);
-    }
-
-    // Shorthand: `unix` / `windows`
-    if expr == "unix" {
-        return target_family(target) == "unix";
-    }
-    if expr == "windows" {
-        return target_family(target) == "windows";
-    }
-
-    // key = "value" form
-    if let Some((key, value)) = parse_cfg_kv(expr) {
-        return match key {
-            "target_os" => target_os(target) == value,
-            "target_arch" => target_arch(target) == value,
-            "target_family" => target_family(target) == value,
-            "target_env" => target_env(target) == value,
-            _ => false,
-        };
-    }
-
-    false
-}
-
-/// Split cfg arguments at the top level (respecting nested parentheses).
-fn split_cfg_args(s: &str) -> Vec<&str> {
-    let mut args = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                let arg = s[start..i].trim();
-                if !arg.is_empty() {
-                    args.push(arg);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    let last = s[start..].trim();
-    if !last.is_empty() {
-        args.push(last);
-    }
-    args
-}
-
-/// Parse `key = "value"` from a cfg expression atom.
-fn parse_cfg_kv(s: &str) -> Option<(&str, &str)> {
-    let mut parts = s.splitn(2, '=');
-    let key = parts.next()?.trim();
-    let value = parts.next()?.trim().trim_matches('"');
-    Some((key, value))
-}
-
-/// Extract the OS from a target triple (e.g., "linux" from "x86_64-unknown-linux-gnu").
-fn target_os(triple: &str) -> &str {
-    let parts: Vec<&str> = triple.split('-').collect();
-    match parts.len() {
-        3 => parts[2], // arch-vendor-os
-        4 => parts[2], // arch-vendor-os-env
-        _ => "",
-    }
-}
-
-/// Extract the architecture from a target triple.
-fn target_arch(triple: &str) -> &str {
-    triple.split('-').next().unwrap_or("")
-}
-
-/// Determine the target family from a triple.
-fn target_family(triple: &str) -> &str {
-    let os = target_os(triple);
-    match os {
-        "linux" | "macos" | "darwin" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => "unix",
-        "windows" => "windows",
-        _ => {
-            // Check for "apple" in the triple (e.g., "arm64-apple-darwin")
-            if triple.contains("apple") || triple.contains("darwin") {
-                "unix"
-            } else {
-                "unknown"
-            }
-        }
-    }
-}
-
-/// Extract the environment/ABI from a target triple (e.g., "gnu" from "x86_64-unknown-linux-gnu").
-fn target_env(triple: &str) -> &str {
-    let parts: Vec<&str> = triple.split('-').collect();
-    if parts.len() >= 4 {
-        parts[3]
-    } else {
-        ""
-    }
+    let ctx = CfgContext::platform(target_triple);
+    TargetSelector::parse(expr)
+        .and_then(|sel| sel.eval(&ctx))
+        .unwrap_or(false)
 }
 
 /// Create a minimal default manifest for `cmod init`.
@@ -1994,6 +1960,222 @@ win-only = "^3.0"
         assert!(win_deps.contains_key("common"));
         assert!(!win_deps.contains_key("linux-only"));
         assert!(win_deps.contains_key("win-only"));
+    }
+
+    #[test]
+    fn test_eval_cfg_normalises_apple_silicon() {
+        // `arm64-apple-darwin` is the default triple on Apple Silicon.
+        for triple in ["arm64-apple-darwin", "aarch64-apple-darwin"] {
+            assert!(eval_cfg(r#"cfg(target_arch = "aarch64")"#, triple));
+            assert!(eval_cfg(r#"cfg(target_os = "macos")"#, triple));
+            assert!(eval_cfg(r#"cfg(target_os = "darwin")"#, triple));
+        }
+        assert!(eval_cfg(
+            r#"cfg(target_os = "macos")"#,
+            "x86_64-apple-darwin23.1.0"
+        ));
+    }
+
+    #[test]
+    fn test_eval_cfg_is_false_when_it_cannot_decide() {
+        let linux = "x86_64-unknown-linux-gnu";
+        assert!(!eval_cfg(r#"cfg(taget_os = "linux")"#, linux));
+        assert!(!eval_cfg(r#"cfg(profile = "debug")"#, linux));
+        assert!(!eval_cfg(r#"cfg(not(profile = "release"))"#, linux));
+        assert!(!eval_cfg(r#"cfg(feature = "simd")"#, linux));
+        assert!(!eval_cfg("cfg(unix", linux));
+    }
+
+    fn manifest_with(target: &str) -> String {
+        format!(
+            r#"
+[package]
+name = "mylib"
+version = "0.1.0"
+
+[features]
+default = []
+simd = []
+
+{}
+"#,
+            target
+        )
+    }
+
+    fn load_err(toml_str: &str) -> String {
+        match Manifest::from_str(toml_str) {
+            Err(CmodError::InvalidManifest { reason }) => reason,
+            other => panic!("expected an invalid manifest, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn test_load_rejects_unknown_cfg_key() {
+        let msg = load_err(&manifest_with(
+            r#"[target.'cfg(target_vendor = "apple")'.dependencies]
+dep = "^1.0""#,
+        ));
+        assert!(
+            msg.contains(r#"[target.'cfg(target_vendor = "apple")']"#),
+            "{}",
+            msg
+        );
+        assert!(msg.contains("unknown cfg key `target_vendor`"), "{}", msg);
+    }
+
+    #[test]
+    fn test_load_rejects_typo_in_cfg_key() {
+        let msg = load_err(&manifest_with(
+            r#"[target.'cfg(taget_os = "linux")'.dependencies]
+dep = "^1.0""#,
+        ));
+        assert!(msg.contains("unknown cfg key `taget_os`"), "{}", msg);
+        assert!(msg.contains("did you mean `target_os`"), "{}", msg);
+    }
+
+    #[test]
+    fn test_load_rejects_unknown_word_and_malformed_key() {
+        let msg = load_err(&manifest_with(
+            r#"[target.'cfg(linux)'.dependencies]
+a = "^1.0"
+
+[target.'cfg(all(unix, windows)'.dependencies]
+b = "^1.0""#,
+        ));
+        // Both problems are reported at once.
+        assert!(msg.contains("unknown cfg word `linux`"), "{}", msg);
+        assert!(msg.contains("[target.'cfg(all(unix, windows)']"), "{}", msg);
+    }
+
+    #[test]
+    fn test_load_rejects_undeclared_feature() {
+        let msg = load_err(&manifest_with(r#"[target.'cfg(feature = "gpu")']"#));
+        assert!(
+            msg.contains("feature `gpu` is not declared in [features]"),
+            "{}",
+            msg
+        );
+        // A declared feature in a block without dependencies is fine.
+        assert!(Manifest::from_str(&manifest_with(r#"[target.'cfg(feature = "simd")']"#)).is_ok());
+    }
+
+    /// An optional dependency's name is a feature for `--features`, but not
+    /// for `cfg` until it is declared in [features]; the error says how.
+    #[test]
+    fn test_load_rejects_optional_dependency_as_cfg_feature() {
+        let manifest = |features: &str| {
+            format!(
+                r#"[package]
+name = "x"
+version = "0.1.0"
+
+[dependencies]
+opt = {{ git = "https://github.com/a/b", version = "^1", optional = true }}
+
+[features]
+{}
+
+[target.'cfg(feature = "opt")']
+"#,
+                features
+            )
+        };
+        let msg = load_err(&manifest(""));
+        assert!(
+            msg.contains("feature `opt` is not declared in [features]"),
+            "{}",
+            msg
+        );
+        assert!(msg.contains(r#"declare `opt = ["dep:opt"]`"#), "{}", msg);
+        assert!(Manifest::from_str(&manifest(r#"opt = ["dep:opt"]"#)).is_ok());
+    }
+
+    #[test]
+    fn test_load_rejects_config_keys_selecting_dependencies() {
+        for key in [
+            r#"cfg(feature = "simd")"#,
+            r#"cfg(profile = "debug")"#,
+            r#"cfg(all(unix, not(compiler = "msvc")))"#,
+        ] {
+            let msg = load_err(&manifest_with(&format!(
+                "[target.'{}'.dependencies]\ndep = \"^1.0\"",
+                key
+            )));
+            assert!(
+                msg.contains(&format!("[target.'{}'].dependencies", key)),
+                "{}",
+                msg
+            );
+            assert!(msg.contains("cannot select dependencies"), "{}", msg);
+            assert!(msg.contains("dep:"), "{}", msg);
+        }
+        // Config keys in a block without dependencies are accepted.
+        assert!(
+            Manifest::from_str(&manifest_with(r#"[target.'cfg(profile = "release")']"#)).is_ok()
+        );
+    }
+
+    #[test]
+    fn test_load_accepts_literal_triples_and_platform_keys() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.x86_64-unknown-linux-gnu.dependencies]
+linux-x64 = "^1.0"
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+apple-silicon = "^1.0""#,
+        ))
+        .unwrap();
+        let linux = manifest.effective_dependencies("x86_64-unknown-linux-gnu");
+        assert!(linux.contains_key("linux-x64"));
+        assert!(!linux.contains_key("apple-silicon"));
+        let mac = manifest.effective_dependencies("arm64-apple-darwin");
+        assert!(!mac.contains_key("linux-x64"));
+        assert!(mac.contains_key("apple-silicon"));
+        assert!(manifest.cfg_warnings().is_empty());
+
+        let msg = load_err(&manifest_with(
+            r#"[target.unix.dependencies]
+dep = "^1.0""#,
+        ));
+        assert!(msg.contains("did you mean `cfg(unix)`"), "{}", msg);
+    }
+
+    #[test]
+    fn test_load_names_the_manifest_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("cmod.toml");
+        std::fs::write(
+            &path,
+            manifest_with(
+                r#"[target.'cfg(taget_os = "linux")'.dependencies]
+dep = "^1.0""#,
+            ),
+        )
+        .unwrap();
+        let err = Manifest::load(&path).unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "{}", err);
+        assert!(err.contains("taget_os"), "{}", err);
+    }
+
+    #[test]
+    fn test_cfg_warnings_for_darwin() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(target_os = "darwin")'.dependencies]
+dep = "^1.0""#,
+        ))
+        .unwrap();
+        let warnings = manifest.cfg_warnings();
+        assert_eq!(warnings.len(), 1, "{:?}", warnings);
+        assert!(warnings[0].starts_with(r#"[target.'cfg(target_os = "darwin")']"#));
+        assert!(warnings[0].contains("deprecated"));
+        // It still matches macOS, normalised or not.
+        assert!(manifest
+            .effective_dependencies("arm64-apple-darwin")
+            .contains_key("dep"));
+        assert!(manifest
+            .effective_dependencies("x86_64-apple-darwin23.1.0")
+            .contains_key("dep"));
     }
 
     #[test]
