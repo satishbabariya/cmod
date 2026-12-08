@@ -2907,6 +2907,74 @@ mod tests {
         }
     }
 
+    /// ADR 0006 section 5, for each family: `HOST_CXX` is the driver of
+    /// the host build (the tool's backend, and so its compile commands and
+    /// incremental record), for the host triple, with nothing of the
+    /// root's sysroot; without it, the target build's driver (`CXX`). A
+    /// GCC cross build with `HOST_CXX`, and a native MSVC build with it,
+    /// are not refused.
+    #[test]
+    fn host_cxx_is_the_driver_of_every_family() {
+        let cases = [
+            (
+                "gcc",
+                Some("aarch64-unknown-linux-gnu"),
+                "x86_64-linux-gnu",
+                "/opt/host/bin/g++-14",
+            ),
+            (
+                "msvc",
+                None,
+                "x86_64-pc-windows-msvc",
+                r"C:\VS\VC\Tools\MSVC\14.40\bin\Hostx64\x64\cl.exe",
+            ),
+            (
+                "clang",
+                Some("aarch64-unknown-linux-gnu"),
+                "x86_64-unknown-linux-gnu",
+                "/opt/host/bin/clang++",
+            ),
+        ];
+        for (family, target, host_triple, driver) in cases {
+            let tmp = TempDir::new().unwrap();
+            let (config, host) = calc_host(
+                tmp.path(),
+                &format!("[toolchain]\ncompiler = \"{family}\"\nsysroot = \"/sdk/target\"\n"),
+                target,
+                host_files::HostEnv::from_vars(
+                    Some(std::ffi::OsStr::new(driver)),
+                    Some(std::ffi::OsStr::new(host_triple)),
+                ),
+            );
+            host.check_host(&config).unwrap();
+            let ctx = host.context().unwrap();
+            assert_eq!(ctx.driver.as_deref(), Some(Path::new(driver)), "{family}");
+            let mkinc = host
+                .host_config(&tmp.path().join("mkinc"), &quiet())
+                .unwrap();
+            let build =
+                super::super::common::package_build(&mkinc.manifest, &ctx.cfg, &quiet()).unwrap();
+            let (backend_cfg, kind, triple) =
+                super::super::build::setup_compiler(&mkinc, &build, &[]);
+            assert_eq!(kind.to_string(), family);
+            assert_eq!(triple, host_triple, "{family}");
+            assert_eq!(backend_cfg.sysroot, None, "{family}");
+            let backend = cmod_build::compiler::make_backend(kind, &backend_cfg).unwrap();
+            assert_eq!(backend.compiler_path(), Path::new(driver), "{family}");
+            assert_eq!(backend.target(), Some(host_triple), "{family}");
+            assert!(
+                !backend.common_flags().iter().any(|f| f.contains("sysroot")),
+                "{family}: {:?}",
+                backend.common_flags()
+            );
+
+            // The root's own build keeps the target build's driver.
+            let root_build =
+                super::super::common::package_build(&config.manifest, &ctx.cfg, &quiet()).unwrap();
+            let (root_cfg, _, _) = super::super::build::setup_compiler(&config, &root_build, &[]);
+            assert_eq!(root_cfg.compiler_path, None, "{family}");
+        }
+    }
     /// A build that cannot build its tools for the host is refused before
     /// anything is built (here an MSVC cross build, which needs no compiler
     /// to tell); the refusal is kept, so a command that only warns
