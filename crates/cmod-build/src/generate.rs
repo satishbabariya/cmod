@@ -262,14 +262,20 @@ pub fn generate_headers(
         next.outputs.insert(output, record);
     }
 
-    // On a case-insensitive filesystem an output renamed only in case is
-    // the file just written: never remove it.
-    let current: BTreeSet<String> = next.outputs.keys().map(|o| o.to_lowercase()).collect();
     for output in previous.outputs.keys() {
-        if current.contains(&output.to_lowercase()) || relative_problem(output) {
+        if next.outputs.contains_key(output) || relative_problem(output) {
             continue;
         }
         let path = input.gen_dir.join(output);
+        // On a case-insensitive filesystem an output renamed only in case
+        // is the file just written: never remove it. On a case-sensitive
+        // one it is another file, removed like any other.
+        let renamed_in_case = next.outputs.keys().any(|o| {
+            o.to_lowercase() == output.to_lowercase() && same_file(&input.gen_dir.join(o), &path)
+        });
+        if renamed_in_case {
+            continue;
+        }
         confine(input, &path)?;
         // Only a file (or a link, which is removed, not followed).
         match std::fs::symlink_metadata(&path) {
@@ -309,6 +315,24 @@ pub fn generate_headers(
         wait_until_after(mtime);
     }
     Ok(statuses)
+}
+
+/// Whether `a` and `b` name one file (neither followed if a link). Off
+/// Unix, paths that differ only in case are taken to be one file, as on
+/// Windows' default filesystem.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        a.exists() && b.exists()
+    }
 }
 
 /// Fail unless writing or removing `path` stays inside the package: no
@@ -828,14 +852,27 @@ mod tests {
     }
 
     /// An output renamed only in case is the same file on a case-insensitive
-    /// filesystem: the old record entry must not remove what was just written.
+    /// filesystem: the old record entry must not remove what was just
+    /// written. On a case-sensitive one the old file is removed.
     #[test]
     fn an_output_renamed_in_case_is_not_removed() {
         let mut p = package(&[("t.h.in", "cfg/Config.h", "t\n")]);
         run(&p, &BTreeMap::new(), true).unwrap();
+        let case_insensitive = p.gen_dir.join("cfg/config.h").exists();
         p.entries[0].output = "cfg/config.h".to_string();
         let statuses = run(&p, &BTreeMap::new(), true).unwrap();
-        assert_eq!(statuses.len(), 1, "{statuses:?}");
         assert!(p.gen_dir.join("cfg/config.h").is_file());
+        if case_insensitive {
+            assert_eq!(statuses.len(), 1, "{statuses:?}");
+        } else {
+            assert_eq!(
+                reasons(&statuses[1..]),
+                vec![(
+                    "cfg/Config.h".to_string(),
+                    Some(GenerateReason::NoLongerGenerated)
+                )]
+            );
+            assert!(!p.gen_dir.join("cfg/Config.h").exists());
+        }
     }
 }
