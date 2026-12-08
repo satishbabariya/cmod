@@ -3936,10 +3936,10 @@ fn set_build_tools(app: &Path, entries: &[String]) {
     .unwrap();
 }
 
-/// The `build_tools` entry for the repository in `dir`: its path, as a
-/// `file://` URL normalises.
+/// The `build_tools` entry for the repository in `dir`: its `file://` URL
+/// normalised, as cmod suggests it (`/C:/...` on Windows).
 fn entry_for(dir: &Path) -> String {
-    dir.to_string_lossy().replace('\\', "/")
+    cmod_core::types::normalize_repo_url(&local_file_url(dir)).unwrap()
 }
 
 /// The first 12 hex digits of the commit `dir`'s repository is at.

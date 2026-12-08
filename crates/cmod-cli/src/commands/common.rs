@@ -59,11 +59,12 @@ pub struct PackageCfg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingConsent {
     /// Fail before anything is built: every command that may run a step
-    /// (`build`, `test`, `run`, `plan`, a dry run).
+    /// (`build`, `test`, `run`, `plan`), and a dry run (`explain` too, as
+    /// it asks one).
     Fail,
-    /// Warn, and go on: commands that never run an unconsented step
-    /// (`compile-commands`, which skips it, and `explain`), so an editor
-    /// still gets its database.
+    /// Warn, and go on: for the root a command reads without running
+    /// (`compile-commands`, which then skips an unconsented step, so an
+    /// editor still gets its database).
     Warn,
 }
 
