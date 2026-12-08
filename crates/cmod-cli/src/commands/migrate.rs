@@ -289,6 +289,7 @@ fn build_manifest(info: &CmakeInfo, name: &str, layout: &Layout) -> Manifest {
         extra_flags: info.extra_flags.clone(),
         sources: layout.sources.clone(),
         exclude: layout.exclude.clone(),
+        assembly: Vec::new(),
         distributed: None,
         inactive_sources: Vec::new(),
     });

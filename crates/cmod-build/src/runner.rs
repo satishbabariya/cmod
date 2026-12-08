@@ -32,6 +32,8 @@ pub struct BuildStats {
     pub skipped: usize,
     /// Number of nodes skipped due to incremental state (up-to-date).
     pub incremental_skipped: usize,
+    /// Number of assembly units, which are assembled on every build.
+    pub assembled: usize,
     /// Total wall-clock time for the build.
     pub wall_time_ms: u64,
     /// Sum of individual compilation times (may exceed wall_time when parallel).
@@ -132,7 +134,9 @@ impl DryRunReport {
     /// Add one step's finding.
     pub fn push(&self, entry: DryRunEntry) {
         let mut inner = self.lock();
-        if entry.reason.is_some() {
+        // Assembly is reassembled on every build, usually to the same
+        // bytes: its objects make no consumer relink (ADR 0005).
+        if entry.reason.is_some() && entry.reason != Some(RebuildReason::Reassembled) {
             if entry.kind == NodeKind::Interface {
                 if let Some(module) = &entry.module {
                     inner.rebuilt_modules.insert(module.clone());
@@ -187,12 +191,17 @@ pub struct BuildRunner {
     /// (`None`: unreadable). Many sources include the same headers and
     /// import the same BMIs.
     file_hashes: Mutex<HashMap<PathBuf, Option<HeaderState>>>,
+    /// The package's assembly sources (ADR 0005), added to the plan as
+    /// object nodes.
+    assembly: Vec<PathBuf>,
 }
 
 /// Outcome of executing a single build node.
 enum NodeOutcome {
     CacheHit(u64),
     Compiled(u64),
+    /// An assembly unit, assembled as on every build.
+    Assembled(u64),
     Linked(u64),
     /// Node skipped because incremental state shows it's up-to-date.
     Skipped(u64),
@@ -203,6 +212,7 @@ impl NodeOutcome {
         match self {
             NodeOutcome::CacheHit(ms)
             | NodeOutcome::Compiled(ms)
+            | NodeOutcome::Assembled(ms)
             | NodeOutcome::Linked(ms)
             | NodeOutcome::Skipped(ms) => *ms,
         }
@@ -226,7 +236,16 @@ impl BuildRunner {
             worker_pool: None,
             dry_run: None,
             file_hashes: Mutex::new(HashMap::new()),
+            assembly: Vec::new(),
         }
+    }
+
+    /// The package's assembly sources (ADR 0005), as
+    /// `cmod_cli`'s `package_assembly` validated them: each becomes an
+    /// object node of the plan, never cached and assembled on every build.
+    pub fn with_assembly(mut self, assembly: Vec<PathBuf>) -> Self {
+        self.assembly = assembly;
+        self
     }
 
     /// Return the cached compiler version string, running `clang --version`
@@ -430,21 +449,8 @@ impl BuildRunner {
         build_type: BuildType,
         package_name: Option<&str>,
     ) -> Result<PathBuf, CmodError> {
-        // Validate the graph
-        graph.validate()?;
-
-        // Generate the build plan
-        let plan = BuildPlan::from_graph(
-            graph,
-            build_dir,
-            target,
-            profile,
-            build_type,
-            package_name,
-            self.backend.bmi_extension(),
-        )?;
-
-        let (output, _stats) = self.run_plan(&plan)?;
+        let (output, _stats) =
+            self.build_with_stats(graph, build_dir, target, profile, build_type, package_name)?;
         Ok(output)
     }
 
@@ -459,7 +465,7 @@ impl BuildRunner {
         package_name: Option<&str>,
     ) -> Result<(PathBuf, BuildStats), CmodError> {
         graph.validate()?;
-        let plan = BuildPlan::from_graph(
+        let plan = BuildPlan::from_graph_with_assembly(
             graph,
             build_dir,
             target,
@@ -467,6 +473,7 @@ impl BuildRunner {
             build_type,
             package_name,
             self.backend.bmi_extension(),
+            &self.assembly,
         )?;
         self.run_plan(&plan)
     }
@@ -508,6 +515,21 @@ impl BuildRunner {
         let mut final_output = PathBuf::new();
 
         for node in plan.nodes.iter().filter(|n| n.kind != NodeKind::Link) {
+            // Assembly runs on every build, and usually comes out as the
+            // same bytes: it is listed, but it does not decide the link
+            // (the link key below covers its objects, as `link_phase`'s
+            // does).
+            if node.is_assembly() {
+                report.push(DryRunEntry {
+                    node_id: node.id.clone(),
+                    kind: node.kind,
+                    module: node.module_name.clone(),
+                    source: node.source.clone(),
+                    outputs: node.outputs.clone(),
+                    reason: Some(RebuildReason::Reassembled),
+                });
+                continue;
+            }
             // An importer of a module that will be rebuilt is reported as
             // rebuilt too. The real build may still skip it if the new BMI
             // comes out byte-identical; a dry run cannot know that.
@@ -1177,6 +1199,29 @@ impl BuildRunner {
     ) -> Result<(NodeOutcome, NodeInputs), CmodError> {
         let start = Instant::now();
 
+        // Assembly (ADR 0005, section 3): no tool cmod drives lists every
+        // file an assembler reads, so the unit is never cached, never
+        // distributed, and assembled on every build. Its object is hashed
+        // when the node is recorded, so the link still runs only when the
+        // bytes change.
+        if node.is_assembly() {
+            let source = node.source.as_ref().unwrap();
+            let unit = node.compile_unit().ok_or_else(|| CmodError::BuildFailed {
+                reason: format!("no object for {}", source.display()),
+            })?;
+            for output in &node.outputs {
+                if let Some(parent) = output.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            self.backend.compile(&unit)?;
+            self.emit_verbose("Assembled", source.display());
+            return Ok((
+                NodeOutcome::Assembled(start.elapsed().as_millis() as u64),
+                NodeInputs::default(),
+            ));
+        }
+
         // Attempt distributed compilation for non-link nodes when a worker pool is configured.
         if self.worker_pool.is_some()
             && matches!(
@@ -1258,11 +1303,13 @@ impl BuildRunner {
                 // (e.g., when a module re-exports partitions via `export import :part;`)
                 // Only pass PCMs that actually exist on disk to avoid races
                 // where a parallel Interface node is still writing a PCM file.
-                let all_pcms: Vec<(&str, &Path)> = pcm_map
+                // Sorted, so the command line does not depend on hash order.
+                let mut all_pcms: Vec<(&str, &Path)> = pcm_map
                     .iter()
                     .filter(|(_, path)| path.exists())
                     .map(|(name, path)| (name.as_str(), path.as_path()))
                     .collect();
+                all_pcms.sort();
 
                 for output in &node.outputs {
                     if let Some(parent) = output.parent() {
@@ -1270,18 +1317,14 @@ impl BuildRunner {
                     }
                 }
 
+                let unit = node.compile_unit().ok_or_else(|| CmodError::BuildFailed {
+                    reason: format!("no object for {}", source.display()),
+                })?;
                 let compile_start = epoch_millis();
-                if node.kind == NodeKind::Interface {
-                    self.backend.compile_interface(
-                        source,
-                        &node.outputs[0],
-                        obj_output,
-                        &all_pcms,
-                    )?;
-                } else {
-                    self.backend
-                        .compile_implementation(source, obj_output, &all_pcms)?;
-                }
+                self.backend.compile(&crate::compiler::CompileUnit {
+                    bmis: &all_pcms,
+                    ..unit
+                })?;
 
                 // Without the header list there is no correct key for the
                 // artifacts, so they are not cached.
@@ -1482,6 +1525,7 @@ impl BuildRunner {
         let cache_hits = Arc::new(AtomicUsize::new(0));
         let cache_misses = Arc::new(AtomicUsize::new(0));
         let incr_skipped = Arc::new(AtomicUsize::new(0));
+        let assembled = Arc::new(AtomicUsize::new(0));
 
         // In-degree tracking: how many deps each node is still waiting on
         // Only count deps that are compile nodes (not link)
@@ -1540,6 +1584,7 @@ impl BuildRunner {
                 let cache_hits = Arc::clone(&cache_hits);
                 let cache_misses = Arc::clone(&cache_misses);
                 let incr_skipped = Arc::clone(&incr_skipped);
+                let assembled = Arc::clone(&assembled);
                 let in_degree = Arc::clone(&in_degree);
                 let dependents = Arc::clone(&dependents);
                 let errors = Arc::clone(&errors);
@@ -1636,6 +1681,23 @@ impl BuildRunner {
                                             ),
                                         }
                                     }
+                                    NodeOutcome::Assembled(_) => {
+                                        assembled.fetch_add(1, Ordering::Relaxed);
+                                        // No headers: unknown, as for every
+                                        // assembly unit. The object's hash is
+                                        // what the link key reads.
+                                        match new_build_state.lock() {
+                                            Ok(mut guard) => {
+                                                guard.record_node(node, &flags_hash, &[], None)
+                                            }
+                                            Err(poisoned) => poisoned.into_inner().record_node(
+                                                node,
+                                                &flags_hash,
+                                                &[],
+                                                None,
+                                            ),
+                                        }
+                                    }
                                     NodeOutcome::Skipped(_) => {
                                         incr_skipped.fetch_add(1, Ordering::Relaxed);
                                         match new_build_state.lock() {
@@ -1720,6 +1782,7 @@ impl BuildRunner {
             cache_misses: cache_misses.load(Ordering::Relaxed),
             skipped: link_nodes.len(),
             incremental_skipped: incr_skipped.load(Ordering::Relaxed),
+            assembled: assembled.load(Ordering::Relaxed),
             wall_time_ms: wall_start.elapsed().as_millis() as u64,
             total_compile_time_ms: total_compile_ms.load(Ordering::Relaxed) as u64,
             node_timings: Arc::try_unwrap(node_timings)
@@ -1775,6 +1838,11 @@ impl BuildRunner {
                         &inputs.dep_hashes,
                         inputs.headers.as_deref(),
                     );
+                }
+                NodeOutcome::Assembled(ms) => {
+                    stats.assembled += 1;
+                    stats.total_compile_time_ms += ms;
+                    new_state.record_node(node, &flags_hash, &[], None);
                 }
                 NodeOutcome::Skipped(ms) => {
                     stats.incremental_skipped += 1;
@@ -1980,6 +2048,146 @@ pub fn discover_all_sources(
     sources.sort();
     sources.dedup();
     Ok(sources)
+}
+
+/// Whether `path` names an assembly source (ADR 0005): `.S` (preprocessed),
+/// `.s`, or `.asm` (MASM). The case of the extension is significant.
+pub fn is_assembly_source(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("S" | "s" | "asm")
+    )
+}
+
+/// Every file under `dirs`, with the directory it was found under, sorted
+/// by path and without duplicates (a file under two of the directories is
+/// listed under the first).
+fn files_under(dirs: &[PathBuf]) -> Vec<(&Path, PathBuf)> {
+    let mut files: Vec<(&Path, PathBuf)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        if !dir.exists() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if entry.file_type().is_file() && seen.insert(entry.path().to_path_buf()) {
+                files.push((dir.as_path(), entry.path().to_path_buf()));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    files
+}
+
+/// Whether `pattern` matches `path`, found under `dir`, as an `assembly`
+/// pattern: against its path relative to `dir` (as the platform writes it,
+/// and with `/` separators) or against its file name.
+fn assembly_pattern_matches(pattern: &glob::Pattern, dir: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(dir).unwrap_or(path);
+    let slashed = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy())
+        .unwrap_or_default();
+    pattern.matches(&rel.to_string_lossy()) || pattern.matches(&slashed) || pattern.matches(&name)
+}
+
+fn assembly_pattern(pattern: &str) -> Result<glob::Pattern, CmodError> {
+    glob::Pattern::new(pattern)
+        .map_err(|e| CmodError::Other(format!("invalid assembly pattern '{}': {}", pattern, e)))
+}
+
+/// The files under `dirs`, of any extension, that the `assembly` pattern
+/// `pattern` matches, sorted.
+pub fn files_matching_assembly_pattern(
+    dirs: &[PathBuf],
+    pattern: &str,
+) -> Result<Vec<PathBuf>, CmodError> {
+    let pattern = assembly_pattern(pattern)?;
+    Ok(files_under(dirs)
+        .into_iter()
+        .filter(|(dir, path)| assembly_pattern_matches(&pattern, dir, path))
+        .map(|(_, path)| path)
+        .collect())
+}
+
+/// The assembly files under `dirs` (by extension, see
+/// [`is_assembly_source`]) that none of `patterns` matches, sorted.
+pub fn unmatched_assembly(
+    dirs: &[PathBuf],
+    patterns: &[String],
+) -> Result<Vec<PathBuf>, CmodError> {
+    let patterns = patterns
+        .iter()
+        .map(|p| assembly_pattern(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(files_under(dirs)
+        .into_iter()
+        .filter(|(dir, path)| {
+            is_assembly_source(path)
+                && !patterns
+                    .iter()
+                    .any(|p| assembly_pattern_matches(p, dir, path))
+        })
+        .map(|(_, path)| path)
+        .collect())
+}
+
+/// The assembly files of the package rooted at `root` with the `[build]`
+/// settings `build`, as folded for the build's context
+/// (`Manifest::effective_build`), ADR 0005: the files under its source
+/// directories that an `assembly` pattern matches and no `exclude`
+/// pattern does, less the files a non-matching block's directory holds
+/// more closely (see `Build::is_active_source`). Sorted.
+///
+/// Unlike C and C++ sources, assembly is never discovered: a file is
+/// built only when a pattern names it. This does not check the files'
+/// extensions or the compiler; the CLI does that before building.
+pub fn discover_assembly(
+    root: &Path,
+    build: &cmod_core::manifest::Build,
+) -> Result<Vec<PathBuf>, CmodError> {
+    if build.assembly.is_empty() {
+        return Ok(Vec::new());
+    }
+    let patterns = build
+        .assembly
+        .iter()
+        .map(|p| assembly_pattern(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let exclude = build
+        .exclude
+        .iter()
+        .map(|p| {
+            glob::Pattern::new(p)
+                .map_err(|e| CmodError::Other(format!("invalid exclude pattern '{}': {}", p, e)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let dirs = build.source_dirs(root);
+    Ok(files_under(&dirs)
+        .into_iter()
+        .filter(|(dir, path)| {
+            // `exclude` as `discover_sources_multi` applies it.
+            let rel = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
+            let name = path
+                .file_name()
+                .map(|f| f.to_string_lossy())
+                .unwrap_or_default();
+            patterns
+                .iter()
+                .any(|p| assembly_pattern_matches(p, dir, path))
+                && !exclude.iter().any(|p| p.matches(&rel) || p.matches(&name))
+                && build.is_active_source(root, path)
+        })
+        .map(|(_, path)| path)
+        .collect())
 }
 
 /// Classify a source file as a module interface or implementation based on content.
@@ -2588,6 +2796,7 @@ mod tests {
                 dependencies: Vec::new(),
                 outputs: vec![tmp.path().join(format!("{file}.o"))],
                 external_imports: Vec::new(),
+                language: None,
             }
         };
         let c = unit("unit.c", "int c_unit(void) { return 1; }\n", "unit");

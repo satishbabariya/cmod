@@ -250,7 +250,13 @@ pub fn print_dry_run(report: &DryRunReport) {
         let what = match (&entry.source, entry.kind, entry.outputs.first()) {
             (Some(source), _, _) => format!(
                 "{} ({})",
-                entry.module.as_deref().unwrap_or("?"),
+                match (&entry.module, &entry.reason) {
+                    (Some(module), _) => module.as_str(),
+                    (None, Some(cmod_build::incremental::RebuildReason::Reassembled)) => {
+                        "assembly"
+                    }
+                    (None, _) => "?",
+                },
                 display_relative(source)
             ),
             (None, cmod_core::types::NodeKind::Link, Some(output)) => {
@@ -331,6 +337,48 @@ pub(crate) fn generate_package_headers(
     Ok(())
 }
 
+/// Under `--verbose`, name the `.S`, `.s` and `.asm` files of the package
+/// in `root` that no `assembly` pattern lists: cmod does not build them
+/// (ADR 0005).
+fn note_unlisted_assembly(
+    root: &std::path::Path,
+    manifest: &cmod_core::manifest::Manifest,
+    shell: &Shell,
+) -> Result<(), CmodError> {
+    if shell.verbosity() != Verbosity::Verbose {
+        return Ok(());
+    }
+    for file in super::common::unlisted_assembly(root, manifest)? {
+        shell.note(format!(
+            "{}: not built, as no `assembly` pattern of {} lists it",
+            display_relative(&file),
+            manifest.package.name
+        ));
+    }
+    Ok(())
+}
+
+/// Under `--verbose`, name the flags ml64 is not given when MSVC assembles
+/// `.asm` units: every package flag but include directories and defines is
+/// a cl option (ADR 0005).
+fn note_masm_flags(
+    backend_cfg: &BackendConfig,
+    compiler: &Compiler,
+    assembly: &[std::path::PathBuf],
+    shell: &Shell,
+) {
+    if *compiler != Compiler::Msvc || assembly.is_empty() {
+        return;
+    }
+    let (_, _, left_out) = cmod_build::compiler::masm_flags(&backend_cfg.extra_flags);
+    if !left_out.is_empty() {
+        shell.verbose(
+            "Assembly",
+            format!("ml64 is not given these cl flags: {}", left_out.join(" ")),
+        );
+    }
+}
+
 /// `path` relative to the current directory when inside it, for output.
 pub fn display_relative(path: &std::path::Path) -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -404,8 +452,15 @@ fn build_module(
     let src_dirs = pkg.build.source_dirs(&config.root);
     let sources = runner::discover_build_sources(&config.root, &pkg.build)?;
     let sources = runner::filter_included_sources(&sources);
+    // Assembly is listed, not discovered (ADR 0005).
+    let assembly = super::common::package_assembly(
+        &config.root,
+        &config.manifest,
+        &pkg.build,
+        &manifest_compiler(config),
+    )?;
 
-    if sources.is_empty() {
+    if sources.is_empty() && assembly.is_empty() {
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
         return Err(CmodError::BuildFailed {
             reason: format!("no source files found in {}", dirs.join(", ")),
@@ -416,6 +471,10 @@ fn build_module(
     for s in &sources {
         shell.verbose("Source", format!("{}", s.display()));
     }
+    for s in &assembly {
+        shell.verbose("Assembly", format!("{}", s.display()));
+    }
+    note_unlisted_assembly(&config.root, &config.manifest, shell)?;
 
     // Set up the compiler backend (with feature flags as -D defines)
     let (mut backend_cfg, compiler_kind, target) =
@@ -427,6 +486,7 @@ fn build_module(
             .extra_flags
             .push(format!("-I{}", inc_dir.display()));
     }
+    note_masm_flags(&backend_cfg, &compiler_kind, &assembly, shell);
     let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
     let build_dir = config.build_dir();
 
@@ -466,6 +526,7 @@ fn build_module(
         .with_no_cache(no_cache)
         .with_extra_pcm_paths(dep_artifacts.pcms)
         .with_extra_obj_paths(dep_artifacts.objs)
+        .with_assembly(assembly)
         .with_shell(Arc::new(Shell::new(shell.verbosity())))
         .with_dry_run(dry_run.clone());
 
@@ -608,8 +669,14 @@ fn build_path_dependencies(
         // provide only include dirs and should not be passed to build_module().
         let dep_sources =
             runner::discover_build_sources(&dep_config.root, &dep_pkg.build).unwrap_or_default();
+        let dep_assembly = super::common::package_assembly(
+            &dep_config.root,
+            &dep_config.manifest,
+            &dep_pkg.build,
+            &manifest_compiler(&dep_config),
+        )?;
 
-        if !dep_sources.is_empty() {
+        if !dep_sources.is_empty() || !dep_assembly.is_empty() {
             // Recursively build the dependency (handles nested path deps)
             build_module(
                 &dep_config,
@@ -782,8 +849,15 @@ fn build_vendored_dependencies(
         // Filter out source files that are #include'd by module interface files
         // to avoid duplicate compilation and link-time symbol conflicts.
         let sources = runner::filter_included_sources(&sources);
+        // The assembly its manifest lists, and no other (ADR 0005).
+        let assembly = super::common::package_assembly(
+            &dep_config.root,
+            &dep_config.manifest,
+            &dep_pkg.build,
+            &manifest_compiler(&dep_config),
+        )?;
 
-        if sources.is_empty() {
+        if sources.is_empty() && assembly.is_empty() {
             shell.warn(format!(
                 "no source files for dependency {}, skipping",
                 pkg.name
@@ -850,6 +924,7 @@ fn build_vendored_dependencies(
             .with_no_cache(no_cache)
             .with_extra_pcm_paths(artifacts.pcms.clone())
             .with_extra_obj_paths(extra_objs)
+            .with_assembly(assembly)
             .with_shell(Arc::new(Shell::new(shell.verbosity())))
             .with_dry_run(dry_run.clone());
 
@@ -908,6 +983,8 @@ fn build_vendored_dependencies(
 /// shared by the build and `cmod compile-commands`.
 pub(crate) struct MemberBuild {
     pub sources: Vec<std::path::PathBuf>,
+    /// Its assembly sources (ADR 0005).
+    pub assembly: Vec<std::path::PathBuf>,
     pub backend_cfg: BackendConfig,
     pub compiler_kind: Compiler,
     pub target: String,
@@ -959,11 +1036,12 @@ pub(crate) fn member_build(
     let build = super::common::package_build(&member.manifest, &member_cfg, shell)?;
     let sources = runner::discover_build_sources(&member.path, &build)?;
     let sources = runner::filter_included_sources(&sources);
-    if sources.is_empty() {
+    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, &[]);
+    let assembly =
+        super::common::package_assembly(&member.path, &member.manifest, &build, &compiler_kind)?;
+    if sources.is_empty() && assembly.is_empty() {
         return Ok(None);
     }
-
-    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, &[]);
 
     // Sorted: the order sets the link command, and with it the link key.
     let mut transitive_deps: Vec<String> = ws
@@ -1039,6 +1117,7 @@ pub(crate) fn member_build(
 
     Ok(Some(MemberBuild {
         sources,
+        assembly,
         backend_cfg,
         compiler_kind,
         target,
@@ -1151,6 +1230,7 @@ fn build_workspace(
 
         let Some(MemberBuild {
             sources,
+            assembly,
             backend_cfg,
             compiler_kind,
             target,
@@ -1216,6 +1296,7 @@ fn build_workspace(
             .with_no_cache(no_cache)
             .with_extra_pcm_paths(extra_pcms)
             .with_extra_obj_paths(extra_objs)
+            .with_assembly(assembly)
             .with_shell(Arc::new(Shell::new(shell.verbosity())))
             .with_dry_run(dry_run.clone());
         if let Some(remote) = make_remote_cache(config, remote_url, shell) {
@@ -1581,7 +1662,7 @@ fn scan_imports(
 }
 
 /// The compiler a manifest asks for: `[toolchain] compiler`, or clang.
-fn manifest_compiler(config: &Config) -> Compiler {
+pub(crate) fn manifest_compiler(config: &Config) -> Compiler {
     config
         .manifest
         .toolchain
@@ -2034,7 +2115,8 @@ fn default_target() -> String {
 
 /// Display build statistics to the user.
 fn print_build_stats(stats: &BuildStats, shell: &Shell, timings: bool) {
-    let total_nodes = stats.cache_hits + stats.cache_misses + stats.incremental_skipped;
+    let total_nodes =
+        stats.cache_hits + stats.cache_misses + stats.incremental_skipped + stats.assembled;
 
     if total_nodes == 0 {
         return;
@@ -2044,6 +2126,9 @@ fn print_build_stats(stats: &BuildStats, shell: &Shell, timings: bool) {
     let mut parts = Vec::new();
     if stats.cache_misses > 0 {
         parts.push(format!("{} compiled", stats.cache_misses));
+    }
+    if stats.assembled > 0 {
+        parts.push(format!("{} assembled", stats.assembled));
     }
     if stats.cache_hits > 0 {
         parts.push(format!("{} cached", stats.cache_hits));
@@ -2225,8 +2310,14 @@ pub fn plan(
 
     let src_dirs = root.build.source_dirs(&config.root);
     let sources = runner::discover_build_sources(&config.root, &root.build)?;
+    let assembly = super::common::package_assembly(
+        &config.root,
+        &config.manifest,
+        &root.build,
+        &manifest_compiler(&config),
+    )?;
 
-    if sources.is_empty() {
+    if sources.is_empty() && assembly.is_empty() {
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
         return Err(CmodError::BuildFailed {
             reason: format!("no source files found in {}", dirs.join(", ")),
@@ -2272,8 +2363,15 @@ pub fn plan(
 
             let dep_sources =
                 runner::discover_build_sources(&dep_config.root, &dep_build).unwrap_or_default();
+            // Built with the root's compiler (ADR 0002).
+            let dep_assembly = super::common::package_assembly(
+                &dep_config.root,
+                &dep_config.manifest,
+                &dep_build,
+                &manifest_compiler(&config),
+            )?;
 
-            if dep_sources.is_empty() {
+            if dep_sources.is_empty() && dep_assembly.is_empty() {
                 continue;
             }
 
@@ -2283,7 +2381,7 @@ pub fn plan(
                 let dep_build_dir = dep_config.build_dir();
                 let dep_build_type = dep_build.build_type.unwrap_or_default();
 
-                if let Ok(dep_plan) = cmod_build::plan::BuildPlan::from_graph(
+                if let Ok(dep_plan) = cmod_build::plan::BuildPlan::from_graph_with_assembly(
                     &dep_graph,
                     &dep_build_dir,
                     &target,
@@ -2291,6 +2389,7 @@ pub fn plan(
                     dep_build_type,
                     Some(&dep_config.manifest.package.name),
                     plan_backend.bmi_extension(),
+                    &dep_assembly,
                 ) {
                     all_plan_nodes.extend(dep_plan.nodes);
                 }
@@ -2300,7 +2399,7 @@ pub fn plan(
 
     // Add the main project's plan nodes
     let graph = build_module_graph(&sources, &config.manifest.package.name, None)?;
-    let plan = cmod_build::plan::BuildPlan::from_graph(
+    let plan = cmod_build::plan::BuildPlan::from_graph_with_assembly(
         &graph,
         &build_dir,
         &target,
@@ -2308,6 +2407,7 @@ pub fn plan(
         build_type,
         Some(&config.manifest.package.name),
         plan_backend.bmi_extension(),
+        &assembly,
     )?;
     all_plan_nodes.extend(plan.nodes);
 
@@ -2572,6 +2672,7 @@ mod tests {
             cache_misses: 2,
             skipped: 1,
             incremental_skipped: 5,
+            assembled: 0,
             wall_time_ms: 1500,
             total_compile_time_ms: 4000,
             node_timings: BTreeMap::new(),
@@ -2594,6 +2695,7 @@ mod tests {
             cache_misses: 3,
             skipped: 0,
             incremental_skipped: 0,
+            assembled: 0,
             wall_time_ms: 500,
             total_compile_time_ms: 540,
             node_timings,

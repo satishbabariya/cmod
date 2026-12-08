@@ -115,6 +115,23 @@ pub fn run(shell: &Shell) -> Result<(), CmodError> {
     // 6. Semantic validation: build module graph and validate
     validate_module_graph(&config, &mut errors, &mut warnings, shell);
 
+    // 7. Assembly is listed, not discovered (ADR 0005): name the `.S`, `.s`
+    // and `.asm` files under the source directories that no `assembly`
+    // pattern lists, in [build] or in any target block, since cmod does not
+    // build them.
+    match super::common::unlisted_assembly(&config.root, &config.manifest) {
+        Ok(files) => {
+            for file in files {
+                let shown = file.strip_prefix(&config.root).unwrap_or(&file);
+                shell.note(format!(
+                    "{}: not built, as no `assembly` pattern in cmod.toml lists it",
+                    shown.display()
+                ));
+            }
+        }
+        Err(e) => warnings.push(format!("could not check assembly sources: {}", e)),
+    }
+
     // Report
     for w in &warnings {
         shell.warn(w);

@@ -72,13 +72,40 @@ pub fn run(module_name: String, shell: &Shell, flags: &BuildFlags) -> Result<(),
         }
     }
 
-    let node = found_node.ok_or_else(|| {
-        CmodError::Other(format!("module '{}' not found in source tree", module_name))
-    })?;
-
-    println!("Module: {}", node.name);
-    println!("Source: {}", node.source.display());
-    println!("Kind:   {:?}", node.kind);
+    // An assembly unit (ADR 0005), by file stem or name, when no C or C++
+    // unit has that name.
+    let assembly = super::common::package_assembly(
+        &config.root,
+        &config.manifest,
+        &root.build,
+        &super::build::manifest_compiler(&config),
+    )?;
+    let found_asm = found_node.is_none().then(|| {
+        assembly.iter().find(|file| {
+            file.file_stem().and_then(|s| s.to_str()) == Some(module_name.as_str())
+                || file.file_name().and_then(|s| s.to_str()) == Some(module_name.as_str())
+        })
+    });
+    let (node_source, sources) = match (&found_node, found_asm.flatten()) {
+        (Some(node), _) => {
+            println!("Module: {}", node.name);
+            println!("Source: {}", node.source.display());
+            println!("Kind:   {:?}", node.kind);
+            (node.source.clone(), sources)
+        }
+        (None, Some(file)) => {
+            println!("Module: {}", module_name);
+            println!("Source: {}", file.display());
+            println!("Kind:   Assembly");
+            (file.clone(), assembly.clone())
+        }
+        (None, None) => {
+            return Err(CmodError::Other(format!(
+                "module '{}' not found in source tree",
+                module_name
+            )))
+        }
+    };
     println!();
 
     // Ask the build itself: a dry run makes the same decisions `cmod build`
@@ -113,7 +140,7 @@ pub fn run(module_name: String, shell: &Shell, flags: &BuildFlags) -> Result<(),
         .filter(|e| e.source.as_ref().is_some_and(|s| sources.contains(s)))
         .filter(|e| {
             e.module.as_deref() == Some(module_name.as_str())
-                || e.source.as_ref() == Some(&node.source)
+                || e.source.as_ref() == Some(&node_source)
         })
         .collect();
 

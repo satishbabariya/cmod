@@ -273,6 +273,9 @@ pub struct TargetBuild {
     /// Compiler flags to add.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_flags: Vec<String>,
+    /// Assembly file patterns to add (ADR 0005).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assembly: Vec<String>,
     /// Keys a target build block may not set. Loading fails when this is
     /// not empty.
     #[serde(flatten)]
@@ -280,7 +283,13 @@ pub struct TargetBuild {
 }
 
 /// The keys a `[target.*.build]` block may set.
-pub const TARGET_BUILD_KEYS: &[&str] = &["sources", "exclude", "include_dirs", "extra_flags"];
+pub const TARGET_BUILD_KEYS: &[&str] = &[
+    "sources",
+    "exclude",
+    "include_dirs",
+    "extra_flags",
+    "assembly",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Package {
@@ -434,6 +443,11 @@ pub struct Build {
     /// Glob patterns for files to exclude from source discovery.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// The assembly files to build (ADR 0005): patterns with `exclude`'s
+    /// syntax, matched against each file's path relative to a source
+    /// directory and against its name. Assembly is never discovered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assembly: Vec<String>,
     /// Distributed build configuration.
     #[serde(default)]
     pub distributed: Option<DistributedBuildConfig>,
@@ -937,8 +951,8 @@ impl Manifest {
     ///   optional dependency, which `--features` also accepts, is not enough:
     ///   such a feature is visible to `cfg` only once declared, as in
     ///   `opt = ["dep:opt"]`;
-    /// - a `build` block may only set `sources`, `exclude`, `include_dirs`
-    ///   and `extra_flags` ([`TARGET_BUILD_KEYS`]);
+    /// - a `build` block may only set `sources`, `exclude`, `include_dirs`,
+    ///   `extra_flags` and `assembly` ([`TARGET_BUILD_KEYS`]);
     /// - a block with dependencies may only use platform keys, so the set of
     ///   packages to fetch never depends on the profile, the compiler or the
     ///   features (optional dependencies go under `[features]` and `dep:`);
@@ -1082,8 +1096,8 @@ impl Manifest {
     }
 
     /// The `[build]` settings for a build in `ctx`: the base `[build]` table
-    /// with the `sources`, `exclude`, `include_dirs` and `extra_flags` of
-    /// every matching `[target.*.build]` block appended to it.
+    /// with the `sources`, `exclude`, `include_dirs`, `extra_flags` and
+    /// `assembly` of every matching `[target.*.build]` block appended to it.
     ///
     /// Blocks are applied in the order of their key strings, so the result
     /// does not depend on how the file is laid out. When `[build]` names no
@@ -1114,6 +1128,7 @@ impl Manifest {
                 .include_dirs
                 .extend(block.include_dirs.iter().cloned());
             build.extra_flags.extend(block.extra_flags.iter().cloned());
+            build.assembly.extend(block.assembly.iter().cloned());
         }
         inactive.retain(|dir| !build.sources.contains(dir));
         build.inactive_sources = inactive;
@@ -1154,6 +1169,26 @@ impl Manifest {
         }
         build.inactive_sources = Vec::new();
         build
+    }
+
+    /// Every `assembly` pattern of the manifest, whether or not its block
+    /// matches a given build, with where it is set (`[build]` or
+    /// `[target.'<key>'.build]`), base first, then the blocks in key order
+    /// (ADR 0005: a pattern must match a file in every context).
+    pub fn assembly_patterns(&self) -> Vec<(String, String)> {
+        let base = self.build.iter().flat_map(|b| {
+            b.assembly
+                .iter()
+                .map(|p| ("[build]".to_string(), p.clone()))
+        });
+        let blocks = self.target.iter().flat_map(|(key, spec)| {
+            spec.build.iter().flat_map(move |b| {
+                b.assembly
+                    .iter()
+                    .map(move |p| (format!("[target.'{}'.build]", key), p.clone()))
+            })
+        });
+        base.chain(blocks).collect()
     }
 
     /// The source directories that only `[target.*.build]` blocks name
@@ -3235,6 +3270,96 @@ sources = ["src/unix"]"#,
             assert!(msg.contains(&format!("`{}`", name)), "{}", msg);
             assert!(msg.contains("extra_flags"), "{}", msg);
         }
+    }
+
+    // --- assembly (ADR 0005) ---
+
+    /// LLVM's choice of BLAKE3 flavour, as the llvm-blake3-asm fixture
+    /// writes it.
+    const BLAKE3_FLAVOURS: &str = r#"[target.'cfg(not(target_arch = "x86_64"))'.build]
+extra_flags = ["-DBLAKE3_NO_AVX512", "-DBLAKE3_NO_AVX2", "-DBLAKE3_NO_SSE41", "-DBLAKE3_NO_SSE2"]
+
+[target.'cfg(all(target_arch = "x86_64", compiler = "msvc"))'.build]
+assembly = ["blake3_*_x86-64_windows_msvc.asm"]
+
+[target.'cfg(all(target_arch = "x86_64", not(compiler = "msvc"), any(windows, target_os = "cygwin")))'.build]
+assembly = ["blake3_*_x86-64_windows_gnu.S"]
+
+[target.'cfg(all(target_arch = "x86_64", not(any(compiler = "msvc", windows, target_os = "cygwin"))))'.build]
+assembly = ["blake3_*_x86-64_unix.S"]
+"#;
+
+    /// Acceptance 5: for each triple and compiler, exactly one of the four
+    /// blocks matches, and it is the flavour LLVM's CMake picks.
+    #[test]
+    fn test_blake3_flavour_blocks_match_once() {
+        let manifest = Manifest::from_str(&manifest_with(BLAKE3_FLAVOURS)).unwrap();
+        let cases = [
+            ("x86_64-unknown-linux-gnu", Compiler::Clang, "unix.S"),
+            ("x86_64-apple-darwin", Compiler::Clang, "unix.S"),
+            ("x86_64-w64-mingw32", Compiler::Clang, "windows_gnu.S"),
+            ("x86_64-pc-cygwin", Compiler::Clang, "windows_gnu.S"),
+            ("x86_64-pc-windows-msvc", Compiler::Clang, "windows_gnu.S"),
+            (
+                "x86_64-unknown-linux-gnu",
+                Compiler::Msvc,
+                "windows_msvc.asm",
+            ),
+            ("x86_64-apple-darwin", Compiler::Msvc, "windows_msvc.asm"),
+            ("x86_64-w64-mingw32", Compiler::Msvc, "windows_msvc.asm"),
+            ("x86_64-pc-cygwin", Compiler::Msvc, "windows_msvc.asm"),
+            ("x86_64-pc-windows-msvc", Compiler::Msvc, "windows_msvc.asm"),
+            ("aarch64-apple-darwin", Compiler::Clang, "BLAKE3_NO"),
+            ("aarch64-unknown-linux-gnu", Compiler::Clang, "BLAKE3_NO"),
+            ("aarch64-apple-darwin", Compiler::Msvc, "BLAKE3_NO"),
+            ("aarch64-unknown-linux-gnu", Compiler::Msvc, "BLAKE3_NO"),
+        ];
+        for (triple, compiler, flavour) in cases {
+            let ctx = CfgContext::new(triple, Debug, compiler.clone(), Vec::<String>::new());
+            let matched = manifest.matched_build_blocks(&ctx).unwrap();
+            assert_eq!(matched.len(), 1, "{triple} {compiler}: {matched:?}");
+            let build = manifest.effective_build(&ctx).unwrap();
+            let chosen = build
+                .assembly
+                .iter()
+                .chain(build.extra_flags.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(chosen.contains(flavour), "{triple} {compiler}: {chosen}");
+        }
+    }
+
+    /// `assembly` is a `[build]` key, and a target block adds to it.
+    #[test]
+    fn test_assembly_patterns_fold_and_list() {
+        let manifest = Manifest::from_str(&manifest_with(
+            "[build]\nassembly = [\"common.S\"]\n\n[target.'cfg(unix)'.build]\nassembly = [\"x/*.S\"]\n\n[target.'cfg(windows)'.build]\nassembly = [\"w.asm\"]",
+        ))
+        .unwrap();
+        let build = manifest.effective_build(&ctx(LINUX, Debug, &[])).unwrap();
+        assert_eq!(build.assembly, ["common.S", "x/*.S"]);
+        let build = manifest.effective_build(&ctx(WINDOWS, Debug, &[])).unwrap();
+        assert_eq!(build.assembly, ["common.S", "w.asm"]);
+        assert_eq!(
+            manifest.assembly_patterns(),
+            [
+                ("[build]".to_string(), "common.S".to_string()),
+                (
+                    "[target.'cfg(unix)'.build]".to_string(),
+                    "x/*.S".to_string()
+                ),
+                (
+                    "[target.'cfg(windows)'.build]".to_string(),
+                    "w.asm".to_string()
+                ),
+            ]
+        );
+        // Written back only when set.
+        let text = manifest.to_toml_string().unwrap();
+        assert!(text.contains("assembly = [\"common.S\"]"), "{text}");
+        let plain = Manifest::from_str(&manifest_with("")).unwrap();
+        assert!(!plain.to_toml_string().unwrap().contains("assembly"));
     }
 
     #[test]

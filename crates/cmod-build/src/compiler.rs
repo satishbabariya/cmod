@@ -31,23 +31,20 @@ pub trait CompilerBackend: Send + Sync {
         None
     }
 
-    /// Compile a module interface unit to produce a PCM (precompiled module)
-    /// and an object file.
-    fn compile_interface(
-        &self,
-        source: &Path,
-        pcm_output: &Path,
-        obj_output: &Path,
-        dep_pcms: &[(&str, &Path)],
-    ) -> Result<(), CmodError>;
+    /// The commands that build `unit`, in the order they run: what
+    /// [`CompilerBackend::compile`] runs, and what `compile_commands.json`
+    /// lists (the first command, the one that reads the source). Building
+    /// them has no side effects.
+    ///
+    /// Fails for a unit this backend cannot build: a `.asm` file under
+    /// Clang or GCC, a `.S` or `.s` file under MSVC, or MSVC without
+    /// `ml64.exe` next to `cl.exe` (ADR 0005).
+    fn unit_commands(&self, unit: &CompileUnit<'_>) -> Result<Vec<UnitCommand>, CmodError>;
 
-    /// Compile a module implementation unit (or non-module TU) to an object file.
-    fn compile_implementation(
-        &self,
-        source: &Path,
-        obj_output: &Path,
-        dep_pcms: &[(&str, &Path)],
-    ) -> Result<(), CmodError>;
+    /// Build `unit`: prepare its side files (remove a stale dependency
+    /// file, write GCC's module mapper), then run
+    /// [`CompilerBackend::unit_commands`] as they are.
+    fn compile(&self, unit: &CompileUnit<'_>) -> Result<(), CmodError>;
 
     /// Link object files into a final artifact.
     fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError>;
@@ -126,17 +123,197 @@ fn msvc_source_dependencies_args(obj_output: &Path) -> [String; 2] {
     ]
 }
 
-/// `-MD -MF <obj>.d` for Clang and GCC. Removes a depfile left by an earlier
-/// compile first, so a compile that writes none can never report stale
-/// headers.
-fn make_depfile_args(obj_output: &Path) -> [String; 3] {
-    let path = depfile::depfile_path(obj_output, "d");
-    let _ = std::fs::remove_file(&path);
+/// `-MD -MF <obj>.d` for Clang and GCC.
+fn depfile_args(obj_output: &Path) -> [String; 3] {
     [
         "-MD".to_string(),
         "-MF".to_string(),
-        path.display().to_string(),
+        depfile::depfile_path(obj_output, "d").display().to_string(),
     ]
+}
+
+/// [`depfile_args`] for a compile about to run: removes the depfile an
+/// earlier compile left first, so a compile that writes none can never
+/// report stale headers.
+fn make_depfile_args(obj_output: &Path) -> [String; 3] {
+    remove_depfile(obj_output);
+    depfile_args(obj_output)
+}
+
+/// Remove the depfile an earlier compile of `obj_output` left.
+fn remove_depfile(obj_output: &Path) {
+    let _ = std::fs::remove_file(depfile::depfile_path(obj_output, "d"));
+}
+
+/// The language of an assembly source (ADR 0005), from its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AsmLanguage {
+    /// `.S` (preprocessed) or `.s`, assembled by the C compiler driver.
+    /// Shown as `"asm"`.
+    Asm,
+    /// `.asm`, MASM, assembled by MSVC's `ml64`. Shown as `"masm"`.
+    Masm,
+}
+
+impl AsmLanguage {
+    /// The language of `path`, or `None` when it is not an assembly source.
+    pub fn of(path: &Path) -> Option<Self> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("S" | "s") => Some(AsmLanguage::Asm),
+            Some("asm") => Some(AsmLanguage::Masm),
+            _ => None,
+        }
+    }
+}
+
+/// What one build step compiles.
+#[derive(Debug, Clone, Copy)]
+pub enum UnitKind<'a> {
+    /// A module interface or partition, which also writes `bmi`.
+    Interface { bmi: &'a Path },
+    /// A module implementation unit, or a C or C++ unit that is not a
+    /// module.
+    Implementation,
+    /// An assembly source (ADR 0005).
+    Assembly,
+}
+
+/// One unit for [`CompilerBackend::unit_commands`] and
+/// [`CompilerBackend::compile`].
+#[derive(Debug, Clone, Copy)]
+pub struct CompileUnit<'a> {
+    pub source: &'a Path,
+    pub kind: UnitKind<'a>,
+    /// The object file it writes.
+    pub obj: &'a Path,
+    /// BMIs it may import, as `(module name, BMI path)`, passed in this
+    /// order.
+    pub bmis: &'a [(&'a str, &'a Path)],
+}
+
+/// One command of a unit's build: a program and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl UnitCommand {
+    fn new(program: &Path, args: Vec<String>) -> Self {
+        UnitCommand {
+            program: program.to_path_buf(),
+            args,
+        }
+    }
+
+    /// The whole command line, program first, as `compile_commands.json`
+    /// writes it.
+    pub fn argv(&self) -> Vec<String> {
+        std::iter::once(self.program.display().to_string())
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+
+    /// A [`Command`] that runs it.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        command
+    }
+}
+
+/// `flags` less those `drop` matches. `-Xclang`, `-Xassembler` and
+/// `-Xpreprocessor` go together with the token after them when `drop`
+/// matches that token, so the option never applies to whatever follows.
+fn filter_flags(flags: &[String], drop: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut kept = Vec::with_capacity(flags.len());
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = &flags[i];
+        let pairs = matches!(flag.as_str(), "-Xclang" | "-Xassembler" | "-Xpreprocessor");
+        if pairs && i + 1 < flags.len() {
+            if !drop(&flags[i + 1]) {
+                kept.extend([flag.clone(), flags[i + 1].clone()]);
+            }
+            i += 2;
+            continue;
+        }
+        if !drop(flag) {
+            kept.push(flag.clone());
+        }
+        i += 1;
+    }
+    kept
+}
+
+/// The flags of a C unit under Clang: the C++ standard and module options
+/// go (`-std=c17 -x c` follow).
+fn c_flags(flags: &[String]) -> Vec<String> {
+    filter_flags(flags, |f| {
+        f.starts_with("-std=c++") || f.starts_with("-fmodule")
+    })
+}
+
+/// The flags of an assembly unit under Clang and GCC (ADR 0005): those of
+/// a C unit less any `-std=`, `-stdlib=` and module option (`-fmodule*`,
+/// which covers GCC's `-fmodules-ts`).
+fn asm_flags(flags: &[String]) -> Vec<String> {
+    filter_flags(flags, |f| {
+        f.starts_with("-std=") || f.starts_with("-stdlib=") || f.starts_with("-fmodule")
+    })
+}
+
+/// The include directories and defines among `flags`, for ml64: entries of
+/// the forms `-I<dir>`, `/I<dir>`, `-D<def>` and `/D<def>`, which is how
+/// cmod writes its own (generated and `include_dirs` directories,
+/// `include/`, dependencies, `CMOD_FEATURE_*`). Every other entry is a cl
+/// option, which ml64 is not given: the third list.
+pub fn masm_flags(flags: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut includes, mut defines, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    for flag in flags {
+        let value = |prefix: char| {
+            flag.strip_prefix('-')
+                .or_else(|| flag.strip_prefix('/'))
+                .and_then(|f| f.strip_prefix(prefix))
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(dir) = value('I') {
+            includes.push(dir.to_string());
+        } else if let Some(def) = value('D') {
+            defines.push(def.to_string());
+        } else {
+            others.push(flag.clone());
+        }
+    }
+    (includes, defines, others)
+}
+
+/// The error for a unit a backend cannot assemble.
+fn cannot_assemble(source: &Path, compiler: &str, why: &str) -> CmodError {
+    CmodError::BuildFailed {
+        reason: format!(
+            "cannot assemble {} with {}: {}",
+            source.display(),
+            compiler,
+            why
+        ),
+    }
+}
+
+/// Run `command` for `source`, failing with `what` and the program's
+/// output when it fails.
+fn run_unit_command(command: &UnitCommand, what: impl FnOnce() -> String) -> Result<(), CmodError> {
+    let status = command
+        .command()
+        .status()
+        .map_err(|e| CmodError::BuildFailed {
+            reason: format!("failed to run {}: {}", command.program.display(), e),
+        })?;
+    if !status.success() {
+        return Err(CmodError::BuildFailed { reason: what() });
+    }
+    Ok(())
 }
 
 /// One test binary for [`CompilerBackend::test_binary_command`].
@@ -371,131 +548,118 @@ impl CompilerBackend for ClangBackend {
         })
     }
 
-    fn compile_interface(
-        &self,
-        source: &Path,
-        pcm_output: &Path,
-        obj_output: &Path,
-        dep_pcms: &[(&str, &Path)],
-    ) -> Result<(), CmodError> {
-        // First pass: compile to PCM
-        // For .cc/.cpp/.cxx files, clang doesn't auto-detect module interface —
-        // we must explicitly specify the language with -x c++-module.
-        let needs_lang_override =
-            !matches!(source.extension().and_then(|e| e.to_str()), Some("cppm"));
-
-        let mut pcm_cmd = Command::new(&self.clang_path);
-        pcm_cmd.args(self.common_flags()).args(
-            dep_pcms
+    fn unit_commands(&self, unit: &CompileUnit<'_>) -> Result<Vec<UnitCommand>, CmodError> {
+        let fmodule_files = || {
+            unit.bmis
                 .iter()
-                .map(|(name, path)| format!("-fmodule-file={}={}", name, path.display())),
-        );
-        if needs_lang_override {
-            pcm_cmd.args(["-x", "c++-module"]);
+                .map(|(name, path)| format!("-fmodule-file={}={}", name, path.display()))
+        };
+        let source = unit.source.display().to_string();
+        let obj = unit.obj.display().to_string();
+        match unit.kind {
+            UnitKind::Interface { bmi } => {
+                // First pass: the BMI. For .cc/.cpp/.cxx files, clang does
+                // not detect a module interface, so the language is given
+                // with -x c++-module. This pass reads the headers.
+                let mut precompile = self.common_flags();
+                precompile.extend(fmodule_files());
+                if !matches!(
+                    unit.source.extension().and_then(|e| e.to_str()),
+                    Some("cppm")
+                ) {
+                    precompile.extend(["-x".to_string(), "c++-module".to_string()]);
+                }
+                precompile.extend(depfile_args(unit.obj));
+                precompile.extend([
+                    "--precompile".to_string(),
+                    "-o".to_string(),
+                    bmi.display().to_string(),
+                    source,
+                ]);
+                // Second pass: BMI to object. Dependency BMIs are still
+                // needed for modules that import other modules. This pass
+                // does not preprocess: include paths and macros in the
+                // common flags go unused, and clang warned about each one
+                // for every interface.
+                let mut object = self.common_flags();
+                object.extend(fmodule_files());
+                object.extend([
+                    "-Wno-unused-command-line-argument".to_string(),
+                    "-c".to_string(),
+                    "-o".to_string(),
+                    obj,
+                    bmi.display().to_string(),
+                ]);
+                Ok(vec![
+                    UnitCommand::new(&self.clang_path, precompile),
+                    UnitCommand::new(&self.clang_path, object),
+                ])
+            }
+            UnitKind::Implementation => {
+                let is_c_file = unit.source.extension().and_then(|e| e.to_str()) == Some("c");
+                let mut args = if is_c_file {
+                    // Plain C: the C++ standard and module flags go, and the
+                    // language is C.
+                    let mut args = c_flags(&self.common_flags());
+                    args.extend(["-std=c17", "-x", "c"].map(String::from));
+                    args
+                } else {
+                    let mut args = self.common_flags();
+                    args.extend(fmodule_files());
+                    args
+                };
+                args.extend(depfile_args(unit.obj));
+                args.extend(["-c".to_string(), "-o".to_string(), obj, source]);
+                Ok(vec![UnitCommand::new(&self.clang_path, args)])
+            }
+            UnitKind::Assembly => match AsmLanguage::of(unit.source) {
+                Some(AsmLanguage::Asm) => {
+                    // Through the driver, with no -x: it picks the language
+                    // from the extension, so Darwin keeps preprocessing .s.
+                    let mut args = asm_flags(&self.common_flags());
+                    // For a Linux target the driver hands a .s straight to
+                    // the assembler, which reports -O and each -D as unused:
+                    // an error under -Werror (ADR 0005).
+                    if unit.source.extension().and_then(|e| e.to_str()) == Some("s") {
+                        args.push("-Wno-unused-command-line-argument".to_string());
+                    }
+                    args.extend(["-c".to_string(), "-o".to_string(), obj, source]);
+                    Ok(vec![UnitCommand::new(&self.clang_path, args)])
+                }
+                Some(AsmLanguage::Masm) => Err(cannot_assemble(
+                    unit.source,
+                    "clang",
+                    "`.asm` files are MASM, which only MSVC's ml64 assembles",
+                )),
+                None => Err(cannot_assemble(
+                    unit.source,
+                    "clang",
+                    "not an assembly source (.S, .s or .asm)",
+                )),
+            },
         }
-        // The precompile step is the one that reads the headers; the second
-        // pass only reads the PCM.
-        pcm_cmd.args(make_depfile_args(obj_output));
-        let pcm_status = pcm_cmd
-            .arg("--precompile")
-            .arg("-o")
-            .arg(pcm_output)
-            .arg(source)
-            .status()
-            .map_err(|e| CmodError::BuildFailed {
-                reason: format!("failed to run clang++: {}", e),
-            })?;
-
-        if !pcm_status.success() {
-            return Err(CmodError::BuildFailed {
-                reason: format!("failed to compile module interface: {}", source.display()),
-            });
-        }
-
-        // Second pass: PCM to object file
-        // Dependency PCMs are still needed for modules that import other modules.
-        // This pass does not preprocess: include paths and macros in the
-        // common flags go unused, and clang warned about each one for every
-        // interface.
-        let obj_status = Command::new(&self.clang_path)
-            .args(self.common_flags())
-            .args(
-                dep_pcms
-                    .iter()
-                    .map(|(name, path)| format!("-fmodule-file={}={}", name, path.display())),
-            )
-            .arg("-Wno-unused-command-line-argument")
-            .arg("-c")
-            .arg("-o")
-            .arg(obj_output)
-            .arg(pcm_output)
-            .status()
-            .map_err(|e| CmodError::BuildFailed {
-                reason: format!("failed to run clang++: {}", e),
-            })?;
-
-        if !obj_status.success() {
-            return Err(CmodError::BuildFailed {
-                reason: format!("failed to compile PCM to object: {}", pcm_output.display()),
-            });
-        }
-
-        Ok(())
     }
 
-    fn compile_implementation(
-        &self,
-        source: &Path,
-        obj_output: &Path,
-        dep_pcms: &[(&str, &Path)],
-    ) -> Result<(), CmodError> {
-        let is_c_file = source
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e == "c")
-            .unwrap_or(false);
-
-        let mut cmd = Command::new(&self.clang_path);
-
-        if is_c_file {
-            // For plain C files, use C-compatible flags instead of C++ flags.
-            // Filter out -std=c++XX and module-related flags; add -std=c17.
-            let flags = self.common_flags();
-            for flag in &flags {
-                if flag.starts_with("-std=c++") || flag.starts_with("-fmodule") {
-                    continue;
+    fn compile(&self, unit: &CompileUnit<'_>) -> Result<(), CmodError> {
+        let commands = self.unit_commands(unit)?;
+        remove_depfile(unit.obj);
+        for (i, command) in commands.iter().enumerate() {
+            run_unit_command(command, || match (unit.kind, i) {
+                (UnitKind::Interface { .. }, 0) => format!(
+                    "failed to compile module interface: {}",
+                    unit.source.display()
+                ),
+                (UnitKind::Interface { bmi }, _) => {
+                    format!("failed to compile PCM to object: {}", bmi.display())
                 }
-                cmd.arg(flag);
-            }
-            cmd.arg("-std=c17");
-            // Force C language for unambiguous compilation
-            cmd.arg("-x").arg("c");
-        } else {
-            cmd.args(self.common_flags());
-            cmd.args(
-                dep_pcms
-                    .iter()
-                    .map(|(name, path)| format!("-fmodule-file={}={}", name, path.display())),
-            );
-        }
-
-        let status = cmd
-            .args(make_depfile_args(obj_output))
-            .arg("-c")
-            .arg("-o")
-            .arg(obj_output)
-            .arg(source)
-            .status()
-            .map_err(|e| CmodError::BuildFailed {
-                reason: format!("failed to run clang++: {}", e),
+                (UnitKind::Assembly, _) => {
+                    format!("failed to assemble: {}", unit.source.display())
+                }
+                (UnitKind::Implementation, _) => {
+                    format!("failed to compile: {}", unit.source.display())
+                }
             })?;
-
-        if !status.success() {
-            return Err(CmodError::BuildFailed {
-                reason: format!("failed to compile: {}", source.display()),
-            });
         }
-
         Ok(())
     }
 
@@ -702,27 +866,21 @@ impl GccBackend {
         primary_output: &Path,
         entries: &[(S, PathBuf)],
     ) -> Result<PathBuf, CmodError> {
-        let mut mapper_path = primary_output.as_os_str().to_owned();
-        mapper_path.push(".map");
-        let mapper_path = PathBuf::from(mapper_path);
+        let mapper_path = mapper_path(primary_output);
         if let Some(parent) = mapper_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&mapper_path, gcc_module_mapper(entries))?;
         Ok(mapper_path)
     }
+}
 
-    fn run_compile(&self, cmd: &mut Command, what: &Path) -> Result<(), CmodError> {
-        let status = cmd.status().map_err(|e| CmodError::BuildFailed {
-            reason: format!("failed to run g++ at {}: {}", self.gxx_path.display(), e),
-        })?;
-        if !status.success() {
-            return Err(CmodError::BuildFailed {
-                reason: format!("g++ failed to compile: {}", what.display()),
-            });
-        }
-        Ok(())
-    }
+/// The module mapper of a GCC compile whose primary output is
+/// `primary_output`: `<output>.map`.
+fn mapper_path(primary_output: &Path) -> PathBuf {
+    let mut path = primary_output.as_os_str().to_owned();
+    path.push(".map");
+    PathBuf::from(path)
 }
 
 /// A CMI (`.gcm`), or the module mapper of a compile writing `obj_output`
@@ -777,71 +935,102 @@ impl CompilerBackend for GccBackend {
         })
     }
 
-    fn compile_interface(
-        &self,
-        source: &Path,
-        pcm_output: &Path,
-        obj_output: &Path,
-        dep_pcms: &[(&str, &Path)],
-    ) -> Result<(), CmodError> {
-        // GCC emits the CMI and the object in one pass; the mapper routes the
-        // CMI to the plan's path and resolves imported modules' CMIs.
-        // The mapper keys on module names as written in source. Map the
-        // sanitized file stem and, when recoverable, the real declared module
-        // name — GCC accepts multiple mapper lines pointing at the same CMI.
-        let module_stem = pcm_output
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("module")
-            .to_string();
-        let mut entries: Vec<(String, PathBuf)> = vec![(module_stem, pcm_output.to_path_buf())];
-        entries.extend(
-            dep_pcms
-                .iter()
-                .map(|(n, p)| (n.to_string(), p.to_path_buf())),
-        );
-        if let Ok(content) = std::fs::read_to_string(source) {
-            if let Ok(Some(real_name)) = crate::runner::extract_module_name_from_content(&content) {
-                entries.push((real_name, pcm_output.to_path_buf()));
+    fn unit_commands(&self, unit: &CompileUnit<'_>) -> Result<Vec<UnitCommand>, CmodError> {
+        let mut args = match unit.kind {
+            UnitKind::Interface { bmi } => {
+                let mut args = self.config_flags();
+                args.push(format!("-fmodule-mapper={}", mapper_path(bmi).display()));
+                args.extend(depfile_args(unit.obj));
+                args.extend(["-x".to_string(), "c++".to_string()]);
+                args
             }
-        }
-
-        let mapper = self.write_mapper(pcm_output, &entries)?;
-
-        let mut cmd = Command::new(&self.gxx_path);
-        cmd.args(self.config_flags())
-            .arg(format!("-fmodule-mapper={}", mapper.display()))
-            .args(make_depfile_args(obj_output))
-            .arg("-x")
-            .arg("c++")
-            .arg("-c")
-            .arg("-o")
-            .arg(obj_output)
-            .arg(source);
-        self.run_compile(&mut cmd, source)
+            UnitKind::Implementation => {
+                let mut args = self.config_flags();
+                args.push(format!(
+                    "-fmodule-mapper={}",
+                    mapper_path(unit.obj).display()
+                ));
+                args.extend(depfile_args(unit.obj));
+                args
+            }
+            // Through the driver, which picks the language from the
+            // extension, with the flags of a C unit (ADR 0005).
+            UnitKind::Assembly => match AsmLanguage::of(unit.source) {
+                Some(AsmLanguage::Asm) => asm_flags(&self.config_flags()),
+                Some(AsmLanguage::Masm) => {
+                    return Err(cannot_assemble(
+                        unit.source,
+                        "gcc",
+                        "`.asm` files are MASM, which only MSVC's ml64 assembles",
+                    ))
+                }
+                None => {
+                    return Err(cannot_assemble(
+                        unit.source,
+                        "gcc",
+                        "not an assembly source (.S, .s or .asm)",
+                    ))
+                }
+            },
+        };
+        args.extend([
+            "-c".to_string(),
+            "-o".to_string(),
+            unit.obj.display().to_string(),
+            unit.source.display().to_string(),
+        ]);
+        Ok(vec![UnitCommand::new(&self.gxx_path, args)])
     }
 
-    fn compile_implementation(
-        &self,
-        source: &Path,
-        obj_output: &Path,
-        dep_pcms: &[(&str, &Path)],
-    ) -> Result<(), CmodError> {
-        let entries: Vec<(String, PathBuf)> = dep_pcms
-            .iter()
-            .map(|(n, p)| (n.to_string(), p.to_path_buf()))
-            .collect();
-        let mapper = self.write_mapper(obj_output, &entries)?;
-
-        let mut cmd = Command::new(&self.gxx_path);
-        cmd.args(self.config_flags())
-            .arg(format!("-fmodule-mapper={}", mapper.display()))
-            .args(make_depfile_args(obj_output))
-            .arg("-c")
-            .arg("-o")
-            .arg(obj_output)
-            .arg(source);
-        self.run_compile(&mut cmd, source)
+    fn compile(&self, unit: &CompileUnit<'_>) -> Result<(), CmodError> {
+        let commands = self.unit_commands(unit)?;
+        let bmis = || {
+            unit.bmis
+                .iter()
+                .map(|(n, p)| (n.to_string(), p.to_path_buf()))
+        };
+        match unit.kind {
+            UnitKind::Interface { bmi } => {
+                // GCC emits the CMI and the object in one pass; the mapper
+                // routes the CMI to the plan's path and resolves imported
+                // modules' CMIs. The mapper keys on module names as written
+                // in source. Map the sanitized file stem and, when
+                // recoverable, the real declared module name — GCC accepts
+                // multiple mapper lines pointing at the same CMI.
+                let module_stem = bmi
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("module")
+                    .to_string();
+                let mut entries: Vec<(String, PathBuf)> = vec![(module_stem, bmi.to_path_buf())];
+                entries.extend(bmis());
+                if let Ok(content) = std::fs::read_to_string(unit.source) {
+                    if let Ok(Some(real_name)) =
+                        crate::runner::extract_module_name_from_content(&content)
+                    {
+                        entries.push((real_name, bmi.to_path_buf()));
+                    }
+                }
+                self.write_mapper(bmi, &entries)?;
+                remove_depfile(unit.obj);
+            }
+            UnitKind::Implementation => {
+                let entries: Vec<(String, PathBuf)> = bmis().collect();
+                self.write_mapper(unit.obj, &entries)?;
+                remove_depfile(unit.obj);
+            }
+            UnitKind::Assembly => {}
+        }
+        for command in &commands {
+            let verb = match unit.kind {
+                UnitKind::Assembly => "assemble",
+                _ => "compile",
+            };
+            run_unit_command(command, || {
+                format!("g++ failed to {}: {}", verb, unit.source.display())
+            })?;
+        }
+        Ok(())
     }
 
     fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError> {
@@ -1091,6 +1280,67 @@ impl MsvcBackend {
         let _ = std::fs::remove_file(depfile::depfile_path(obj_output, "json"));
     }
 
+    /// The `ml64.exe` that assembles `.asm` sources (ADR 0005): the one
+    /// next to `cl.exe`, with no fallback to `PATH`, so it always belongs to
+    /// the toolchain that compiles. Fails, naming the directory, when it is
+    /// not there, and for a target that is not x86-64: x86 MASM (`ml.exe`)
+    /// and ARM64 (`armasm64.exe`, another syntax) are not supported.
+    pub fn ml64_path(&self) -> Result<PathBuf, CmodError> {
+        let fail = |why: String| CmodError::BuildFailed {
+            reason: format!("cannot assemble MASM sources: {}", why),
+        };
+        if let Some(target) = self.config.target.as_deref() {
+            let arch = target.split('-').next().unwrap_or_default();
+            if !matches!(arch, "x86_64" | "amd64" | "x64") {
+                return Err(fail(format!(
+                    "ml64 assembles x86-64 only, and the target is {} (x86 MASM and \
+                     ARM64's armasm64 are not supported)",
+                    target
+                )));
+            }
+        }
+        let Some(dir) = self.cl_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(fail(format!(
+                "ml64.exe must be next to cl.exe, and cl was found as `{}`, with no \
+                 directory (run from a VS developer environment)",
+                self.cl_path.display()
+            )));
+        };
+        let ml64 = dir.join("ml64.exe");
+        if ml64.is_file() {
+            return Ok(ml64);
+        }
+        let other = if dir.join("ml.exe").is_file() {
+            " (it has ml.exe: this is an x86 toolchain, and only x64's ml64 is supported)"
+        } else if dir.join("armasm64.exe").is_file() {
+            " (it has armasm64.exe: this is an ARM64 toolchain, and only x64's ml64 is supported)"
+        } else {
+            ""
+        };
+        Err(fail(format!(
+            "ml64.exe is not in {}, next to cl.exe{}",
+            dir.display(),
+            other
+        )))
+    }
+
+    /// Arguments of `ml64` for a `.asm` source (ADR 0005):
+    /// `/nologo /c [/Zi in debug] /I<dir>... /D<def>... /Fo<obj> /Ta<src>`.
+    /// The include directories and defines are those of the package's
+    /// flags ([`masm_flags`]); its other flags are cl options.
+    pub fn ml64_args(&self, source: &Path, obj_output: &Path) -> Vec<String> {
+        let mut args = vec!["/nologo".to_string(), "/c".to_string()];
+        if self.config.profile == Profile::Debug {
+            args.push("/Zi".to_string());
+        }
+        let (includes, defines, _) = masm_flags(&self.config.extra_flags);
+        args.extend(includes.into_iter().map(|dir| format!("/I{}", dir)));
+        args.extend(defines.into_iter().map(|def| format!("/D{}", def)));
+        args.push(format!("/Fo{}", obj_output.display()));
+        args.push(format!("/Ta{}", source.display()));
+        args
+    }
+
     /// Resolve a toolchain sibling of cl.exe (link.exe, lib.exe).
     ///
     /// Bare names are unsafe on PATH under Git Bash/MSYS, where coreutils'
@@ -1104,22 +1354,36 @@ impl MsvcBackend {
             .unwrap_or_else(|| PathBuf::from(name))
     }
 
-    fn run_cl(&self, args: &[String], what: &Path) -> Result<(), CmodError> {
-        let output = Command::new(&self.cl_path)
-            .args(args)
+    /// Run cl or ml64. Both print their diagnostics to stdout, which the
+    /// error carries.
+    fn run_msvc_tool(&self, command: &UnitCommand, what: &Path) -> Result<(), CmodError> {
+        let tool = command
+            .program
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let output = command
+            .command()
             .output()
             .map_err(|e| CmodError::BuildFailed {
                 reason: format!(
-                    "failed to run cl at {}: {} (MSVC builds need the VS developer \
+                    "failed to run {} at {}: {} (MSVC builds need the VS developer \
                      environment — run from a Developer Prompt or after vcvars)",
-                    self.cl_path.display(),
+                    tool,
+                    command.program.display(),
                     e
                 ),
             })?;
         if !output.status.success() {
             return Err(CmodError::BuildFailed {
                 reason: format!(
-                    "cl failed to compile {}: {}",
+                    "{} failed to {} {}: {}",
+                    tool,
+                    if tool.eq_ignore_ascii_case("ml64") {
+                        "assemble"
+                    } else {
+                        "compile"
+                    },
                     what.display(),
                     String::from_utf8_lossy(&output.stdout)
                 ),
@@ -1130,36 +1394,57 @@ impl MsvcBackend {
 }
 
 impl CompilerBackend for MsvcBackend {
-    fn compile_interface(
-        &self,
-        source: &Path,
-        pcm_output: &Path,
-        obj_output: &Path,
-        dep_pcms: &[(&str, &Path)],
-    ) -> Result<(), CmodError> {
-        if let Some(parent) = pcm_output.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if let Some(parent) = obj_output.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        Self::clear_source_dependencies(obj_output);
-        let args = self.interface_args(source, pcm_output, obj_output, dep_pcms);
-        self.run_cl(&args, source)
+    fn unit_commands(&self, unit: &CompileUnit<'_>) -> Result<Vec<UnitCommand>, CmodError> {
+        Ok(vec![match unit.kind {
+            UnitKind::Interface { bmi } => UnitCommand::new(
+                &self.cl_path,
+                self.interface_args(unit.source, bmi, unit.obj, unit.bmis),
+            ),
+            UnitKind::Implementation => UnitCommand::new(
+                &self.cl_path,
+                self.implementation_args(unit.source, unit.obj, unit.bmis),
+            ),
+            UnitKind::Assembly => match AsmLanguage::of(unit.source) {
+                Some(AsmLanguage::Masm) => {
+                    UnitCommand::new(&self.ml64_path()?, self.ml64_args(unit.source, unit.obj))
+                }
+                Some(AsmLanguage::Asm) => {
+                    return Err(cannot_assemble(
+                        unit.source,
+                        "msvc",
+                        "MSVC assembles only `.asm` (MASM) files with ml64; `.S` and `.s` \
+                         files are for Clang and GCC",
+                    ))
+                }
+                None => {
+                    return Err(cannot_assemble(
+                        unit.source,
+                        "msvc",
+                        "not an assembly source (.S, .s or .asm)",
+                    ))
+                }
+            },
+        }])
     }
 
-    fn compile_implementation(
-        &self,
-        source: &Path,
-        obj_output: &Path,
-        dep_pcms: &[(&str, &Path)],
-    ) -> Result<(), CmodError> {
-        if let Some(parent) = obj_output.parent() {
-            std::fs::create_dir_all(parent)?;
+    fn compile(&self, unit: &CompileUnit<'_>) -> Result<(), CmodError> {
+        let commands = self.unit_commands(unit)?;
+        let outputs = match unit.kind {
+            UnitKind::Interface { bmi } => vec![bmi, unit.obj],
+            _ => vec![unit.obj],
+        };
+        for output in outputs {
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        Self::clear_source_dependencies(obj_output);
-        let args = self.implementation_args(source, obj_output, dep_pcms);
-        self.run_cl(&args, source)
+        if !matches!(unit.kind, UnitKind::Assembly) {
+            Self::clear_source_dependencies(unit.obj);
+        }
+        for command in &commands {
+            self.run_msvc_tool(command, unit.source)?;
+        }
+        Ok(())
     }
 
     fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError> {
@@ -1637,6 +1922,279 @@ mod tests {
             .any(|a| a.contains("dep=") && a.contains("dep.ifc")));
         assert!(args.contains(&"src/main.cpp".to_string()));
         assert!(args.contains(&"/sourceDependencies".to_string()));
+    }
+
+    // --- Assembly sources (ADR 0005) ---
+
+    fn asm_unit<'a>(source: &'a str, obj: &'a str) -> CompileUnit<'a> {
+        CompileUnit {
+            source: Path::new(source),
+            kind: UnitKind::Assembly,
+            obj: Path::new(obj),
+            bmis: &[],
+        }
+    }
+
+    fn only_command(backend: &dyn CompilerBackend, unit: &CompileUnit<'_>) -> Vec<String> {
+        let commands = backend.unit_commands(unit).unwrap();
+        assert_eq!(commands.len(), 1, "{:?}", commands);
+        commands[0].args.clone()
+    }
+
+    fn package_config() -> BackendConfig {
+        BackendConfig {
+            cxx_standard: "20".to_string(),
+            profile: Profile::Release,
+            stdlib: Some("libc++".to_string()),
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+            extra_flags: [
+                "-DCMOD_FEATURE_FAST=1",
+                "-Ibuild/gen",
+                "-Iinclude",
+                "-Xclang",
+                "-fmodules-embed-all-files",
+                "-Werror",
+                "/DUSER=1",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// A `.S` unit goes through the driver with no `-x`, with the package's
+    /// flags less the C++ standard, the standard library and module options,
+    /// and no depfile.
+    #[test]
+    fn test_clang_assembles_preprocessed_assembly_with_c_flags() {
+        let backend = ClangBackend::from_config(&package_config());
+        let args = only_command(&backend, &asm_unit("src/f.S", "obj/f_S.o"));
+        assert_eq!(
+            args,
+            [
+                "--target=x86_64-unknown-linux-gnu",
+                "-O2",
+                "-DNDEBUG",
+                "-DCMOD_FEATURE_FAST=1",
+                "-Ibuild/gen",
+                "-Iinclude",
+                "-Werror",
+                "/DUSER=1",
+                "-c",
+                "-o",
+                "obj/f_S.o",
+                "src/f.S",
+            ]
+        );
+    }
+
+    /// A `.s` unit also gets `-Wno-unused-command-line-argument`, after the
+    /// package's flags (ADR 0005: `-O2` and `-D` are unused for Linux).
+    #[test]
+    fn test_clang_s_unit_silences_unused_arguments_after_the_flags() {
+        let backend = ClangBackend::from_config(&package_config());
+        let args = only_command(&backend, &asm_unit("src/f.s", "obj/f_s.o"));
+        let werror = args.iter().position(|a| a == "-Werror").unwrap();
+        let silence = args
+            .iter()
+            .position(|a| a == "-Wno-unused-command-line-argument")
+            .unwrap();
+        assert!(werror < silence, "{:?}", args);
+        assert_eq!(args[silence + 1..], ["-c", "-o", "obj/f_s.o", "src/f.s"]);
+    }
+
+    /// `-Xclang` goes with the module option after it, in C units too; a
+    /// pair whose value is kept stays whole.
+    #[test]
+    fn test_filter_drops_x_pairs_with_their_value() {
+        let flags: Vec<String> = [
+            "-Xclang",
+            "-fmodules-embed-all-files",
+            "-Xclang",
+            "-load",
+            "-Xclang",
+            "plugin.so",
+            "-Xpreprocessor",
+            "-std=c++20",
+            "-Xassembler",
+            "--noexecstack",
+            "-std=c++20",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            c_flags(&flags),
+            [
+                "-Xclang",
+                "-load",
+                "-Xclang",
+                "plugin.so",
+                "-Xassembler",
+                "--noexecstack"
+            ]
+        );
+        let backend = ClangBackend::from_config(&package_config());
+        let c = only_command(
+            &backend,
+            &CompileUnit {
+                source: Path::new("src/a.c"),
+                kind: UnitKind::Implementation,
+                obj: Path::new("obj/a.o"),
+                bmis: &[],
+            },
+        );
+        assert!(!c.iter().any(|a| a == "-Xclang"), "{:?}", c);
+        assert!(
+            c.windows(3).any(|w| w == ["-std=c17", "-x", "c"]),
+            "{:?}",
+            c
+        );
+        // C units keep `-stdlib=`, as before: only assembly drops it.
+        assert!(c.contains(&"-stdlib=libc++".to_string()), "{:?}", c);
+    }
+
+    /// GCC assembles `.S` through g++, without the C++ standard and
+    /// `-fmodules-ts`.
+    #[test]
+    fn test_gcc_assembles_through_the_driver() {
+        let backend = GccBackend::from_config(&package_config());
+        let args = only_command(&backend, &asm_unit("src/f.S", "obj/f_S.o"));
+        assert!(!args.iter().any(|a| a.starts_with("-std=")), "{:?}", args);
+        assert!(!args.contains(&"-fmodules-ts".to_string()), "{:?}", args);
+        assert!(!args.iter().any(|a| a.contains("mapper")), "{:?}", args);
+        assert!(args.contains(&"-Iinclude".to_string()), "{:?}", args);
+        assert_eq!(args[args.len() - 4..], ["-c", "-o", "obj/f_S.o", "src/f.S"]);
+    }
+
+    /// Each backend refuses the other's assembly.
+    #[test]
+    fn test_assembly_for_the_wrong_compiler_is_an_error() {
+        let clang = ClangBackend::from_config(&package_config());
+        let err = clang
+            .unit_commands(&asm_unit("src/f.asm", "f.o"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("src/f.asm") && err.contains("ml64"), "{err}");
+        let gcc = GccBackend::from_config(&package_config());
+        assert!(gcc.unit_commands(&asm_unit("src/f.asm", "f.o")).is_err());
+        let msvc = MsvcBackend::from_config(&package_config());
+        let err = msvc
+            .unit_commands(&asm_unit("src/f.S", "f.o"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("src/f.S") && err.contains(".asm"), "{err}");
+    }
+
+    /// ml64 gets the package's include directories and defines, cmod's and
+    /// the user's, as /I and /D, and nothing else; `/Zi` in debug.
+    #[test]
+    fn test_ml64_command_line() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        touch(&tmp.path().join("cl.exe"));
+        touch(&tmp.path().join("ml64.exe"));
+        let mut cfg = package_config();
+        cfg.target = Some("x86_64-pc-windows-msvc".to_string());
+        cfg.extra_flags
+            .extend(["/W4".to_string(), "-I".to_string()]);
+        let mut backend = MsvcBackend::from_config(&cfg);
+        backend.cl_path = tmp.path().join("cl.exe");
+        let commands = backend
+            .unit_commands(&asm_unit("src/f.asm", "obj/f_asm.o"))
+            .unwrap();
+        assert_eq!(commands[0].program, tmp.path().join("ml64.exe"));
+        assert_eq!(
+            commands[0].args,
+            [
+                "/nologo",
+                "/c",
+                "/Ibuild/gen",
+                "/Iinclude",
+                "/DCMOD_FEATURE_FAST=1",
+                "/DUSER=1",
+                "/Foobj/f_asm.o",
+                "/Tasrc/f.asm",
+            ]
+        );
+        assert_eq!(
+            masm_flags(&cfg.extra_flags).2,
+            [
+                "-Xclang",
+                "-fmodules-embed-all-files",
+                "-Werror",
+                "/W4",
+                "-I"
+            ]
+        );
+        cfg.profile = Profile::Debug;
+        let mut debug = MsvcBackend::from_config(&cfg);
+        debug.cl_path = tmp.path().join("cl.exe");
+        assert_eq!(
+            debug.ml64_args(Path::new("f.asm"), Path::new("f.o"))[..3],
+            ["/nologo", "/c", "/Zi"]
+        );
+    }
+
+    /// ml64 must be next to cl: no PATH fallback, and the error names the
+    /// directory. x86 and ARM64 toolchains are named as unsupported.
+    #[test]
+    fn test_ml64_missing_next_to_cl_is_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        touch(&tmp.path().join("cl.exe"));
+        let mut backend = MsvcBackend::from_config(&BackendConfig {
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            ..Default::default()
+        });
+        backend.cl_path = tmp.path().join("cl.exe");
+        let err = backend
+            .unit_commands(&asm_unit("src/f.asm", "f.o"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ml64.exe is not in") && err.contains(&tmp.path().display().to_string()),
+            "{err}"
+        );
+        touch(&tmp.path().join("ml.exe"));
+        let err = backend.ml64_path().unwrap_err().to_string();
+        assert!(err.contains("x86 toolchain"), "{err}");
+
+        let arm = MsvcBackend::from_config(&BackendConfig {
+            target: Some("aarch64-pc-windows-msvc".to_string()),
+            ..Default::default()
+        });
+        let err = arm.ml64_path().unwrap_err().to_string();
+        assert!(err.contains("x86-64 only"), "{err}");
+    }
+
+    /// Building commands has no side effects: the depfile of an earlier
+    /// compile stays until `compile` runs.
+    #[test]
+    fn test_unit_commands_leave_the_build_directory_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let obj = tmp.path().join("a.o");
+        let depfile = depfile::depfile_path(&obj, "d");
+        touch(&depfile);
+        let backend = ClangBackend::from_config(&package_config());
+        backend
+            .unit_commands(&CompileUnit {
+                source: Path::new("src/a.cpp"),
+                kind: UnitKind::Implementation,
+                obj: &obj,
+                bmis: &[],
+            })
+            .unwrap();
+        assert!(depfile.exists());
+    }
+
+    #[test]
+    fn test_asm_language_of() {
+        assert_eq!(AsmLanguage::of(Path::new("a.S")), Some(AsmLanguage::Asm));
+        assert_eq!(AsmLanguage::of(Path::new("a.s")), Some(AsmLanguage::Asm));
+        assert_eq!(AsmLanguage::of(Path::new("a.asm")), Some(AsmLanguage::Masm));
+        assert_eq!(AsmLanguage::of(Path::new("a.c")), None);
+        assert_eq!(
+            serde_json::to_string(&AsmLanguage::Masm).unwrap(),
+            "\"masm\""
+        );
     }
 
     #[test]

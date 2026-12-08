@@ -91,7 +91,17 @@ fn package_commands(
     let src_dirs = root.build.source_dirs(&config.root);
     let sources = runner::discover_build_sources(&config.root, &root.build)?;
 
-    if sources.is_empty() {
+    // The build's own flags: the database must describe the commands
+    // `cmod build` runs, or clangd sees different headers and macros.
+    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, defines);
+    let assembly = super::common::package_assembly(
+        &config.root,
+        &config.manifest,
+        &root.build,
+        &compiler_kind,
+    )?;
+
+    if sources.is_empty() && assembly.is_empty() {
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
         shell.warn(format!("no source files found in {}", dirs.join(", ")));
         return Ok(None);
@@ -99,10 +109,6 @@ fn package_commands(
 
     let build_dir = config.build_dir();
     let build_type = root.build.build_type.unwrap_or_default();
-
-    // The build's own flags: the database must describe the commands
-    // `cmod build` runs, or clangd sees different headers and macros.
-    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, defines);
     let bmi_ext = make_backend(compiler_kind.clone(), &backend_cfg)?.bmi_extension();
 
     // Dependencies as the build sees them (without building them): path
@@ -126,7 +132,7 @@ fn package_commands(
     let graph = build_module_graph(&sources, &config.manifest.package.name, scan.as_ref())?;
     graph.validate()?;
 
-    let plan = BuildPlan::from_graph(
+    let plan = BuildPlan::from_graph_with_assembly(
         &graph,
         &build_dir,
         &target,
@@ -134,9 +140,10 @@ fn package_commands(
         build_type,
         Some(&config.manifest.package.name),
         backend.bmi_extension(),
+        &assembly,
     )?;
 
-    Ok(Some(plan.compile_commands(backend.as_ref(), &config.root)))
+    Ok(Some(plan.compile_commands(backend.as_ref(), &config.root)?))
 }
 
 /// Generate the headers of the dependencies in `deps` that have
@@ -223,7 +230,7 @@ fn workspace_commands(
         let scan = SourceScan::for_backend(backend.as_ref(), &mb.build_dir, true);
         let graph = build_module_graph(&mb.sources, &member.name, scan.as_ref())?;
         graph.validate()?;
-        let plan = BuildPlan::from_graph(
+        let plan = BuildPlan::from_graph_with_assembly(
             &graph,
             &mb.build_dir,
             &mb.target,
@@ -231,8 +238,9 @@ fn workspace_commands(
             mb.build_type,
             Some(&member.name),
             backend.bmi_extension(),
+            &mb.assembly,
         )?;
-        commands.extend(plan.compile_commands(backend.as_ref(), &config.root));
+        commands.extend(plan.compile_commands(backend.as_ref(), &config.root)?);
 
         // Where the member's BMIs go, from its plan: a database written
         // before the first build must name them too.
