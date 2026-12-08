@@ -3569,6 +3569,73 @@ fn test_workspace_locks_members_build_dependencies() {
     );
 }
 
+/// A member's path dependency on another member is relative to the
+/// member: it is locked from that member's directory, with its own edges
+/// (#188). Two members naming one dependency at different directories
+/// are an error naming both.
+#[test]
+fn test_workspace_member_path_dependencies_are_locked_with_their_edges() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let package = |name: &str, kind: &str, deps: &str| {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+                 [build]\ntype = \"{kind}\"\n{deps}"
+            ),
+        )
+        .unwrap();
+    };
+    package(
+        "app",
+        "binary",
+        "\n[dependencies]\ncalc = { path = \"../calc\" }\n",
+    );
+    package(
+        "calc",
+        "static-lib",
+        "\n[dependencies]\nsupport = { path = \"../support\" }\n",
+    );
+    package("support", "static-lib", "");
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+         [workspace]\nmembers = [\"app\", \"calc\", \"support\"]\n",
+    )
+    .unwrap();
+    let output = run_cmod(root, &["resolve"]);
+    assert!(output.status.success(), "{:?}", output);
+    let lock = cmod_core::lockfile::Lockfile::load(&root.join("cmod.lock")).unwrap();
+    let calc = lock.find_package("calc").unwrap();
+    assert_eq!(calc.repo.as_deref(), Some("path:calc"));
+    assert_eq!(calc.deps, ["support"]);
+    assert!(lock.find_package("support").is_some());
+    let output = run_cmod(root, &["--locked", "resolve"]);
+    assert!(output.status.success(), "{:?}", output);
+
+    // A second member naming `calc` at another directory.
+    package(
+        "other",
+        "binary",
+        "\n[dependencies]\ncalc = { path = \"../support\" }\n",
+    );
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+         [workspace]\nmembers = [\"app\", \"calc\", \"support\", \"other\"]\n",
+    )
+    .unwrap();
+    let output = run_cmod(root, &["resolve"]);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        err.contains("'calc'") && err.contains("member 'app'") && err.contains("member 'other'"),
+        "{err}"
+    );
+}
+
 /// ADR 0006: `[build-dependencies]` without a tool step changes nothing a
 /// target build reads: `mkinc` is locked, and neither built nor linked
 /// into `calc` (two `main`s would not link).

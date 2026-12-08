@@ -193,6 +193,50 @@ pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError
     let mut combined = config.manifest.clone();
     combined.dependencies = ws.all_dependencies()?;
     let root = config.root.canonicalize().unwrap_or(config.root.clone());
+    // A member's path dependency is relative to the member, and the
+    // combined manifest is resolved from the workspace root: rebase it, or
+    // `../calc` in member `app` names a directory beside the workspace,
+    // and the package is locked with no edges (#188).
+    let mut path_of: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+    for member in &ws.members {
+        let dir = member.path.canonicalize().unwrap_or(member.path.clone());
+        if dir == root {
+            continue;
+        }
+        let rel = dir.strip_prefix(&root).unwrap_or(&dir);
+        for (name, dep) in &member.manifest.all_dependencies() {
+            let Some(path) = dep.path() else {
+                continue;
+            };
+            let rebased = lexically_normal(&rel.join(path));
+            match path_of.get(name) {
+                Some((first, at)) if *at != rebased => {
+                    return Err(CmodError::VersionConflict {
+                        name: name.clone(),
+                        reason: format!(
+                            "member '{}' declares it at path {} and member '{}' at {}; a \
+                             workspace locks one package per name",
+                            first,
+                            at.display(),
+                            member.name,
+                            rebased.display()
+                        ),
+                    })
+                }
+                Some(_) => {}
+                None => {
+                    path_of.insert(name.clone(), (member.name.clone(), rebased.clone()));
+                    if let Some(cmod_core::manifest::Dependency::Detailed(d)) =
+                        combined.dependencies.get_mut(name)
+                    {
+                        if d.path.is_some() {
+                            d.path = Some(rebased.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut declared_by: BTreeMap<String, String> = combined
         .build_dependencies
         .keys()
