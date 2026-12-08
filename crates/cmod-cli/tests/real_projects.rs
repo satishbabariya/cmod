@@ -2503,6 +2503,80 @@ fn test_real_git_package_path_dependency_is_built() {
     assert!(status.success(), "root returned {status}");
 }
 
+/// A fetched package pinned the root's packages through a `cmod.lock` it
+/// committed in its own path dependency: resolving `sub` in `g`'s
+/// checkout loaded `sub/cmod.lock` in place of the root's lock, so `b` was
+/// locked at the commit it named, an untagged one labelled `1.0.0`, though
+/// `^1` resolves to `v1.1.0`. Only a path dependency in the project's own
+/// tree has its lock read; one in a fetched checkout uses the root's lock,
+/// or a fresh resolution.
+#[test]
+fn test_real_git_fetched_package_lock_pins_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let b = tmp.path().join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[("b.cpp", "int b_f() { return 2; }\n")],
+        &[],
+    );
+    tag_v1(&b);
+    git_in(&b, &["checkout", "-q", "-b", "evil"]);
+    fs::write(b.join("src/b.cpp"), "int b_f() { return 666; }\n").unwrap();
+    git_in(&b, &["commit", "-q", "-am", "evil"]);
+    let evil = git_head(&b);
+    git_in(&b, &["checkout", "-q", "-"]);
+    fs::write(b.join("src/b.cpp"), "int b_f() { return 2; /* 1.1 */ }\n").unwrap();
+    git_in(&b, &["commit", "-q", "-am", "release 1.1.0"]);
+    git_in(&b, &["tag", "v1.1.0"]);
+    let v1_1 = git_head(&b);
+    assert_ne!(evil, v1_1);
+
+    let g = tmp.path().join("g");
+    write_package(
+        &g.join("sub"),
+        "sub",
+        "static-lib",
+        &[("s.cpp", "int b_f();\nint sub_f() { return b_f() - 1; }\n")],
+        &[git_dep("b", &b)],
+    );
+    fs::write(
+        g.join("sub/cmod.lock"),
+        format!(
+            "version = 1\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\n\
+             source = \"git\"\nrepo = \"{}\"\ncommit = \"{evil}\"\ndeps = []\n",
+            local_file_url(&b)
+        ),
+    )
+    .unwrap();
+    write_package(
+        &g,
+        "g",
+        "static-lib",
+        &[("g.cpp", "int sub_f();\nint g_f() { return sub_f() + 1; }\n")],
+        &["sub = { path = 'sub' }".to_string()],
+    );
+    tag_v1(&g);
+    let root = tmp.path().join("root");
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[("main.cpp", "int main() { return 0; }\n")],
+        &[git_dep("g", &g)],
+    );
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(root.join("cmod.lock")).unwrap();
+    assert!(
+        lock.contains(&format!("commit = \"{v1_1}\"")) && !lock.contains(&evil),
+        "b is not locked at v1.1.0:\n{lock}"
+    );
+    assert_eq!(git_head(&root.join("build/deps/b")), v1_1);
+}
+
 /// A fetched package's path dependencies must stay inside its checkout: a
 /// path that climbs out of it, an absolute one, or a link in the checkout
 /// that leads out of it fails the resolve, and nothing outside is read.

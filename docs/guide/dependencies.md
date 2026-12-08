@@ -99,7 +99,7 @@ Produces:
 my-utils = { path = "./libs/utils" }
 ```
 
-A path is relative to the manifest that declares it. A git dependency can use its own sub-packages by path (`sub = { path = "sub" }` in its `cmod.toml`): they are resolved and built in its checkout and locked as declared (`repo = "path:sub"`). Such a path must stay inside the dependency's repository: an absolute path, `..` that climbs out of it, or a link that leads out of it (or nowhere), even above a directory that does not exist, is a security error (exit code 3). A path dependency without a `cmod.toml` in its own directory is not built.
+A path is relative to the manifest that declares it. A git dependency can use its own sub-packages by path (`sub = { path = "sub" }` in its `cmod.toml`): they are resolved and built in its checkout and locked as declared (`repo = "path:sub"`). Such a path must stay inside the dependency's repository: an absolute path, `..` that climbs out of it, or a link that leads out of it (or nowhere), even above a directory that does not exist, is a security error (exit code 3). A path dependency without a `cmod.toml` in its own directory is not built. A path dependency's own `cmod.lock` is read for its dependencies only when it is in your project's tree: one committed inside a git dependency is ignored, so a fetched package cannot pin what your build gets.
 
 ### With features
 

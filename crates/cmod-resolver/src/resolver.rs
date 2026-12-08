@@ -794,9 +794,12 @@ impl Resolver {
         // As for git dependencies, a manifest that does not load is an error.
         if dep_manifest_path.exists() {
             let dep_manifest = Manifest::load(&dep_manifest_path)?;
-            // Load the path dep's own lockfile if it has one
+            // Load the path dep's own lockfile if it has one, and it is in
+            // the project's own tree: a fetched package's lock must not pin
+            // commits for the root's build, so one in a checkout is not
+            // read, and the root's lock (or a fresh resolution) decides.
             let dep_lock_path = path.join("cmod.lock");
-            let dep_lock = if dep_lock_path.exists() {
+            let dep_lock = if at.checkout.is_none() && dep_lock_path.exists() {
                 Lockfile::load(&dep_lock_path).ok()
             } else {
                 None
