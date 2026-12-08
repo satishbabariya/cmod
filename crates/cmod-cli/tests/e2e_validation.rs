@@ -4850,3 +4850,730 @@ fn test_e2e_workspace_member_generated_headers() {
         assert!(gen < stale, "{args:?}");
     }
 }
+
+// ─── Group 33: Assembly Sources (ADR 0005) ──────────────────────────────────
+
+/// The `llvm-blake3-asm` fixture (tests/fixtures/llvm) in a temporary
+/// directory, each package with its own cache there: the library's
+/// directory and its driver's.
+fn blake3_asm_fixture() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let lib = tmp.path().join("llvm-blake3-asm");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/llvm/llvm-blake3-asm"),
+        &lib,
+    );
+    let driver = lib.join("driver");
+    for (dir, cache) in [(&lib, "lib-cache"), (&driver, "driver-cache")] {
+        let manifest = fs::read_to_string(dir.join("cmod.toml")).unwrap();
+        fs::write(
+            dir.join("cmod.toml"),
+            format!(
+                "{manifest}\n[cache]\nlocal_path = '{}'\n",
+                tmp.path().join(cache).display()
+            ),
+        )
+        .unwrap();
+    }
+    (tmp, lib, driver)
+}
+
+/// The fixture driver's `hash` lines, as every build must print them.
+fn expected_blake3_hashes() -> String {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/llvm/llvm-blake3-asm/driver/expected-hashes.txt"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n")
+}
+
+/// The lines of `out` that start with `prefix`, each with its newline.
+fn lines_starting(out: &str, prefix: &str) -> String {
+    out.lines()
+        .filter(|l| l.starts_with(prefix))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// A target this host can build x86-64 code for and run it: the triple,
+/// and the command that runs a binary built for it (Rosetta 2 on Apple
+/// Silicon). `None` elsewhere.
+fn x86_64_runner() -> Option<(&'static str, Vec<&'static str>)> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some(("x86_64-unknown-linux-gnu", vec![])),
+        ("macos", "x86_64") => Some(("x86_64-apple-darwin", vec![])),
+        ("macos", "aarch64") => Command::new("arch")
+            .args(["-x86_64", "/usr/bin/true"])
+            .status()
+            .is_ok_and(|s| s.success())
+            .then(|| ("x86_64-apple-darwin", vec!["arch", "-x86_64"])),
+        _ => None,
+    }
+}
+
+/// Run `binary` with `prefix` (see [`x86_64_runner`]) and return its
+/// stdout; it must succeed.
+fn run_binary(prefix: &[&str], binary: &Path) -> String {
+    let mut command = match prefix.split_first() {
+        Some((program, args)) => {
+            let mut command = Command::new(program);
+            command.args(args).arg(binary);
+            command
+        }
+        None => Command::new(binary),
+    };
+    let output = command.output().expect("failed to run the binary");
+    assert!(
+        output.status.success(),
+        "{}: {}{}",
+        binary.display(),
+        stdout(&output),
+        stderr(&output)
+    );
+    stdout(&output)
+}
+
+/// The defined global symbols `nm` lists for `archive`, without Mach-O's
+/// leading underscore.
+fn global_symbols(nm: &Path, archive: &Path) -> Vec<String> {
+    let output = Command::new(nm)
+        .args(["--defined-only", "--extern-only"])
+        .arg(archive)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    stdout(&output)
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let (_, kind, name) = (parts.next()?, parts.next()?, parts.next()?);
+            (kind == "T").then(|| name.trim_start_matches('_').to_string())
+        })
+        .collect()
+}
+
+/// The assembly functions of LLVM's BLAKE3 (ADR 0005, acceptance 1).
+const BLAKE3_ASM_SYMBOLS: [&str; 7] = [
+    "llvm_blake3_hash_many_sse2",
+    "llvm_blake3_hash_many_sse41",
+    "llvm_blake3_hash_many_avx2",
+    "llvm_blake3_hash_many_avx512",
+    "llvm_blake3_compress_in_place_sse2",
+    "llvm_blake3_compress_in_place_sse41",
+    "llvm_blake3_compress_in_place_avx512",
+];
+
+/// Acceptance 1 and 3: the driver prints the same hashes natively (no
+/// assembly on arm64; the `_unix.S` files on x86-64 Linux), and built for
+/// x86-64, where the four `_unix.S` files are assembled, their functions
+/// are defined in the archive, and each one the CPU runs (under Rosetta 2
+/// on Apple Silicon: SSE2 and SSE4.1) matches the portable code.
+#[test]
+fn test_e2e_blake3_asm_hashes_match_with_and_without_assembly() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let (_tmp, lib, driver) = blake3_asm_fixture();
+    let expected = expected_blake3_hashes();
+
+    let output = run_cmod_with_llvm(&driver, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let native = run_binary(&[], &driver.join("build/debug/b3sum"));
+    eprintln!("native:\n{native}");
+    assert_eq!(lines_starting(&native, "hash "), expected);
+    let x86_host = std::env::consts::ARCH == "x86_64";
+    assert_eq!(native.contains("isa sse2: ran, matches portable"), x86_host);
+
+    let Some((triple, prefix)) = x86_64_runner() else {
+        eprintln!("Skipping the x86-64 build: this host cannot run x86-64 code");
+        return;
+    };
+    let output = run_cmod_with_llvm(&driver, &["--target", triple, "-v", "build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    for isa in ["sse2", "sse41", "avx2", "avx512"] {
+        let file = format!("blake3_{isa}_x86-64_unix.S");
+        assert!(
+            err.lines()
+                .any(|l| l.contains("Assembled") && l.ends_with(&file)),
+            "{isa}: {err}"
+        );
+    }
+    assert!(
+        !err.contains("windows_gnu") && !err.contains("windows_msvc"),
+        "{err}"
+    );
+    if let Some(nm) = llvm_nm() {
+        let symbols = global_symbols(&nm, &lib.join("build/debug/libllvm-blake3.a"));
+        for symbol in BLAKE3_ASM_SYMBOLS {
+            assert!(symbols.iter().any(|s| s == symbol), "{symbol}: {symbols:?}");
+        }
+    }
+    let x86 = run_binary(&prefix, &driver.join("build/debug/b3sum"));
+    eprintln!("{triple}:\n{x86}");
+    assert_eq!(lines_starting(&x86, "hash "), expected);
+    assert!(x86.contains("isa sse2: ran, matches portable"), "{x86}");
+    assert!(x86.contains("isa sse41: ran, matches portable"), "{x86}");
+    assert!(!x86.contains("MISMATCH"), "{x86}");
+}
+
+/// Acceptance 6: assembly is assembled on every build and never cached. A
+/// second build reassembles the four `.S` files, links nothing and leaves
+/// the binary's bytes as they were; after `cmod clean` the C units come
+/// back from the cache and the assembly is assembled; no cache entry holds
+/// an assembly object; a dry run lists the assembly as reassembled and
+/// does not list the link.
+#[test]
+fn test_e2e_assembly_is_reassembled_and_never_cached() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let Some((triple, _)) = x86_64_runner() else {
+        eprintln!("Skipping: no x86-64 target on this host");
+        return;
+    };
+    let (tmp, lib, driver) = blake3_asm_fixture();
+    let build = |args: &[&str]| {
+        let mut all = vec!["--target", triple];
+        all.extend_from_slice(args);
+        let output = run_cmod_with_llvm(&driver, &all);
+        assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
+        stderr(&output)
+    };
+    let assembled = |err: &str| err.lines().filter(|l| l.contains("Assembled")).count();
+    let binary = driver.join("build/debug/b3sum");
+
+    build(&["build"]);
+    let first = fs::read(&binary).unwrap();
+    let err = build(&["-v", "build"]);
+    assert_eq!(assembled(&err), 4, "{err}");
+    assert!(!err.contains("Linked"), "{err}");
+    assert!(err.contains("4 assembled, 4 up-to-date"), "{err}");
+    assert_eq!(fs::read(&binary).unwrap(), first);
+
+    // No cache entry holds an assembly object; the C units' objects are
+    // there.
+    let cached: Vec<String> = walkdir::WalkDir::new(tmp.path().join("lib-cache"))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(cached.iter().any(|f| f.ends_with("_c.o")), "{cached:?}");
+    assert!(
+        !cached
+            .iter()
+            .any(|f| f.contains("_S.o") || f.contains("x86-64")),
+        "{cached:?}"
+    );
+
+    let output = run_cmod_with_llvm(&lib, &["clean"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = build(&["-v", "build"]);
+    assert_eq!(assembled(&err), 4, "{err}");
+    let restored = err
+        .lines()
+        .filter(|l| l.trim_start().starts_with("Cached") && l.ends_with(".c"))
+        .count();
+    assert_eq!(restored, 4, "{err}");
+
+    let output = run_cmod_with_llvm(&driver, &["--target", triple, "build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    let reassembled = out
+        .lines()
+        .filter(|l| {
+            l.starts_with("rebuild     assembly (")
+                && l.ends_with("_unix.S): assembly is reassembled on every build")
+        })
+        .count();
+    assert_eq!(reassembled, 4, "{out}");
+    assert!(!out.contains("rebuild     link"), "{out}");
+    assert!(out.contains("4 of 11 build steps would run"), "{out}");
+}
+
+/// Acceptance 8: a `.s` unit builds for `x86_64-unknown-linux-gnu` in a
+/// package with `-Werror`, in debug and release, though Clang reports the
+/// profile's `-O` and `-D` flags as unused for it.
+#[test]
+fn test_e2e_s_unit_builds_with_werror_for_linux() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(
+        tmp.path(),
+        "werror",
+        "assembly = [\"f.s\"]\nextra_flags = [\"-Werror\"]\n\
+         [features]\ndefault = [\"fast\"]\nfast = []\n",
+    );
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        manifest.replace("type = \"binary\"", "type = \"static-lib\""),
+    )
+    .unwrap();
+    fs::write(tmp.path().join("src/f.s"), ".text\n.globl f\nf:\n  ret\n").unwrap();
+    for args in [&["build"][..], &["build", "--release"][..]] {
+        let mut all = vec!["--target", "x86_64-unknown-linux-gnu"];
+        all.extend_from_slice(args);
+        let output = run_cmod_with_llvm(tmp.path(), &all);
+        assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
+    }
+}
+
+/// The source of `asm_answer`, which returns 42, for the host's
+/// architecture.
+const ANSWER_S: &str =
+    "#if defined(__APPLE__)\n#define SYM(x) _##x\n#else\n#define SYM(x) x\n#endif\n\
+#if defined(__ELF__)\n.section .note.GNU-stack,\"\",%progbits\n#endif\n\
+.text\n.globl SYM(asm_answer)\nSYM(asm_answer):\n\
+#if defined(__aarch64__)\n  mov w0, #42\n  ret\n\
+#elif defined(__x86_64__)\n  movl $42, %eax\n  ret\n\
+#else\n#error unsupported architecture\n#endif\n";
+
+/// Acceptance 10: an assembly file no pattern lists is not built and
+/// `cmod check` names it; `fmt` and `tidy` never see a listed one; a test
+/// binary links the package's assembly objects.
+#[test]
+fn test_e2e_assembly_is_listed_not_discovered() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(tmp.path(), "listed", "assembly = [\"answer.S\"]\n");
+    let src = tmp.path().join("src");
+    fs::write(src.join("answer.S"), ANSWER_S).unwrap();
+    // Not assembly at all: building it would fail.
+    fs::write(src.join("stray.S"), "this is not assembly\n").unwrap();
+    fs::write(
+        src.join("main.c"),
+        "int asm_answer(void);\nint main(void) { return asm_answer() == 42 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(tmp.path().join("tests")).unwrap();
+    fs::write(
+        tmp.path().join("tests/answer.cpp"),
+        "extern \"C\" int asm_answer();\nint main() { return asm_answer() == 42 ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(Command::new(tmp.path().join("build/debug/listed"))
+        .status()
+        .unwrap()
+        .success());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("stray.S: not built"), "{err}");
+    assert!(!err.contains("answer.S"), "{err}");
+
+    let output = run_cmod_with_llvm(tmp.path(), &["plan"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let plan: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let languages: Vec<(String, String)> = plan
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| {
+            let source = Path::new(n["source"].as_str()?).file_name()?;
+            Some((
+                source.to_string_lossy().into_owned(),
+                n["language"].as_str().unwrap_or("-").to_string(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        languages,
+        [
+            ("main.c".to_string(), "-".to_string()),
+            ("answer.S".to_string(), "asm".to_string())
+        ]
+    );
+
+    let output = run_cmod_with_llvm(tmp.path(), &["tidy"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let all = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(!all.contains(".S"), "{all}");
+    if has_clang_format() {
+        let output = run_cmod_with_llvm(tmp.path(), &["fmt"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(fs::read_to_string(src.join("answer.S")).unwrap(), ANSWER_S);
+        assert_eq!(
+            fs::read_to_string(src.join("stray.S")).unwrap(),
+            "this is not assembly\n"
+        );
+    }
+
+    // The test binary links the package's objects, the assembly's too.
+    let output = run_cmod_with_llvm(tmp.path(), &["test"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+/// Acceptance 11: `src/foo.S` does not make `import foo;` of a
+/// dependency's module look local: the import counts as external and the
+/// package builds.
+#[test]
+fn test_e2e_assembly_file_stem_is_not_a_module_name() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_rebuild_manifest(
+        tmp.path(),
+        "stems",
+        "assembly = [\"foo.S\"]\n\n[dependencies]\nfoo = { path = 'libs/foo' }\n",
+    );
+    let src = tmp.path().join("src");
+    fs::write(src.join("foo.S"), ANSWER_S).unwrap();
+    fs::write(
+        src.join("main.cpp"),
+        "import foo;\nextern \"C\" int asm_answer();\n\
+         int main() { return foo_value() + asm_answer() == 49 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    let dep = tmp.path().join("libs/foo");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n\n\
+         [module]\nname = \"foo\"\nroot = \"src/foo.cppm\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/foo.cppm"),
+        "export module foo;\nexport int foo_value() { return 7; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(Command::new(tmp.path().join("build/debug/stems"))
+        .status()
+        .unwrap()
+        .success());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["plan"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let plan: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let main = plan
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| {
+            n["source"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("main.cpp"))
+        })
+        .unwrap();
+    assert_eq!(
+        main["external_imports"],
+        serde_json::json!(["foo"]),
+        "{main}"
+    );
+    assert_eq!(main["dependencies"], serde_json::json!([]), "{main}");
+}
+
+/// An executable shell script at `path`.
+#[cfg(unix)]
+fn write_script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The commands a logging script recorded: one argument per line, each
+/// command ended by a `---` line.
+#[cfg(unix)]
+fn logged_commands(log: &Path) -> Vec<Vec<String>> {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let mut commands = Vec::new();
+    let mut current = Vec::new();
+    for line in text.lines() {
+        if line == "---" {
+            commands.push(std::mem::take(&mut current));
+        } else {
+            current.push(line.to_string());
+        }
+    }
+    commands
+}
+
+/// Every entry of `dir`'s `compile_commands.json` has the arguments of the
+/// command the build ran for its file, which `logged` holds; `source_of`
+/// says which file a logged command compiled. Returns the entries' file
+/// names, sorted.
+#[cfg(unix)]
+fn assert_database_is_what_ran(
+    dir: &Path,
+    logged: &[Vec<String>],
+    source_of: impl Fn(&[String]) -> String,
+) -> Vec<String> {
+    let db: Vec<serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(dir.join("compile_commands.json")).unwrap())
+            .unwrap();
+    let mut files = Vec::new();
+    for entry in &db {
+        let file = entry["file"].as_str().unwrap();
+        let arguments: Vec<String> = entry["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect();
+        let ran: Vec<&Vec<String>> = logged.iter().filter(|c| source_of(c) == file).collect();
+        assert_eq!(ran.len(), 1, "{file}: {logged:?}");
+        assert_eq!(&arguments, ran[0], "{file}");
+        files.push(
+            Path::new(file)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    files.sort();
+    files
+}
+
+/// Acceptance 12, Clang: each `compile_commands.json` entry's arguments are
+/// the argv the build ran for that unit, captured by a wrapper around
+/// clang++, for a `.c`, a `.S` and a `.s` unit.
+#[cfg(unix)]
+#[test]
+fn test_e2e_compile_commands_are_what_the_build_ran() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let homebrew = Path::new("/opt/homebrew/opt/llvm/bin/clang++");
+    let real = if homebrew.exists() {
+        homebrew.to_path_buf()
+    } else {
+        std::path::PathBuf::from("clang++")
+    };
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("argv.log");
+    let wrapper = tmp.path().join("bin/clang++");
+    fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+    write_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *\" -c \"*)\n  \
+             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{}';;\nesac\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.display()
+        ),
+    );
+    let pkg = tmp.path().join("pkg");
+    write_rebuild_manifest(
+        &pkg,
+        "argv",
+        "assembly = [\"a.S\", \"b.s\"]\nextra_flags = [\"-DUSER=1\"]\n",
+    );
+    let manifest = fs::read_to_string(pkg.join("cmod.toml")).unwrap();
+    fs::write(
+        pkg.join("cmod.toml"),
+        manifest.replace("type = \"binary\"", "type = \"static-lib\""),
+    )
+    .unwrap();
+    fs::write(pkg.join("src/a.S"), ANSWER_S).unwrap();
+    fs::write(
+        pkg.join("src/b.s"),
+        ".data\n.globl b_data\nb_data:\n  .long 7\n",
+    )
+    .unwrap();
+    fs::write(pkg.join("src/c.c"), "int c_value(void) { return USER; }\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(args)
+            .current_dir(&pkg)
+            .env("CXX", &wrapper)
+            .env(
+                "PATH",
+                format!(
+                    "/opt/homebrew/opt/llvm/bin:{}",
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
+    };
+    run(&["build"]);
+    run(&["compile-commands"]);
+    let logged = logged_commands(&log);
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    let files = assert_database_is_what_ran(&pkg, &logged, |argv| argv.last().cloned().unwrap());
+    assert_eq!(files, ["a.S", "b.s", "c.c"]);
+}
+
+/// Acceptance 12, MSVC: the `.asm` unit's entry is the ml64 command the
+/// build ran, and the `.c` unit's the cl command. The toolchain is a set of
+/// scripts that log their arguments and write their outputs, so this runs
+/// on any Unix host.
+#[cfg(unix)]
+#[test]
+fn test_e2e_compile_commands_ml64_entry_is_what_the_build_ran() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("argv.log");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let tool = |banner: &str| {
+        format!(
+            "#!/bin/sh\nif [ $# -eq 0 ]; then echo '{banner}' >&2; exit 0; fi\n\
+             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{log}'\n\
+             for a; do case \"$a\" in /Fo*) : > \"${{a#/Fo}}\";; /OUT:*) : > \"${{a#/OUT:}}\";; esac; done\n",
+            log = log.display()
+        )
+    };
+    write_script(
+        &bin.join("cl"),
+        &tool("Microsoft (R) C/C++ Optimizing Compiler Version 19.40.33811 for x64"),
+    );
+    for name in ["ml64.exe", "lib.exe", "link.exe"] {
+        write_script(&bin.join(name), &tool("Microsoft (R) Tool"));
+    }
+    let pkg = tmp.path().join("pkg");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(
+        pkg.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"masm\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"msvc\"\n\n\
+             [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n\
+             assembly = [\"f.asm\"]\nextra_flags = [\"/DUSER=1\", \"/W4\"]\n\n\
+             [cache]\nlocal_path = '{}'\n",
+            tmp.path().join("cache").display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(pkg.join("include")).unwrap();
+    fs::write(pkg.join("src/f.asm"), "END\n").unwrap();
+    fs::write(pkg.join("src/a.c"), "int a(void) { return 1; }\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(["--target", "x86_64-pc-windows-msvc"])
+            .args(args)
+            .current_dir(&pkg)
+            .env("CXX", bin.join("cl"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
+    };
+    run(&["build"]);
+    let ran = logged_commands(&log);
+    run(&["compile-commands"]);
+    // Compiling and assembling, not archiving.
+    let compiled: Vec<Vec<String>> = ran
+        .into_iter()
+        .filter(|c| !c[0].ends_with("lib.exe"))
+        .collect();
+    assert_eq!(compiled.len(), 2, "{compiled:?}");
+    let files = assert_database_is_what_ran(&pkg, &compiled, |argv| {
+        let last = argv.last().cloned().unwrap();
+        last.strip_prefix("/Ta").map(str::to_string).unwrap_or(last)
+    });
+    assert_eq!(files, ["a.c", "f.asm"]);
+
+    let ml64 = compiled
+        .iter()
+        .find(|c| c[0].ends_with("ml64.exe"))
+        .unwrap();
+    assert_eq!(ml64[0], bin.join("ml64.exe").display().to_string());
+    assert!(ml64.contains(&"/DUSER=1".to_string()), "{ml64:?}");
+    let include = pkg.canonicalize().unwrap().join("include");
+    assert!(
+        ml64.contains(&format!("/I{}", include.display())),
+        "{ml64:?}"
+    );
+    assert!(
+        !ml64.iter().any(|a| a == "/W4" || a.starts_with("/std")),
+        "{ml64:?}"
+    );
+}
+
+/// Acceptance 13: the CMakeLists.txt that `cmod emit-cmake` writes
+/// configures and builds with CMake and Ninja for `llvm-blake3` (C
+/// sources) and for the `llvm-blake3-asm` driver, which prints the
+/// expected hashes; on a host that runs x86-64 code, built for x86-64 so
+/// the assembly is in it.
+#[test]
+fn test_e2e_emit_cmake_builds_blake3_with_assembly() {
+    if !has_llvm_clang() || !has_cmake_for_modules() {
+        eprintln!("Skipping: LLVM Clang, CMake 3.28+ or Ninja not found");
+        return;
+    }
+    let path = format!(
+        "/opt/homebrew/opt/llvm/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let cmake = |dir: &Path, args: &[&str]| {
+        let output = Command::new("cmake")
+            .args(args)
+            .current_dir(dir)
+            .env("PATH", &path)
+            .env("CC", "clang")
+            .env("CXX", "clang++")
+            .output()
+            .expect("failed to run cmake");
+        let cmakelists = fs::read_to_string(dir.join("CMakeLists.txt")).unwrap();
+        assert!(
+            output.status.success(),
+            "cmake {:?} failed:\n{}\n{}\n{}",
+            args,
+            stdout(&output),
+            stderr(&output),
+            cmakelists
+        );
+    };
+
+    let (_tmp, dir) = llvm_fixture("llvm-blake3");
+    let output = run_cmod_with_llvm(&dir, &["emit-cmake"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = fs::read_to_string(dir.join("CMakeLists.txt")).unwrap();
+    assert!(text.contains("LANGUAGES C CXX)"), "{text}");
+    cmake(&dir, &["-S", ".", "-B", "cmake-build", "-G", "Ninja"]);
+    cmake(&dir, &["--build", "cmake-build"]);
+
+    let (_tmp, _lib, driver) = blake3_asm_fixture();
+    let runner = x86_64_runner();
+    let mut configure = vec!["-S", ".", "-B", "cmake-build", "-G", "Ninja"];
+    if let Some((triple, _)) = &runner {
+        if cfg!(target_os = "macos") {
+            let manifest = fs::read_to_string(driver.join("cmod.toml")).unwrap();
+            fs::write(
+                driver.join("cmod.toml"),
+                manifest.replace(
+                    "cxx_standard = \"17\"",
+                    &format!("cxx_standard = \"17\"\ntarget = \"{triple}\""),
+                ),
+            )
+            .unwrap();
+            configure.push("-DCMAKE_OSX_ARCHITECTURES=x86_64");
+        }
+    }
+    let output = run_cmod_with_llvm(&driver, &["emit-cmake"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = fs::read_to_string(driver.join("CMakeLists.txt")).unwrap();
+    assert_eq!(text.contains("_unix.S"), runner.is_some(), "{text}");
+    cmake(&driver, &configure);
+    cmake(&driver, &["--build", "cmake-build"]);
+    let prefix = runner.map(|(_, prefix)| prefix).unwrap_or_default();
+    let out = run_binary(&prefix, &driver.join("cmake-build/b3sum"));
+    eprintln!("{out}");
+    assert_eq!(lines_starting(&out, "hash "), expected_blake3_hashes());
+}
