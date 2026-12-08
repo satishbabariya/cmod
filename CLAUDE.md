@@ -4,7 +4,7 @@
 
 **cmod** is a Cargo-inspired, Git-native package and build tool for modern C++20+ modules. It provides dependency resolution, build orchestration, workspace management, and caching — all without a central package registry.
 
-**Status:** Rust implementation (Phase 0-5 complete), released as v0.1.0-alpha.3; v0.1.0-alpha.4 in progress (see milestone + umbrella issue #74). The Cargo workspace has 8 crates and 872 passing tests. The 21 RFCs and design documents under `docs/` remain the canonical specification.
+**Status:** Rust implementation (Phase 0-5 complete), latest release v0.1.0-alpha.9. Since then main has gained ADR 0003 (conditional build settings, generated headers), ADR 0005 (assembly sources) and ADR 0006 (code generators run during the build, with `[security] build_tools` consent). The Cargo workspace has 8 crates and about 1,360 passing tests. The 21 RFCs, the ADRs under `docs/adr/` and the design documents under `docs/` remain the canonical specification.
 
 **Implementation language:** Rust (with LLVM/Clang C++ APIs for build hooks).
 
@@ -44,7 +44,8 @@ cmod/
 │   │   │                                  #   sbom, publish, compile_commands, tidy, check, util
 │   │   └── tests/                         # Integration tests: cli_integration, e2e_validation,
 │   │                                      #   example_projects, real_projects; fixtures/llvm
-│   │                                      #   (LLVM 19.1.7 slices for ADR 0003)
+│   │                                      #   (LLVM 19.1.7 slices, ADR 0003/0005) and
+│   │                                      #   fixtures/generators (mkinc + calc, ADR 0006)
 │   ├── cmod-core/                         # Core types and config (no internal deps)
 │   │   └── src/
 │   │       ├── cfg.rs                     # cfg(...) parser/evaluator, CfgContext, triple normalisation
@@ -105,8 +106,11 @@ cmod/
 │                                          #   hello, library, with-deps, workspace, path-deps,
 │                                          #   header-only, include-dirs, ixx-modules, multi-binary,
 │                                          #   nested-deps, plugin, shared-lib, with-tests
+├── scripts/                               # CI smoke scripts (header rebuilds, generator steps,
+│                                          #   cross builds, CMake export) and install test
 ├── blog/                                  # Blog posts
 └── docs/                                  # Design specifications
+    ├── adr/                               # Architecture decision records (0001-0006)
     ├── guide/                             # User guide
     ├── rfc/                               # 21 RFCs (see RFC Tiers below)
     └── *.md                               # Vision, architecture, CLI spec, roadmap, comparisons
