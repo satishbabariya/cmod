@@ -131,21 +131,30 @@ pub fn fetch_repo(url: &str, dest: &Path) -> Result<Repository, CmodError> {
 /// error, as in [`fetch_repo`].
 pub fn fetch_checkout(url: &str, deps_dir: &Path, dest: &Path) -> Result<Repository, CmodError> {
     validate_git_url(url)?;
+    let replace =
+        cmod_checkout(deps_dir, dest).is_some_and(|repo| other_origin(&repo, url).is_some());
+    if replace {
+        std::fs::remove_dir_all(dest)?;
+    }
+    fetch_repo(url, dest)
+}
+
+/// The repository in `dest` when it is a checkout cmod cloned there
+/// itself, the only kind cmod ever replaces, moves or deletes: a directory
+/// directly in `deps_dir`, not a link, whose own work tree it is, marked
+/// by [`mark_cloned_by_cmod`]. `None` for anything else.
+pub fn cmod_checkout(deps_dir: &Path, dest: &Path) -> Option<Repository> {
     let in_deps_dir = dest
         .file_name()
         .is_some_and(|name| deps_dir.join(name).as_os_str() == dest.as_os_str());
     let is_dir = std::fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_dir());
-    if in_deps_dir && is_dir && dest.join(".git").is_dir() {
-        let replace = Repository::open(dest)
-            .ok()
-            .filter(|repo| repo.workdir().is_some_and(|dir| same_dir(dir, dest)))
-            .filter(cloned_by_cmod)
-            .is_some_and(|repo| other_origin(&repo, url).is_some());
-        if replace {
-            std::fs::remove_dir_all(dest)?;
-        }
+    if !(in_deps_dir && is_dir && dest.join(".git").is_dir()) {
+        return None;
     }
-    fetch_repo(url, dest)
+    Repository::open(dest)
+        .ok()
+        .filter(|repo| repo.workdir().is_some_and(|dir| same_dir(dir, dest)))
+        .filter(cloned_by_cmod)
 }
 
 /// Whether `a` and `b` are one directory.

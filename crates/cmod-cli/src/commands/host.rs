@@ -1633,8 +1633,9 @@ pub fn check_build_tool_changes(
 /// Put each git package of `lock` whose checkout in `deps_dir` is at
 /// another commit back at its locked commit, from the objects the checkout
 /// has; one that does not have it is removed, for the next build to fetch
-/// the locked commit again. A checkout that is not there, or not a git
-/// repository, is left alone: a build never reads one at another commit
+/// the locked commit again. Only checkouts cmod cloned are touched
+/// ([`cmod_resolver::git::cmod_checkout`]); one that is not there, or a
+/// repository the user put there, is left alone: a build never reads one at another commit
 /// ([`super::common::ensure_dep_on_disk`]), nor does consent pass one
 /// ([`consent`]).
 pub fn restore_locked_checkouts(deps_dir: &Path, lock: &Lockfile, shell: &Shell) {
@@ -1650,7 +1651,10 @@ pub fn restore_locked_checkouts(deps_dir: &Path, lock: &Lockfile, shell: &Shell)
             continue;
         }
         let dir = deps_dir.join(sanitize_package_name_for_path(&pkg.name));
-        let Ok(repo) = git2::Repository::open(&dir) else {
+        // Only a checkout cmod cloned is moved or removed: a repository the
+        // user put there is left alone (consent refuses it at another
+        // commit anyway).
+        let Some(repo) = cmod_resolver::git::cmod_checkout(deps_dir, &dir) else {
             continue;
         };
         let head = repo
@@ -2611,6 +2615,36 @@ mod tests {
                 "{at}: {err}"
             );
         }
+    }
+
+    /// A refused change puts back only checkouts cmod cloned: a repository
+    /// the user put in `build/deps/` at another commit is never checked
+    /// out or removed (#185).
+    #[test]
+    fn restoring_checkouts_leaves_the_users_repositories_alone() {
+        let tmp = TempDir::new().unwrap();
+        let deps = tmp.path().join("build/deps");
+        let dir = deps.join("github.com_acme_g");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        std::fs::write(dir.join("mine.txt"), "user work\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("mine.txt")).unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("x", "x@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "mine", &tree, &[])
+            .unwrap();
+        let lock = lock_of(vec![locked(
+            "github.com/acme/g",
+            "https://github.com/acme/g",
+            &[],
+            &[],
+        )]);
+        restore_locked_checkouts(&deps, &lock, &quiet());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mine.txt")).unwrap(),
+            "user work\n"
+        );
     }
 
     /// Where steps run and tools are built, the check fails closed: only a
