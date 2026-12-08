@@ -1216,6 +1216,63 @@ mod tests {
             .contains(&"-Wno-unused-command-line-argument".to_string()));
     }
 
+    /// The same under GCC (#174): a C unit's entry is the C command the
+    /// build runs, `-std=c17 -x c` with no C++ standard or module option.
+    #[test]
+    fn test_gcc_compile_commands_list_c_units_as_c() {
+        let mut graph = ModuleGraph::new();
+        for (id, file) in [("main", "src/main.c"), ("util", "src/util.cpp")] {
+            graph.add_node(ModuleNode {
+                id: id.to_string(),
+                name: id.to_string(),
+                kind: ModuleUnitKind::LegacyUnit,
+                source: PathBuf::from(file),
+                package: "test".to_string(),
+                imports: vec![],
+                partition_of: None,
+            });
+        }
+        let plan = BuildPlan::from_graph(
+            &graph,
+            &PathBuf::from("build"),
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::Binary,
+            Some("test"),
+            "gcm",
+        )
+        .unwrap();
+        let mut backend =
+            crate::compiler::GccBackend::from_config(&crate::compiler::BackendConfig {
+                cxx_standard: "20".to_string(),
+                ..Default::default()
+            });
+        backend.gxx_path = PathBuf::from("/usr/bin/g++-14");
+        let commands = plan
+            .compile_commands(&backend, Path::new("/p"), &HashMap::new())
+            .unwrap();
+        assert_eq!(commands.len(), 2);
+        let args_of = |file: &str| {
+            &commands
+                .iter()
+                .find(|c| c.file.replace('\\', "/").ends_with(file))
+                .unwrap()
+                .arguments
+        };
+        let c = args_of("src/main.c");
+        assert_eq!(c[0], "/usr/bin/g++-14");
+        assert!(c.windows(3).any(|w| w == ["-std=c17", "-x", "c"]), "{c:?}");
+        assert!(
+            !c.iter()
+                .any(|a| a.starts_with("-std=c++") || a.starts_with("-fmodule")),
+            "{c:?}"
+        );
+        let cxx = args_of("src/util.cpp");
+        assert!(cxx.contains(&"-std=c++20".to_string()), "{cxx:?}");
+        assert!(cxx.contains(&"-fmodules-ts".to_string()), "{cxx:?}");
+        assert!(!cxx.contains(&"-x".to_string()), "{cxx:?}");
+    }
+
     #[test]
     fn test_build_plan_legacy_unit_with_module_import() {
         let mut graph = ModuleGraph::new();

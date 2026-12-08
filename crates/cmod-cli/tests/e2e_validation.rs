@@ -5656,6 +5656,229 @@ fn test_e2e_compile_commands_ml64_entry_is_what_the_build_ran() {
     }
 }
 
+/// The paths of `argv` with `/` for `\`.
+#[cfg(unix)]
+fn slashed(argv: &[String]) -> Vec<String> {
+    argv.iter().map(|a| a.replace('\\', "/")).collect()
+}
+
+/// #174: GCC compiles a `.c` unit as C, through g++ with `-std=c17 -x c`
+/// and none of the C++ standard, `-fmodules-ts` or a module mapper; C++
+/// units keep theirs. A C++-only flag of the package reaches the C unit
+/// with `-Wno-complain-wrong-lang`. `compile_commands.json` lists what
+/// ran, and a second build finds both units up to date. The g++ is a script that logs its
+/// arguments and writes its output, so this runs on any Unix host.
+#[cfg(unix)]
+#[test]
+fn test_e2e_gcc_compiles_c_units_as_c() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("argv.log");
+    let gxx = tmp.path().join("bin/g++-14");
+    fs::create_dir_all(gxx.parent().unwrap()).unwrap();
+    // GCC 13: no `-fdeps-*` scanner, so every call is a compile or a link.
+    // A compile lists no headers in its depfile.
+    write_script(
+        &gxx,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'g++-14 (GCC) 13.2.0'; exit 0; fi\n\
+             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{}'.$$\n\
+             out=; dep=; prev=\nfor a; do case \"$prev\" in -o) out=$a;; -MF) dep=$a;; esac; prev=$a; done\n\
+             [ -n \"$out\" ] && : > \"$out\"\n[ -n \"$dep\" ] && echo 'x:' > \"$dep\"\nexit 0\n",
+            log.display()
+        ),
+    );
+    let pkg = tmp.path().join("pkg");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(
+        pkg.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"gcc\"\ncxx_standard = \"20\"\n\n\
+             [build]\ntype = \"binary\"\nextra_flags = [\"-DUSER=1\", \"-fno-rtti\"]\n\n\
+             [cache]\nlocal_path = '{}'\n",
+            tmp.path().join("cache").display()
+        ),
+    )
+    .unwrap();
+    // Valid C, not valid C++: an implicit conversion from void * and from
+    // int to an enum.
+    fs::write(
+        pkg.join("src/legacy.c"),
+        "#include <stdlib.h>\nenum color { RED, GREEN };\n\
+         int legacy(void) { int *p = malloc(sizeof *p); enum color c = 1; \
+         *p = c; int v = *p; free(p); return v; }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/main.cpp"),
+        "extern \"C\" int legacy(void);\nint main() { return legacy() - 1; }\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(args)
+            .current_dir(&pkg)
+            .env("CXX", &gxx)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
+    };
+    run(&["build"]);
+    let ran = logged_commands(&log);
+    let compiles: Vec<Vec<String>> = ran
+        .iter()
+        .filter(|c| c.iter().any(|a| a == "-c"))
+        .cloned()
+        .collect();
+    assert_eq!(compiles.len(), 2, "{ran:?}");
+    let of = |file: &str| {
+        compiles
+            .iter()
+            .find(|c| c.last().unwrap().ends_with(file))
+            .unwrap_or_else(|| panic!("{file}: {compiles:?}"))
+            .clone()
+    };
+    let c = of("legacy.c");
+    assert_eq!(c[0], gxx.display().to_string());
+    assert!(c.windows(3).any(|w| w == ["-std=c17", "-x", "c"]), "{c:?}");
+    assert!(c.contains(&"-DUSER=1".to_string()), "{c:?}");
+    // The C++-only flag stays, and cc1's complaint about it is silenced.
+    assert!(c.contains(&"-fno-rtti".to_string()), "{c:?}");
+    assert!(c.contains(&"-Wno-complain-wrong-lang".to_string()), "{c:?}");
+    assert!(
+        !c.iter()
+            .any(|a| a.starts_with("-std=c++") || a.starts_with("-fmodule")),
+        "{c:?}"
+    );
+    let cxx = of("main.cpp");
+    assert!(cxx.contains(&"-std=c++20".to_string()), "{cxx:?}");
+    assert!(cxx.contains(&"-fmodules-ts".to_string()), "{cxx:?}");
+    assert!(
+        cxx.iter().any(|a| a.starts_with("-fmodule-mapper=")),
+        "{cxx:?}"
+    );
+    assert!(!cxx.contains(&"-x".to_string()), "{cxx:?}");
+    assert!(
+        !cxx.contains(&"-Wno-complain-wrong-lang".to_string()),
+        "{cxx:?}"
+    );
+    // No module mapper for the C unit.
+    let mappers: Vec<String> = walkdir::WalkDir::new(pkg.join("build"))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".map"))
+        .collect();
+    assert_eq!(mappers.len(), 1, "{mappers:?}");
+    assert!(!mappers[0].contains("legacy"), "{mappers:?}");
+
+    run(&["compile-commands"]);
+    let files = assert_database_is_what_ran(&pkg, &compiles, |argv| argv.last().cloned().unwrap());
+    assert_eq!(files, ["legacy.c", "main.cpp"]);
+
+    // The C unit's record matches what the next build checks.
+    run(&["build"]);
+    assert_eq!(logged_commands(&log).len(), ran.len(), "rebuilt");
+}
+
+/// #175: an MSVC binary links the archive of its static-lib path
+/// dependency, as a DLL would; the dependency's lib.exe call archives only
+/// its own objects. The toolchain is a set of scripts that log their
+/// arguments and write their outputs, so this runs on any Unix host.
+#[cfg(unix)]
+#[test]
+fn test_e2e_msvc_binary_links_static_lib_dependency() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("argv.log");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let tool = |banner: &str| {
+        format!(
+            "#!/bin/sh\nif [ $# -eq 0 ]; then echo '{banner}' >&2; exit 0; fi\n\
+             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{log}'.$$\n\
+             for a; do case \"$a\" in /Fo*) : > \"${{a#/Fo}}\";; /OUT:*) : > \"${{a#/OUT:}}\";; esac; done\n",
+            log = log.display()
+        )
+    };
+    write_script(
+        &bin.join("cl"),
+        &tool("Microsoft (R) C/C++ Optimizing Compiler Version 19.40.33811 for x64"),
+    );
+    for name in ["lib.exe", "link.exe"] {
+        write_script(&bin.join(name), &tool("Microsoft (R) Tool"));
+    }
+    let cache = tmp.path().join("cache");
+    let dep = tmp.path().join("dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"msvc\"\n\n\
+             [build]\ntype = \"static-lib\"\n\n\
+             [cache]\nlocal_path = '{}'\n",
+            cache.display()
+        ),
+    )
+    .unwrap();
+    fs::write(dep.join("src/dep.cpp"), "int dep_value() { return 7; }\n").unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"msvc\"\n\n\
+             [build]\ntype = \"binary\"\n\n\
+             [dependencies]\ndep = {{ path = '{}' }}\n\n\
+             [cache]\nlocal_path = '{}'\n",
+            dep.display(),
+            cache.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.cpp"),
+        "int dep_value();\nint main() { return dep_value() - 7; }\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .args(["--target", "x86_64-pc-windows-msvc", "build"])
+        .current_dir(&app)
+        .env("CXX", bin.join("cl"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let ran = logged_commands(&log);
+    let with_tool = |name: &str| -> Vec<Vec<String>> {
+        ran.iter()
+            .filter(|c| c[0].ends_with(name))
+            .map(|c| slashed(c))
+            .collect()
+    };
+    let archive = format!("{}/build/debug/libdep.a", dep.display()).replace('\\', "/");
+    let libs = with_tool("lib.exe");
+    assert_eq!(libs.len(), 1, "{ran:?}");
+    assert!(libs[0].contains(&format!("/OUT:{archive}")), "{libs:?}");
+    assert!(
+        !libs[0]
+            .iter()
+            .any(|a| a.ends_with(".a") && !a.starts_with("/OUT:")),
+        "{libs:?}"
+    );
+    let links = with_tool("link.exe");
+    assert_eq!(links.len(), 1, "{ran:?}");
+    let link = &links[0];
+    assert!(link.contains(&archive), "{link:?}");
+    assert!(
+        link.iter()
+            .any(|a| a.ends_with("main_cpp.o") || a.ends_with("main.o")),
+        "{link:?}"
+    );
+}
+
 /// Acceptance 13: the CMakeLists.txt that `cmod emit-cmake` writes
 /// configures and builds with CMake and Ninja for `llvm-blake3` (C
 /// sources) and for the `llvm-blake3-asm` driver, which prints the
