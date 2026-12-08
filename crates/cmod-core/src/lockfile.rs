@@ -63,6 +63,14 @@ pub struct LockedPackage {
     /// Activated features for this package.
     #[serde(default)]
     pub features: Vec<String>,
+
+    /// The package's build-dependencies (ADR 0006): the names of its
+    /// `[build-dependencies]`, the host tools its `[[generate]]` steps run.
+    /// A tool is not linked into the package, so these are kept apart from
+    /// `deps`. Written only when there are some, so a lock without
+    /// build-dependencies is the file it was before they existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_deps: Vec<String>,
 }
 
 /// Toolchain info locked in the lockfile.
@@ -188,6 +196,15 @@ impl Lockfile {
                 hasher.update(dep.as_bytes());
                 hasher.update(b",");
             }
+            // Build edges only when there are some: a lock without them
+            // keeps the integrity hash it had before they existed.
+            if !pkg.build_deps.is_empty() {
+                hasher.update(b"build:");
+                for dep in &pkg.build_deps {
+                    hasher.update(dep.as_bytes());
+                    hasher.update(b",");
+                }
+            }
             hasher.update(b":");
             // Include toolchain info
             if let Some(ref tc) = pkg.toolchain {
@@ -277,6 +294,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
 
         let toml_str = lock.to_toml_string().unwrap();
@@ -302,6 +320,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lock.upsert_package(LockedPackage {
             name: "pkg_b".to_string(),
@@ -314,6 +333,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         assert_eq!(lock.packages.len(), 2);
 
@@ -329,6 +349,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         assert_eq!(lock.packages.len(), 2);
         assert_eq!(lock.find_package("pkg_a").unwrap().version, "1.1.0");
@@ -352,6 +373,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lock.compute_integrity();
 
@@ -377,6 +399,7 @@ mod tests {
                 targets: BTreeMap::new(),
                 deps: Vec::new(),
                 features: Vec::new(),
+                build_deps: Vec::new(),
             });
         }
         lock.compute_integrity();
@@ -416,6 +439,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lock.compute_integrity();
 
@@ -440,6 +464,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lock1.compute_integrity();
 
@@ -448,6 +473,70 @@ mod tests {
         lock2.compute_integrity();
 
         assert_eq!(lock1.integrity, lock2.integrity);
+    }
+
+    /// Every committed example lock reads and writes back to the same
+    /// bytes, integrity included: `build_deps` (ADR 0006) changes nothing
+    /// for a lock without build-dependencies.
+    #[test]
+    fn test_example_locks_are_unchanged_by_build_deps() {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&examples).unwrap() {
+            let path = entry.unwrap().path().join("cmod.lock");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut lock = Lockfile::from_str(&text).unwrap();
+            assert!(lock.packages.iter().all(|p| p.build_deps.is_empty()));
+            if lock.integrity.is_some() {
+                lock.verify_integrity()
+                    .unwrap_or_else(|e| panic!("{}: {}", path.display(), e));
+                assert_eq!(lock.to_toml_string().unwrap(), text, "{}", path.display());
+            }
+            lock.compute_integrity();
+            assert!(!lock.to_toml_string().unwrap().contains("build_deps"));
+            checked += 1;
+        }
+        assert!(checked >= 4, "found {} example locks", checked);
+    }
+
+    #[test]
+    fn test_build_deps_are_written_and_hashed_only_when_present() {
+        let pkg = |build_deps: Vec<String>| LockedPackage {
+            name: "calc".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("git".to_string()),
+            repo: Some("https://example.com/calc".to_string()),
+            commit: Some("abc".to_string()),
+            hash: Some("sha256:00".to_string()),
+            toolchain: None,
+            targets: BTreeMap::new(),
+            deps: vec!["lib".to_string()],
+            features: vec![],
+            build_deps,
+        };
+        let mut without = Lockfile::new();
+        without.upsert_package(pkg(vec![]));
+        without.compute_integrity();
+        let mut with = Lockfile::new();
+        with.upsert_package(pkg(vec!["mkinc".to_string()]));
+        with.compute_integrity();
+
+        let text = without.to_toml_string().unwrap();
+        assert!(!text.contains("build_deps"), "{text}");
+        let text = with.to_toml_string().unwrap();
+        assert!(text.contains("build_deps = [\"mkinc\"]"), "{text}");
+        assert_ne!(with.integrity, without.integrity);
+
+        let parsed = Lockfile::from_str(&text).unwrap();
+        assert_eq!(parsed.packages[0].build_deps, vec!["mkinc".to_string()]);
+        parsed.verify_integrity().unwrap();
+        // A build edge is not a link edge: moving the name changes the hash.
+        let mut moved = parsed.clone();
+        moved.packages[0].build_deps.clear();
+        moved.packages[0].deps.push("mkinc".to_string());
+        assert!(moved.verify_integrity().is_err());
     }
 
     #[test]

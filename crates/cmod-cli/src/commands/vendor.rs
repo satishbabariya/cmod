@@ -364,6 +364,7 @@ mod tests {
             targets: Default::default(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         }
     }
 
@@ -533,6 +534,7 @@ mod tests {
                 targets: std::collections::BTreeMap::new(),
                 deps: vec![],
                 features: vec![],
+                build_deps: Vec::new(),
             }],
         };
 

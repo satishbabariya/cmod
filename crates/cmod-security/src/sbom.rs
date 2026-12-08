@@ -319,6 +319,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         }
     }
 

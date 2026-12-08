@@ -333,6 +333,7 @@ impl Resolver {
                 targets: BTreeMap::new(),
                 deps: dep.deps.clone(),
                 features: dep_features,
+                build_deps: Vec::new(),
             });
         }
 
@@ -1880,6 +1881,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
 
         let result = resolver
@@ -1921,6 +1923,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
 
         let result = resolver.resolve(&manifest, Some(&lockfile), true, false);
@@ -2442,6 +2445,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec!["common_lib".to_string()],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lockfile.upsert_package(LockedPackage {
             name: "app_b".to_string(),
@@ -2454,6 +2458,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec!["common_lib".to_string()],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lockfile.upsert_package(LockedPackage {
             name: "common_lib".to_string(),
@@ -2466,6 +2471,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
 
         let conflicts = Resolver::check_conflicts(&lockfile);
@@ -2492,6 +2498,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
 
         let reasons = Resolver::explain_dep(&lockfile, "fmt");
@@ -2515,6 +2522,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec!["utils".to_string()],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lockfile.upsert_package(LockedPackage {
             name: "utils".to_string(),
@@ -2527,6 +2535,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
 
         let reasons = Resolver::explain_dep(&lockfile, "utils");
@@ -2683,6 +2692,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         }
     }
 
