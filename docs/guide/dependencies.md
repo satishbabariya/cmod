@@ -24,6 +24,10 @@ A dependency name is one package across the whole graph: `cmod.lock` holds one e
 
 The resolver picks a version the first time it meets a name, within the root manifest's own requirement or `rev`/`tag` pin on that name when it has one. So when two dependencies disagree on a version, constrain the name in the root to one both accept.
 
+A name the root manifest declares is its package whatever features are on: a dependency's declaration of it, even of an optional dependency of the root that no feature enables, must name the same repository or path.
+
+A name also names its checkout, `build/deps/<name>` with `/` and `\` replaced by `_`. So a name cannot have a `.` or `..` segment, start with a drive (`C:`), or end in `.` or a space, and a graph cannot have two names that share a checkout: names that differ only in case, or in `/` against `_` (`a/zz` and `a_zz`), fail the resolve.
+
 ## Version Constraints
 
 cmod uses [Semantic Versioning](https://semver.org/) (semver). Version constraints specify which versions are acceptable.
@@ -95,7 +99,7 @@ Produces:
 my-utils = { path = "./libs/utils" }
 ```
 
-A path is relative to the manifest that declares it. A git dependency can use its own sub-packages by path (`sub = { path = "sub" }` in its `cmod.toml`): they are resolved and built in its checkout and locked as declared (`repo = "path:sub"`). Such a path must stay inside the dependency's repository: an absolute path, `..` that climbs out of it, or a link that leads out of it is a security error (exit code 3).
+A path is relative to the manifest that declares it. A git dependency can use its own sub-packages by path (`sub = { path = "sub" }` in its `cmod.toml`): they are resolved and built in its checkout and locked as declared (`repo = "path:sub"`). Such a path must stay inside the dependency's repository: an absolute path, `..` that climbs out of it, or a link that leads out of it (or nowhere), even above a directory that does not exist, is a security error (exit code 3). A path dependency without a `cmod.toml` in its own directory is not built.
 
 ### With features
 
