@@ -961,10 +961,14 @@ impl CompilerBackend for GccBackend {
             }
             // Plain C, as under Clang: g++ alone compiles a `.c` as C++,
             // which rejects valid C and mangles the names of functions
-            // that C and assembly define (#174).
+            // that C and assembly define (#174). The package's flags are
+            // its C++ units' too, so some are C++-only (`-fno-rtti`,
+            // `-Wnon-virtual-dtor`): cc1 warns about each, which `-Werror`
+            // makes an error, and Clang does not. GCC 13+'s
+            // `-Wno-complain-wrong-lang` silences exactly that warning.
             UnitKind::Implementation if is_c_source(unit.source) => {
                 let mut args = c_flags(&self.config_flags());
-                args.extend(["-std=c17", "-x", "c"].map(String::from));
+                args.extend(["-std=c17", "-x", "c", "-Wno-complain-wrong-lang"].map(String::from));
                 args.extend(depfile_args(unit.obj));
                 args
             }
@@ -2144,6 +2148,7 @@ mod tests {
                 "-std=c17",
                 "-x",
                 "c",
+                "-Wno-complain-wrong-lang",
                 "-MD",
                 "-MF",
                 "obj/a.o.d",
@@ -2154,6 +2159,49 @@ mod tests {
             ]
         );
         assert_eq!(backend.key_salt(unit.source), Some("lang=c17"));
+    }
+
+    /// A GCC C unit keeps the package's C++-only flags, which it shares
+    /// with the C++ units, and silences cc1's complaint about each one:
+    /// under `-Werror` that complaint fails the compile for `-fno-rtti`,
+    /// where a C++ build of the same unit succeeded. C++ units are not
+    /// given the option.
+    #[test]
+    fn test_gcc_c_units_accept_cxx_only_flags() {
+        let backend = GccBackend::from_config(&BackendConfig {
+            cxx_standard: "20".to_string(),
+            extra_flags: ["-fno-rtti", "-Wnon-virtual-dtor", "-Werror"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        });
+        let unit = |source| CompileUnit {
+            source: Path::new(source),
+            kind: UnitKind::Implementation,
+            obj: Path::new("obj/a.o"),
+            bmis: &[],
+        };
+        let c = only_command(&backend, &unit("src/a.c"));
+        assert_eq!(
+            c[..9],
+            [
+                "-g",
+                "-O0",
+                "-fno-rtti",
+                "-Wnon-virtual-dtor",
+                "-Werror",
+                "-std=c17",
+                "-x",
+                "c",
+                "-Wno-complain-wrong-lang",
+            ]
+        );
+        let cxx = only_command(&backend, &unit("src/a.cpp"));
+        assert!(cxx.contains(&"-fno-rtti".to_string()), "{cxx:?}");
+        assert!(
+            !cxx.iter().any(|a| a.contains("complain-wrong-lang")),
+            "{cxx:?}"
+        );
     }
 
     /// GCC's C++ units keep the command line and keys they had before #174.

@@ -5661,8 +5661,9 @@ fn slashed(argv: &[String]) -> Vec<String> {
 
 /// #174: GCC compiles a `.c` unit as C, through g++ with `-std=c17 -x c`
 /// and none of the C++ standard, `-fmodules-ts` or a module mapper; C++
-/// units keep theirs. `compile_commands.json` lists what ran, and a second
-/// build finds both units up to date. The g++ is a script that logs its
+/// units keep theirs. A C++-only flag of the package reaches the C unit
+/// with `-Wno-complain-wrong-lang`. `compile_commands.json` lists what
+/// ran, and a second build finds both units up to date. The g++ is a script that logs its
 /// arguments and writes its output, so this runs on any Unix host.
 #[cfg(unix)]
 #[test]
@@ -5690,7 +5691,7 @@ fn test_e2e_gcc_compiles_c_units_as_c() {
         format!(
             "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\n\n\
              [toolchain]\ncompiler = \"gcc\"\ncxx_standard = \"20\"\n\n\
-             [build]\ntype = \"binary\"\nextra_flags = [\"-DUSER=1\"]\n\n\
+             [build]\ntype = \"binary\"\nextra_flags = [\"-DUSER=1\", \"-fno-rtti\"]\n\n\
              [cache]\nlocal_path = '{}'\n",
             tmp.path().join("cache").display()
         ),
@@ -5739,6 +5740,9 @@ fn test_e2e_gcc_compiles_c_units_as_c() {
     assert_eq!(c[0], gxx.display().to_string());
     assert!(c.windows(3).any(|w| w == ["-std=c17", "-x", "c"]), "{c:?}");
     assert!(c.contains(&"-DUSER=1".to_string()), "{c:?}");
+    // The C++-only flag stays, and cc1's complaint about it is silenced.
+    assert!(c.contains(&"-fno-rtti".to_string()), "{c:?}");
+    assert!(c.contains(&"-Wno-complain-wrong-lang".to_string()), "{c:?}");
     assert!(
         !c.iter()
             .any(|a| a.starts_with("-std=c++") || a.starts_with("-fmodule")),
@@ -5752,6 +5756,10 @@ fn test_e2e_gcc_compiles_c_units_as_c() {
         "{cxx:?}"
     );
     assert!(!cxx.contains(&"-x".to_string()), "{cxx:?}");
+    assert!(
+        !cxx.contains(&"-Wno-complain-wrong-lang".to_string()),
+        "{cxx:?}"
+    );
     // No module mapper for the C unit.
     let mappers: Vec<String> = walkdir::WalkDir::new(pkg.join("build"))
         .into_iter()

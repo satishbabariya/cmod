@@ -176,8 +176,8 @@ jobs:
       # The four _unix.S files are assembled with no -mavx512vl, their
       # functions are defined, the C units compile as C (#174), and the
       # driver prints the expected hashes. Then a C file that is not valid
-      # C++, and whether a .s unit builds under -Werror (ADR 0005, open
-      # question 2).
+      # C++, built with a C++-only flag under -Werror, and whether a .s unit
+      # builds under -Werror (ADR 0005, open question 2).
       - name: Assembly sources (GCC)
         run: |
           set -ex
@@ -201,7 +201,7 @@ jobs:
           mkdir -p /tmp/gccc/src && cd /tmp/gccc
           printf '#include <stdlib.h>\nenum color { RED, GREEN };\nint legacy(void) { int *p = malloc(sizeof *p); enum color c = 1; *p = c; int v = *p; free(p); return v; }\n' > src/legacy.c
           printf 'extern "C" int legacy(void);\nint main() { return legacy() == 1 ? 0 : 1; }\n' > src/main.cpp
-          printf '[package]\nname = "gccc"\nversion = "0.1.0"\n\n[toolchain]\ncompiler = "gcc"\n\n[build]\ntype = "binary"\n' > cmod.toml
+          printf '[package]\nname = "gccc"\nversion = "0.1.0"\n\n[toolchain]\ncompiler = "gcc"\n\n[build]\ntype = "binary"\nextra_flags = ["-fno-rtti", "-Werror"]\n' > cmod.toml
           CXX=g++-14 $CMOD build --verbose
           ./build/debug/gccc
           mkdir -p /tmp/gccs/src && cd /tmp/gccs
