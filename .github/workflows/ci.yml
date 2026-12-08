@@ -129,6 +129,13 @@ jobs:
         run: cargo test --test real_projects -- --nocapture
       - name: Run E2E validation tests
         run: cargo test --test e2e_validation -- --nocapture
+      # ADR 0006, acceptance 1: calc's [[generate]] step runs its tool mkinc,
+      # built for the host, and calc prints the table (LLVM 17 on Linux,
+      # Homebrew LLVM on macOS arm64).
+      - name: Generator steps (ADR 0006)
+        run: |
+          cargo build -p cmod-cli
+          ./scripts/generator-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" clang
 
   msrv:
     name: MSRV (1.80)
@@ -170,6 +177,11 @@ jobs:
 
       - name: Header edits rebuild (GCC)
         run: CXX=g++-14 ./scripts/header-rebuild-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" gcc
+
+      # ADR 0006, acceptance 1 with GCC 14: mkinc is built for the host
+      # triple g++-14 -dumpmachine names, into build/host/<triple>-gcc.
+      - name: Generator steps (GCC)
+        run: CXX=g++-14 ./scripts/generator-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" gcc
 
       # ADR 0005, acceptance 2: llvm-blake3-asm built by g++-14 through its
       # driver, which links the library as a static-lib path dependency.
@@ -297,6 +309,13 @@ jobs:
       - name: Header edits rebuild (MSVC)
         shell: bash
         run: ./scripts/header-rebuild-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" msvc
+
+      # ADR 0006, acceptance 1 with MSVC: the step runs mkinc.exe, built
+      # for the Host<arch> of cl.exe, directly (no shell); bash only drives
+      # the checks.
+      - name: Generator steps (MSVC)
+        shell: bash
+        run: ./scripts/generator-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" msvc
 
       # ADR 0005, acceptance 4: llvm-blake3-asm with MSVC, its four .asm
       # files assembled by ml64, and the driver's hashes checked. The driver
