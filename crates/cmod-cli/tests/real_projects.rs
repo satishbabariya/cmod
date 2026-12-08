@@ -3765,6 +3765,111 @@ fn test_real_generator_cross_build_runs_a_tool_built_for_the_host() {
         assert_eq!(status_lines(&output, verb), Vec::<String>::new(), "{verb}");
     }
 }
+/// The entry of `compile_commands.json` in `dir` for the source whose path
+/// ends with `suffix`.
+fn compile_entry(dir: &Path, suffix: &str) -> serde_json::Value {
+    let db: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("compile_commands.json")).unwrap())
+            .unwrap();
+    let suffix = suffix.replace('/', std::path::MAIN_SEPARATOR_STR);
+    db.as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["file"].as_str().unwrap().ends_with(&suffix))
+        .unwrap_or_else(|| panic!("no entry for {suffix} in {db}"))
+        .clone()
+}
+
+/// ADR 0006 section 10: `cmod compile-commands` describes the host build
+/// of a local tool, so editors index it: `mkinc`'s entry compiles for the
+/// host (`--target=<host>`, its object under its host directory), while
+/// `calc-lib`'s is for the build's `--target`, which does not reach the
+/// tool. It never builds the tool: the step is skipped with a warning
+/// until `cmod build` has built it.
+#[test]
+fn test_real_generator_compile_commands_describes_local_tools_for_the_host() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let target = if std::env::consts::ARCH == "aarch64" {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-unknown-linux-gnu"
+    };
+    let tmp = TempDir::new().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators");
+    copy_tree(&fixtures.join("mkinc"), &tmp.path().join("mkinc"));
+    copy_tree(&fixtures.join("calc-lib"), &tmp.path().join("calc-lib"));
+    let lib = tmp.path().join("calc-lib");
+
+    let output = run_cmod_with_llvm(&lib, &["--target", target, "compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("its tool `mkinc` is not built or not up to date"),
+        "{}",
+        stderr(&output)
+    );
+    let host = mkinc_host_dir(tmp.path());
+    assert!(
+        !host.join("mkinc").exists(),
+        "compile-commands built the tool"
+    );
+    assert!(
+        !host.join("obj").exists(),
+        "compile-commands compiled the tool"
+    );
+
+    let args = |entry: &serde_json::Value| -> Vec<String> {
+        entry["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect()
+    };
+    let tool = compile_entry(&lib, "mkinc/src/main.cpp");
+    let tool_args = args(&tool);
+    let host_target = tool_args
+        .iter()
+        .find_map(|a| a.strip_prefix("--target="))
+        .unwrap_or_else(|| panic!("no --target in {tool_args:?}"));
+    assert_eq!(
+        format!("{}-clang", cmod_core::cfg::normalize_triple(host_target)),
+        host.file_name().unwrap().to_string_lossy(),
+        "{tool_args:?}"
+    );
+    assert!(
+        !tool_args.iter().any(|a| a.contains(target)),
+        "{tool_args:?}"
+    );
+    assert!(tool_args.iter().any(|a| a == "-O2"), "{tool_args:?}");
+    let tool_output = PathBuf::from(tool["output"].as_str().unwrap());
+    assert!(
+        tool_output.starts_with(host.canonicalize().unwrap()) || tool_output.starts_with(&host),
+        "{tool_output:?}"
+    );
+
+    let lib_args = args(&compile_entry(&lib, "calc-lib/src/ops.cpp"));
+    assert!(
+        lib_args.contains(&format!("--target={target}")),
+        "{lib_args:?}"
+    );
+
+    // Once built, the tool is current: the step runs and nothing is built.
+    build_ok(&lib, &["--target", target]);
+    fs::remove_file(lib.join("build/debug/gen/include/calc/ops.inc")).unwrap();
+    let output = run_cmod_with_llvm(&lib, &["--target", target, "compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        lib.join("build/debug/gen/include/calc/ops.inc").is_file(),
+        "{}",
+        stderr(&output)
+    );
+    for verb in ["Compiled", "Linked"] {
+        assert_eq!(status_lines(&output, verb), Vec::<String>::new(), "{verb}");
+    }
+}
 /// ADR 0006 section 9, through `cmod build`: a git package that moves its
 /// step's tool into a path sub-package of its own checkout does not make it
 /// local. Without the root's consent, the build is refused up front, before

@@ -894,6 +894,50 @@ impl HostBuilds {
         self.build_time.iter().find(|p| !p.steps.is_empty())
     }
 
+    /// The directories of the local packages this build builds for the
+    /// host: its local tools and the local packages of their host
+    /// closures, in the walk's order. `cmod compile-commands` describes
+    /// their host builds, so editors index the tools (ADR 0006 section 10).
+    pub fn local_host_packages(&self) -> Vec<PathBuf> {
+        self.build_time
+            .iter()
+            .filter(|p| matches!(p.origin, Origin::Local { .. }))
+            .filter(|p| {
+                p.roles
+                    .iter()
+                    .any(|r| matches!(r, Role::Tool { .. } | Role::InClosureOf { .. }))
+            })
+            .filter_map(|p| p.dir.clone())
+            .collect()
+    }
+
+    /// The host build of the package in `dir`: its configuration
+    /// ([`HostBuilds::host_config`]) and its context, the host's with the
+    /// features the build's plan gives it on the host side.
+    pub fn host_package(
+        self: &Arc<Self>,
+        dir: &Path,
+        shell: &Shell,
+    ) -> Result<(Config, PackageCfg), CmodError> {
+        let ctx = self.context()?;
+        let config = self.host_config(dir, shell)?;
+        let features = ctx
+            .features
+            .features_of(dir, &config.manifest.package.name, &config.manifest)
+            .unwrap_or_else(|| config.manifest.activated_features(&[], true));
+        let cfg = ctx.cfg.with_features(features);
+        let build = super::common::package_build(&config.manifest, &cfg, shell)?;
+        let pkg = PackageCfg {
+            cfg,
+            build,
+            packages: self.packages.clone(),
+            features: ctx.features.clone(),
+            host: self.clone(),
+            relink: None,
+        };
+        Ok((config, pkg))
+    }
+
     /// Fail, before anything is built, when a fetched package would run
     /// code at build time without the root's consent ([`check_consent`]).
     pub fn check_consent(&self) -> Result<(), CmodError> {
@@ -1398,16 +1442,9 @@ impl HostBuilds {
     ) -> Result<HostTool, CmodError> {
         self.check_may_run(key, dir, true)?;
         let ctx = self.context()?;
-        let config = self.host_config(dir, shell)?;
+        let (config, mut pkg) = self.host_package(dir, shell)?;
         let name = config.manifest.package.name.clone();
-
-        let features = ctx
-            .features
-            .features_of(dir, &name, &config.manifest)
-            .unwrap_or_else(|| config.manifest.activated_features(&[], true));
-        let cfg = ctx.cfg.with_features(features);
-        let build = super::common::package_build(&config.manifest, &cfg, shell)?;
-        if build.build_type.unwrap_or_default() != BuildType::Binary {
+        if pkg.build.build_type.unwrap_or_default() != BuildType::Binary {
             return Err(CmodError::BuildFailed {
                 reason: format!(
                     "{}: the build-dependency `{}` is not a `type = \"binary\"` package, and \
@@ -1442,14 +1479,7 @@ impl HostBuilds {
             },
             format!("{} (host tool, {})", name, ctx.triple),
         );
-        let pkg = PackageCfg {
-            cfg,
-            build,
-            packages: self.packages.clone(),
-            features: ctx.features.clone(),
-            host: self.clone(),
-            relink,
-        };
+        pkg.relink = relink;
         super::build::build_module(
             &config,
             &pkg,
