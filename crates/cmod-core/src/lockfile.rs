@@ -127,6 +127,22 @@ impl Lockfile {
         self.packages.iter().find(|p| p.name == name)
     }
 
+    /// Check that no two packages share a checkout directory
+    /// ([`crate::types::dependency_dir_key`]): the build would compile
+    /// both from one checkout. An earlier cmod could lock such names.
+    pub fn check_checkout_dirs(&self) -> Result<(), CmodError> {
+        let mut dirs: BTreeMap<String, &str> = BTreeMap::new();
+        for pkg in &self.packages {
+            let key = crate::types::dependency_dir_key(&pkg.name);
+            if let Some(other) = dirs.insert(key, &pkg.name) {
+                return Err(crate::types::shared_checkout_dir(
+                    other, None, &pkg.name, None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Add or update a locked package.
     pub fn upsert_package(&mut self, pkg: LockedPackage) {
         if let Some(existing) = self.packages.iter_mut().find(|p| p.name == pkg.name) {

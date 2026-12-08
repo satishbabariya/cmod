@@ -135,6 +135,42 @@ pub fn sanitize_package_name_for_path(name: &str) -> String {
     name.replace(['/', '\\'], "_")
 }
 
+/// The checkout directory of the dependency `name` as a filesystem that
+/// ignores case sees it: its sanitised name ([`sanitize_package_name_for_path`])
+/// in lower case. Two names with one key (`a/zz` and `a_zz`, `ZZ` and `zz`)
+/// would share a checkout, so a graph or lock cannot have both.
+pub fn dependency_dir_key(name: &str) -> String {
+    sanitize_package_name_for_path(name).to_lowercase()
+}
+
+/// The error for the dependency names `first` and `second` (declared by
+/// `first_by` and `second_by`, when known), which share a checkout
+/// directory ([`dependency_dir_key`]).
+pub fn shared_checkout_dir(
+    first: &str,
+    first_by: Option<&str>,
+    second: &str,
+    second_by: Option<&str>,
+) -> crate::error::CmodError {
+    let by = |who: Option<&str>| {
+        who.map(|w| format!(" (declared by {})", w))
+            .unwrap_or_default()
+    };
+    crate::error::CmodError::UnresolvableConstraints {
+        name: second.to_string(),
+        reason: format!(
+            "'{}'{} and '{}'{} share the checkout directory '{}': names that differ only \
+             in case, or in `/` or `\\` against `_`, are one directory on some systems, so a \
+             graph cannot have both: rename one of them",
+            first,
+            by(first_by),
+            second,
+            by(second_by),
+            sanitize_package_name_for_path(first)
+        ),
+    }
+}
+
 /// Check that the dependency name `name` names one directory of its own
 /// once sanitised ([`sanitize_package_name_for_path`]), as its checkout in
 /// `build/deps/` or `vendor/` does, on every platform: not empty, no `.` or

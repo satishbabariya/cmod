@@ -51,6 +51,28 @@ struct Resolution {
     /// recorded before that package's own dependencies are resolved, so
     /// every later declaration, in its subtree too, is checked against it.
     claims: BTreeMap<String, Claim>,
+    /// The name and declarer that own each checkout directory
+    /// ([`cmod_core::types::dependency_dir_key`]): another name with the
+    /// same directory is an error, before anything is fetched into it.
+    dirs: BTreeMap<String, (String, String)>,
+}
+
+impl Resolution {
+    /// Record that `from` declares `name`, which must not share its
+    /// checkout directory with another name.
+    fn claim_dir(&mut self, name: &str, from: &str) -> Result<(), CmodError> {
+        let key = cmod_core::types::dependency_dir_key(name);
+        match self.dirs.get(&key) {
+            Some((owner, owner_from)) if owner != name => Err(
+                cmod_core::types::shared_checkout_dir(owner, Some(owner_from), name, Some(from)),
+            ),
+            Some(_) => Ok(()),
+            None => {
+                self.dirs.insert(key, (name.to_string(), from.to_string()));
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The package a name was resolved to (see [`Resolution::claims`]).
@@ -195,6 +217,11 @@ impl Resolver {
 
         let mut lockfile = Lockfile::new();
         let mut state = Resolution::default();
+        // The root's names own their checkout directories first, so no
+        // dependency's name fetches into one of them.
+        for name in manifest.all_dependencies().keys() {
+            state.claim_dir(name, ROOT_DECLARER)?;
+        }
 
         // Lock every target's dependencies, not only the host's or
         // `--target`'s (Cargo's rule): the lockfile must not depend on where
@@ -344,6 +371,7 @@ impl Resolver {
                 }
             }
         }
+        state.claim_dir(name, from)?;
 
         // Check if this is a path dependency
         if dep.is_path() {
@@ -829,6 +857,8 @@ impl Resolver {
         no_default_features: bool,
     ) -> Result<(), CmodError> {
         let features = resolve_features(manifest, requested_features, no_default_features)?;
+        // No two packages share a checkout directory.
+        lockfile.check_checkout_dirs()?;
         // (name, directory of a path dependency, the fetched checkout that
         // directory is in), popped in key order.
         let mut todo: Vec<(String, Option<PathBuf>, Option<PathBuf>)> = Vec::new();
@@ -1210,6 +1240,7 @@ fn carry_locked_deps(
         if state.claims.contains_key(&dep) {
             continue;
         }
+        state.claim_dir(&dep, &format!("'{}'", parent))?;
         let pkg = existing_lock
             .and_then(|lock| lock.find_package(&dep))
             .ok_or_else(|| CmodError::GitError {
@@ -3206,6 +3237,94 @@ mod tests {
             .to_string();
         assert!(err.contains("'..'"), "{err}");
         assert!(project.join("NOTES.txt").is_file());
+    }
+
+    /// Two names with one checkout directory (`a/zz` and `a_zz`, or `ZZ`
+    /// and `zz` on a filesystem that ignores case): a dependency's name
+    /// used to take over the checkout of the root's, so the build compiled
+    /// the root's package from the dependency's repository. Such names now
+    /// fail the resolve before anything is fetched, and a lock with both is
+    /// outdated under `--locked`.
+    #[test]
+    fn test_resolve_rejects_two_names_with_one_checkout_directory() {
+        const GOOD: &str = "https://github.com/cmod-test/good";
+        for (root_name, dep_name) in [("a_zz", "a/zz"), ("ZZ", "zz"), ("a/zz", "A_ZZ")] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut resolver = Resolver::new(tmp.path().join("deps"));
+            let good = tmp.path().join("upstream/good");
+            commit_tagged(&good, &[("cmod.toml", &package_toml("zz", ""))], "v1.0.0");
+            let checkout = resolver.dep_repo_dir(root_name).unwrap();
+            clone_from(&good, &checkout, GOOD);
+            upstream_package(
+                tmp.path(),
+                &resolver,
+                DEP_B,
+                &[(
+                    "cmod.toml",
+                    &package_toml(
+                        "b",
+                        &format!(
+                            "[dependencies]\n\"{dep_name}\" = {{ git = \"{EVIL}\", \
+                             version = \"^1\" }}\n"
+                        ),
+                    ),
+                )],
+            );
+            let root = |deps: &str| {
+                Manifest::from_str(&format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+                     \"{root_name}\" = {{ git = \"{GOOD}\", version = \"^1\" }}\n{deps}"
+                ))
+                .unwrap()
+            };
+
+            let err = resolver
+                .resolve(
+                    &root(&format!("\"{DEP_B}\" = \"^1\"\n")),
+                    None,
+                    false,
+                    false,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&err, CmodError::UnresolvableConstraints { .. }),
+                "{root_name}: {err}"
+            );
+            let err = err.to_string();
+            for part in [
+                &format!("'{root_name}'"),
+                &format!("'{dep_name}'"),
+                "checkout directory",
+            ] {
+                assert!(err.contains(part), "{root_name}: {part}: {err}");
+            }
+            let origin = git2::Repository::open(&checkout)
+                .unwrap()
+                .config()
+                .unwrap()
+                .get_string("remote.origin.url")
+                .unwrap();
+            assert_eq!(origin, GOOD, "{root_name}");
+
+            // A lock with both names is outdated.
+            let lock = resolver.resolve(&root(""), None, false, false).unwrap();
+            assert!(resolver
+                .resolve(&root(""), Some(&lock), true, false)
+                .is_ok());
+            let mut both = lock.clone();
+            let mut other = lock.find_package(root_name).unwrap().clone();
+            other.name = dep_name.to_string();
+            other.repo = Some(EVIL.to_string());
+            both.upsert_package(other);
+            let err = resolver
+                .resolve(&root(""), Some(&both), true, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("'{dep_name}'")) && err.contains("checkout directory"),
+                "{root_name}: {err}"
+            );
+        }
     }
 
     /// `root -> {a, b}`, `a -> b`, where `b` has `v1.0.0` and `v1.1.0`.

@@ -2004,6 +2004,9 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
 
     if config.lockfile_path.exists() {
         let lockfile = Lockfile::load(&config.lockfile_path)?;
+        // Two packages with one checkout would be built from one
+        // repository: an earlier cmod could lock such names.
+        lockfile.check_checkout_dirs()?;
         if config.locked {
             // `--locked`: the lockfile must cover the whole graph, as `cmod
             // --locked resolve` checks it with the build's features, or the

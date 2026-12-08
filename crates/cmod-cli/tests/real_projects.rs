@@ -2667,6 +2667,63 @@ fn test_real_git_root_optional_name_is_the_roots() {
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), evil_lock);
 }
 
+/// `root -> {a_zz from good, bbb}`, `bbb -> a/zz from evil`: both names
+/// were checked out in `build/deps/a_zz`, so the build compiled the root's
+/// `a_zz` from evil. Two names with one checkout directory now fail the
+/// resolve, and a build refuses a lock that has both.
+#[test]
+fn test_real_git_two_names_with_one_checkout_directory() {
+    let tmp = TempDir::new().unwrap();
+    let (good, _evil, bbb) = good_evil_and(tmp.path(), "bbb", "a/zz");
+    let root = tmp.path().join("root");
+    let main = [("main.cpp", "int zz_f();\nint main() { return zz_f(); }\n")];
+    let lock_path = root.join("cmod.lock");
+
+    // The lock of each half: `bbb` locks `a/zz` from evil.
+    write_package(&root, "root", "binary", &main, &[git_dep("bbb", &bbb)]);
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let bbb_lock = fs::read_to_string(&lock_path).unwrap();
+    write_package(&root, "root", "binary", &main, &[git_dep("a_zz", &good)]);
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let good_lock = fs::read_to_string(&lock_path).unwrap();
+
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &main,
+        &[git_dep("a_zz", &good), git_dep("bbb", &bbb)],
+    );
+    fs::remove_file(&lock_path).unwrap();
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    for part in ["'a_zz'", "'a/zz'", "'bbb'", "checkout directory"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(!lock_path.exists());
+    assert_eq!(git_head(&root.join("build/deps/a_zz")), git_head(&good));
+
+    // A lock with both names, as an earlier cmod wrote it.
+    let both = format!(
+        "{bbb_lock}\n[[package]]\n{}",
+        good_lock.split("[[package]]\n").nth(1).unwrap()
+    );
+    fs::write(&lock_path, &both).unwrap();
+    for args in [
+        &["build", "--dry-run", "--untrusted"][..],
+        &["--locked", "build", "--dry-run", "--untrusted"],
+        &["--locked", "resolve", "--untrusted"],
+    ] {
+        let output = run_cmod_with_local_git(&root, args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("checkout directory"), "{args:?}: {err}");
+    }
+}
+
 /// A dependency named `..`: a build without a lock in a project with
 /// `vendor/config.toml` resolves into `vendor/`, where `..` is the project
 /// itself, a repository of another origin. It used to be replaced by a
