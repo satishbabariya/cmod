@@ -87,12 +87,39 @@ struct DryRunInner {
     rebuilt_modules: std::collections::HashSet<String>,
     /// Outputs of steps that would run.
     rebuilt_outputs: std::collections::HashSet<PathBuf>,
+    /// Generated headers, in the order the packages were examined.
+    headers: Vec<crate::generate::HeaderStatus>,
 }
 
 impl DryRunReport {
     /// All entries so far, in build order.
     pub fn entries(&self) -> Vec<DryRunEntry> {
         self.lock().entries.clone()
+    }
+
+    /// Every generated header so far, written or not, in the order the
+    /// packages were examined.
+    pub fn headers(&self) -> Vec<crate::generate::HeaderStatus> {
+        self.lock().headers.clone()
+    }
+
+    /// Add what the generation step would do with one header. A node that
+    /// last read a header that would change is reported as rebuilt.
+    pub fn push_header(&self, header: crate::generate::HeaderStatus) {
+        self.lock().headers.push(header);
+    }
+
+    /// The first of `paths` that a generation step would write or remove.
+    fn regenerated_header<'a>(&self, mut paths: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
+        let inner = self.lock();
+        paths
+            .find(|p| {
+                inner
+                    .headers
+                    .iter()
+                    .any(|h| h.reason.is_some() && h.path == *p)
+            })
+            .map(Path::to_path_buf)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DryRunInner> {
@@ -500,7 +527,16 @@ impl BuildRunner {
             {
                 Some(RebuildReason::DependencyWillRebuild(module.clone()))
             } else {
-                state.needs_rebuild(node, &flags_hash, &self.dep_output_hashes(node, plan))
+                state
+                    .needs_rebuild(node, &flags_hash, &self.dep_output_hashes(node, plan))
+                    .or_else(|| {
+                        // A header the generation step would rewrite is
+                        // still the old one on disk: the state check above
+                        // cannot see it change.
+                        report
+                            .regenerated_header(state.recorded_headers(&node.id))
+                            .map(RebuildReason::GeneratedHeaderWillChange)
+                    })
             };
             if reason.is_some() {
                 rebuilding.insert(&node.id);
@@ -1764,7 +1800,7 @@ impl BuildRunner {
 }
 
 /// The current time as epoch milliseconds, the unit of recorded mtimes.
-fn epoch_millis() -> u64 {
+pub(crate) fn epoch_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)

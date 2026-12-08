@@ -1279,6 +1279,104 @@ fn test_real_workspace_locks_and_builds_members_target_deps() {
     );
 }
 
+/// A git dependency that commits a `build/` with a link out of its
+/// checkout, and a generation record naming a file behind the link, cannot
+/// make `cmod build` (or `compile-commands`) write or remove anything
+/// outside the checkout: the build fails, naming the link.
+#[cfg(unix)]
+#[test]
+fn test_real_git_dep_generated_headers_never_leave_the_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let victim = tmp.path().join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("victim.txt"), "precious").unwrap();
+
+    let dep = tmp.path().join("evildep");
+    create_local_git_repo(
+        &dep,
+        &[
+            (
+                "cmod.toml",
+                "[package]\nname = \"evildep\"\nversion = \"1.0.0\"\n\n\
+                 [build]\ntype = \"static-lib\"\n\n\
+                 [[generate]]\ntemplate = \"t.h.in\"\noutput = \"evil/pwned.h\"\n",
+            ),
+            ("t.h.in", "#define PWNED 1\n"),
+            ("include/evildep.h", "int evildep();\n"),
+            (
+                "build/debug/gen/.cmod-generate.json",
+                r#"{"outputs":{"evil/victim.txt":{"template":"t.h.in","template_hash":"x","values":{}}}}"#,
+            ),
+        ],
+        &[],
+    );
+    fs::create_dir_all(dep.join("build/debug/gen/include")).unwrap();
+    std::os::unix::fs::symlink(&victim, dep.join("build/debug/gen/include/evil")).unwrap();
+    for args in [
+        &["add", "-f", "."][..],
+        &["commit", "-m", "commit build/"],
+        &["tag", "v1.0.0"],
+    ] {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&dep)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            stderr(&output)
+        );
+    }
+
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+             [build]\ntype = \"binary\"\n\n\
+             [dependencies]\nevildep = {{ git = \"{}\", version = \"^1\" }}\n",
+            local_file_url(&dep)
+        ),
+    )
+    .unwrap();
+    fs::write(app.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+
+    let output = run_cmod_with_local_git(&app, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let checkout = app.join("build/deps/evildep");
+    assert!(
+        fs::symlink_metadata(checkout.join("build/debug/gen/include/evil"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the checkout does not have the committed link"
+    );
+
+    for command in ["build", "compile-commands"] {
+        let output = run_cmod_with_local_git(&app, &[command, "--untrusted"]);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{command}: {err}");
+        assert!(
+            err.contains("evildep: refusing to write generated headers through the symbolic link")
+                && err.contains("must not commit its build/"),
+            "{command}: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(victim.join("victim.txt")).unwrap(),
+            "precious",
+            "{command} removed a file outside the checkout"
+        );
+        assert!(
+            !victim.join("pwned.h").exists(),
+            "{command} wrote outside the checkout"
+        );
+    }
+}
+
 // ─── Group D: Build Configuration Variants ───────────────────────────────────
 
 #[test]

@@ -340,6 +340,16 @@ fn dep_is_used(dep_dir: &Path, imports: &BTreeSet<String>, includes: &BTreeSet<S
     }) {
         return true;
     }
+    // A header it generates (`[[generate]]` output) is one it provides,
+    // whether or not a build has written it yet.
+    if dep_config
+        .manifest
+        .generate
+        .iter()
+        .any(|entry| includes.contains(&entry.normalized_output()))
+    {
+        return true;
+    }
     provides_header(&super::common::detect_include_dirs(
         dep_dir,
         &dep_config.manifest.all_contexts_build(),

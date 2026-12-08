@@ -496,3 +496,87 @@ each dependency:
 warns that the blocks are not translated into CMake conditions. See the
 [schema reference](../rfc/rfc_unified_cmod_schema.md#target-build-blocks-targetbuild)
 for the full rules.
+
+## Generated headers
+
+Many projects write a header at configure time from a template:
+`config.h.in`, LLVM's `llvm-config.h.cmake`. cmod renders such templates
+itself, before it compiles anything, with the variables in `[configure]`.
+
+LLVM's `abi-breaking.h` records whether the build checks ABI-breaking
+invariants, which LLVM turns on in debug builds:
+
+```toml
+[build]
+type = "static-lib"
+include_dirs = ["include"]
+
+[configure]
+LLVM_ENABLE_ABI_BREAKING_CHECKS = false
+LLVM_ENABLE_REVERSE_ITERATION = false
+
+[target.'cfg(profile = "debug")'.configure]
+LLVM_ENABLE_ABI_BREAKING_CHECKS = true
+
+[[generate]]
+template = "include/llvm/Config/abi-breaking.h.cmake"
+output = "llvm/Config/abi-breaking.h"
+```
+
+The template is LLVM's, unchanged:
+
+```c
+/* Define to enable checks that alter the LLVM C++ ABI */
+#cmakedefine01 LLVM_ENABLE_ABI_BREAKING_CHECKS
+```
+
+`cmod build` writes `build/debug/gen/include/llvm/Config/abi-breaking.h`
+with `#define LLVM_ENABLE_ABI_BREAKING_CHECKS 1`, and `cmod build --release`
+writes `build/release/gen/include/llvm/Config/abi-breaking.h` with `0`.
+Sources include it as `#include "llvm/Config/abi-breaking.h"`.
+
+- **`[configure]`** values are booleans, integers or strings. `true` and
+  `false` read as `1` and `0` in a template.
+- **`[target.'cfg(...)'.configure]`** blocks override `[configure]` (or add
+  variables) when their key matches. They take the same keys as build
+  blocks: the platform, `profile`, `compiler` and `feature`. Two matching
+  blocks may not give one variable different values; the build stops and
+  names both.
+- **`[[generate]]`** turns `template` (relative to the package) into
+  `output` (relative to `build/<profile>/gen/include/`). Templates use CMake
+  `configure_file` syntax: `#cmakedefine VAR`, `#cmakedefine01 VAR`,
+  `${VAR}` and `@VAR@`.
+- A variable the template uses that `[configure]` does not define is an
+  error that names the package, the template and every missing variable.
+  CMake would quietly read it as false; cmod does not.
+- The generated directory comes first on the package's include path,
+  before `include_dirs`, so an old checked-in copy of the header cannot
+  win. Packages that depend on yours get it too, as they get your
+  `include_dirs`. In a workspace, a member's generated directories (its
+  own, then those of the members it depends on) come before the workspace
+  root's include directories as well.
+- Two entries may not write the same `output`, ignoring case: on macOS and
+  Windows `Config.h` and `config.h` are one file.
+- Generated headers are never written through a symbolic link. A git
+  dependency that commits its `build/` directory with links in it fails
+  the build instead of writing outside its checkout.
+- A header is written only when its content changes. Changing a
+  `[configure]` value rebuilds just the files that include a header whose
+  content changed; changing a value no template uses rebuilds nothing.
+- `cmod build --dry-run` lists each generated header, whether it would be
+  written, and why:
+
+  ```text
+  generate    header build/debug/gen/include/llvm/Config/abi-breaking.h (llvm-abibreak): configure value changed: LLVM_ENABLE_ABI_BREAKING_CHECKS
+  1 of 1 generated headers would be written
+  rebuild     ABIBreak (src/ABIBreak.cpp): includes .../llvm/Config/abi-breaking.h, which would be generated again
+  ```
+
+- `cmod emit-cmake` writes each entry as a CMake `configure_file` with the
+  values of a debug build for your target, and warns when
+  `[target.*.configure]` blocks were evaluated to get them.
+
+Templates run no programs: generators such as LLVM's `llvm-tblgen` are not
+supported. See the
+[schema reference](../rfc/rfc_unified_cmod_schema.md#generated-headers-configure-targetconfigure-generate)
+for the full rules.

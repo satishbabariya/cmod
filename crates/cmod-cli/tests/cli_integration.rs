@@ -3327,3 +3327,89 @@ fn test_path_dep_builds_with_root_compiler() {
 
     assert_dep_compiled_as_gcc(&build_with_logging_cxx(root));
 }
+
+// ─── Generated headers: the LLVM fixtures' values per target ────────────────
+
+/// The header the LLVM fixture `name` generates from its first `[[generate]]`
+/// entry in a debug or release build for `triple`, rendered without
+/// building (the e2e tests build each fixture for the host only).
+fn render_llvm_fixture(
+    name: &str,
+    triple: &str,
+    profile: cmod_core::types::Profile,
+) -> Result<String, String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/llvm")
+        .join(name);
+    let manifest = cmod_core::manifest::Manifest::load(&dir.join("cmod.toml")).unwrap();
+    let template = fs::read_to_string(dir.join(&manifest.generate[0].template)).unwrap();
+    let ctx = cmod_core::cfg::CfgContext::new(
+        triple,
+        profile,
+        cmod_core::types::Compiler::Clang,
+        Vec::<String>::new(),
+    );
+    let vars = manifest
+        .effective_configure(&ctx)
+        .map_err(|e| e.to_string())?;
+    cmod_core::configure::render(&template, &vars).map_err(|e| e.to_string())
+}
+
+/// ADR 0003 acceptance 2, on every target the fixture names: the native
+/// architecture comes from `cfg(target_arch)` blocks and `LLVM_ON_UNIX`
+/// from `cfg(unix)`; a target the fixture has no block for fails, naming
+/// what it lacks.
+#[test]
+fn test_llvm_blake3_fixture_configures_each_target() {
+    use cmod_core::types::Profile::Debug;
+    for (triple, arch, host) in [
+        ("arm64-apple-darwin", "AArch64", "arm64-apple-darwin"),
+        (
+            "aarch64-unknown-linux-gnu",
+            "AArch64",
+            "aarch64-unknown-linux-gnu",
+        ),
+        (
+            "x86_64-unknown-linux-gnu",
+            "X86",
+            "x86_64-unknown-linux-gnu",
+        ),
+        ("x86_64-apple-darwin", "X86", "x86_64-apple-darwin"),
+    ] {
+        let header = render_llvm_fixture("llvm-blake3", triple, Debug).unwrap();
+        for line in [
+            format!("#define LLVM_NATIVE_ARCH {arch}"),
+            format!("#define LLVM_NATIVE_TARGET LLVMInitialize{arch}Target"),
+            format!("#define LLVM_HOST_TRIPLE \"{host}\""),
+            "#define LLVM_ON_UNIX 1".to_string(),
+            "#define HAVE_SYSEXITS_H 1".to_string(),
+        ] {
+            assert!(header.lines().any(|l| l == line), "{triple}: {line}");
+        }
+    }
+
+    let err = render_llvm_fixture("llvm-blake3", "riscv64gc-unknown-linux-gnu", Debug).unwrap_err();
+    assert!(
+        err.contains("LLVM_DEFAULT_TARGET_TRIPLE")
+            && err.contains("LLVM_HOST_TRIPLE")
+            && err.contains("LLVM_NATIVE_ARCH"),
+        "{err}"
+    );
+}
+
+/// ADR 0003 acceptance 1, without building: the generated `abi-breaking.h`
+/// turns the checks on in debug builds only.
+#[test]
+fn test_llvm_abibreak_fixture_configures_each_profile() {
+    use cmod_core::types::Profile::{Debug, Release};
+    for (profile, value) in [(Debug, 1), (Release, 0)] {
+        let header =
+            render_llvm_fixture("llvm-abibreak", "x86_64-unknown-linux-gnu", profile).unwrap();
+        assert!(
+            header
+                .lines()
+                .any(|l| l == format!("#define LLVM_ENABLE_ABI_BREAKING_CHECKS {value}")),
+            "{profile:?}: {header}"
+        );
+    }
+}

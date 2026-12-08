@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use cmod_build::compiler::BackendConfig;
+use cmod_build::generate::PackageOrigin;
 use cmod_build::graph::{ModuleGraph, ModuleNode};
 use cmod_build::incremental::HeaderState;
 use cmod_build::runner::{self, BuildRunner, BuildStats, DryRunReport};
@@ -220,6 +221,30 @@ pub fn run(
 /// Print a dry run's findings to stdout, one line per build step in build
 /// order: what would be rebuilt or relinked and why, and what is up to date.
 pub fn print_dry_run(report: &DryRunReport) {
+    // Generated headers come first: the build writes them before it scans.
+    let headers = report.headers();
+    for header in &headers {
+        let what = format!(
+            "header {} ({})",
+            display_relative(&header.path),
+            header.package
+        );
+        match &header.reason {
+            Some(cmod_build::generate::GenerateReason::NoLongerGenerated) => {
+                println!("remove      {}: no [[generate]] entry writes it", what)
+            }
+            Some(reason) => println!("generate    {}: {}", what, reason),
+            None => println!("up-to-date  {}", what),
+        }
+    }
+    if !headers.is_empty() {
+        let stale = headers.iter().filter(|h| h.reason.is_some()).count();
+        println!(
+            "{} of {} generated headers would be written",
+            stale,
+            headers.len()
+        );
+    }
     let entries = report.entries();
     for entry in &entries {
         let what = match (&entry.source, entry.kind, entry.outputs.first()) {
@@ -240,6 +265,70 @@ pub fn print_dry_run(report: &DryRunReport) {
     }
     let stale = entries.iter().filter(|e| e.reason.is_some()).count();
     println!("{} of {} build steps would run", stale, entries.len());
+}
+
+/// Render the `[[generate]]` headers of the package at `root` (whose
+/// manifest is `manifest`) for a build in `cfg` and `profile`, into its
+/// generated include directory (ADR 0003). Runs before the package's
+/// sources are scanned: the scan preprocesses them, so the headers must
+/// exist. Only a header whose content changed is written.
+///
+/// A dry run writes nothing: it adds each header and why it would be
+/// written to the report, which also marks the units that last included it.
+///
+/// `origin` says whether the package is the user's own or a git
+/// dependency's checkout, whose `build/` may not be a link at all
+/// ([`cmod_build::generate::PackageOrigin`]).
+pub(crate) fn generate_package_headers(
+    manifest: &cmod_core::manifest::Manifest,
+    root: &std::path::Path,
+    profile: Profile,
+    cfg: &CfgContext,
+    origin: PackageOrigin,
+    shell: &Shell,
+    dry_run: &Option<Arc<DryRunReport>>,
+) -> Result<(), CmodError> {
+    if manifest.generate.is_empty() {
+        return Ok(());
+    }
+    let name = &manifest.package.name;
+    for key in manifest.matched_configure_blocks(cfg)? {
+        shell.verbose(
+            "Matched",
+            format!("[target.'{}'.configure] for {}", key, name),
+        );
+    }
+    let vars = manifest.effective_configure(cfg)?;
+    let gen_dir = cmod_core::manifest::generated_include_dir(root, profile);
+    let statuses = cmod_build::generate::generate_headers(
+        &cmod_build::generate::GenerateInput {
+            package: name,
+            origin,
+            root,
+            gen_dir: &gen_dir,
+            entries: &manifest.generate,
+            vars: &vars,
+        },
+        dry_run.is_none(),
+    )?;
+    for status in statuses {
+        if let Some(report) = dry_run {
+            report.push_header(status);
+            continue;
+        }
+        match &status.reason {
+            Some(cmod_build::generate::GenerateReason::NoLongerGenerated) => shell.verbose(
+                "Removed",
+                format!("{} ({}, no longer generated)", status.output, name),
+            ),
+            Some(reason) => shell.status(
+                "Generated",
+                format!("{} ({}: {})", status.output, name, reason),
+            ),
+            None => shell.verbose("Fresh", format!("{} ({})", status.output, name)),
+        }
+    }
+    Ok(())
 }
 
 /// `path` relative to the current directory when inside it, for output.
@@ -298,6 +387,18 @@ fn build_module(
         )?;
         dep_artifacts.merge(&ven_artifacts);
     }
+
+    // Generated headers, before anything scans the sources (the root or a
+    // path dependency: git dependencies are built elsewhere)
+    generate_package_headers(
+        &config.manifest,
+        &config.root,
+        config.profile,
+        &pkg.cfg,
+        PackageOrigin::Local,
+        shell,
+        dry_run,
+    )?;
 
     // Discover source files
     let src_dirs = pkg.build.source_dirs(&config.root);
@@ -485,9 +586,16 @@ fn build_path_dependencies(
         use_root_compiler(&mut dep_config, config, dep_name, shell);
         let dep_pkg = dependency_package(&dep_config, config, consumer, dep_name, shell)?;
 
-        // Collect include directories from the dependency
-        let inc_dirs = super::common::detect_include_dirs(&dep_path, &dep_pkg.build);
-        artifacts.include_dirs.extend(inc_dirs);
+        // Collect include directories from the dependency, generated
+        // headers' first
+        artifacts
+            .include_dirs
+            .extend(super::common::exported_include_dirs(
+                &dep_path,
+                &dep_config.manifest,
+                &dep_pkg.build,
+                dep_config.profile,
+            ));
 
         // Load the path dep's own lockfile so its git dependencies get built
         let dep_lockfile = if dep_config.lockfile_path.exists() {
@@ -519,6 +627,17 @@ fn build_path_dependencies(
                 dry_run,
             )?;
         } else {
+            // A header-only package can still generate headers (build_module
+            // generates those of the others).
+            generate_package_headers(
+                &dep_config.manifest,
+                &dep_config.root,
+                dep_config.profile,
+                &dep_pkg.cfg,
+                PackageOrigin::Local,
+                shell,
+                dry_run,
+            )?;
             shell.verbose(
                 "Skipping",
                 format!("header-only path dep: {} (no sources)", dep_name),
@@ -633,9 +752,29 @@ fn build_vendored_dependencies(
         use_root_compiler(&mut dep_config, config, &pkg.name, shell);
         let dep_pkg = dependency_package(&dep_config, config, consumer, &pkg.name, shell)?;
 
-        // Auto-detect include directories for this dependency
+        // Auto-detect include directories for this dependency. Its
+        // consumers also get its generated include directory, first; its
+        // own compile has that from `setup_compiler`.
         let inc_dirs = super::common::detect_include_dirs(&dep_dir, &dep_pkg.build);
+        let own_gen = super::common::generated_include(
+            &dep_config.root,
+            &dep_config.manifest,
+            dep_config.profile,
+        );
+        artifacts.include_dirs.extend(own_gen.iter().cloned());
         artifacts.include_dirs.extend(inc_dirs.clone());
+
+        // Generated headers, before anything scans the sources (a package
+        // without sources can still generate headers its consumers use).
+        generate_package_headers(
+            &dep_config.manifest,
+            &dep_config.root,
+            dep_config.profile,
+            &dep_pkg.cfg,
+            PackageOrigin::Fetched,
+            shell,
+            dry_run,
+        )?;
 
         // Discover source files in the dependency
         let sources = runner::discover_build_sources(&dep_config.root, &dep_pkg.build)?;
@@ -671,7 +810,7 @@ fn build_vendored_dependencies(
 
         // Also add include dirs from already-processed deps (transitive)
         for inc_dir in &artifacts.include_dirs {
-            if !inc_dirs.contains(inc_dir) {
+            if !inc_dirs.contains(inc_dir) && own_gen.as_ref() != Some(inc_dir) {
                 backend_cfg
                     .extra_flags
                     .push(format!("-I{}", inc_dir.display()));
@@ -778,7 +917,8 @@ pub(crate) struct MemberBuild {
     /// order reaches its link command.
     pub transitive_deps: Vec<String>,
     /// Include directories it offers the members that depend on it: its
-    /// `include/` and the folded `[build] include_dirs` that exist.
+    /// generated include directory when it has `[[generate]]` entries, then
+    /// its `include/` and the folded `[build] include_dirs` that exist.
     pub include_dirs: Vec<std::path::PathBuf>,
 }
 
@@ -791,6 +931,11 @@ pub(crate) struct MemberBuild {
 /// dependencies' include directories; `upstream_include_dirs` the include
 /// directories of the members already set up
 /// ([`MemberBuild::include_dirs`]).
+///
+/// The member's `[[generate]]` headers are generated first, in the same
+/// context, even when it has no sources (see [`generate_package_headers`];
+/// a dry run only reports them).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn member_build(
     config: &Config,
     root: &super::common::PackageCfg,
@@ -799,8 +944,18 @@ pub(crate) fn member_build(
     git_include_dirs: &[std::path::PathBuf],
     upstream_include_dirs: &std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     shell: &Shell,
+    dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<Option<MemberBuild>, CmodError> {
     let member_cfg = root.member_cfg(&member.path, &member.manifest);
+    generate_package_headers(
+        &member.manifest,
+        &member.path,
+        config.profile,
+        &member_cfg,
+        PackageOrigin::Local,
+        shell,
+        dry_run,
+    )?;
     let build = super::common::package_build(&member.manifest, &member_cfg, shell)?;
     let sources = runner::discover_build_sources(&member.path, &build)?;
     let sources = runner::filter_included_sources(&sources);
@@ -809,6 +964,33 @@ pub(crate) fn member_build(
     }
 
     let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, &[]);
+
+    // Sorted: the order sets the link command, and with it the link key.
+    let mut transitive_deps: Vec<String> = ws
+        .transitive_member_deps(&member.name)
+        .into_iter()
+        .collect();
+    transitive_deps.sort();
+
+    // Generated headers first: the member's own, then those of the members
+    // it depends on, ahead of every checked-in include directory (the
+    // workspace root's, which `setup_compiler` added, included), so a stale
+    // copy anywhere on the path cannot shadow one (ADR 0003).
+    let member_gen =
+        super::common::generated_include(&member.path, &member.manifest, config.profile);
+    let upstream_gen = transitive_deps.iter().filter_map(|name| {
+        let dep = ws.members.iter().find(|m| &m.name == name)?;
+        super::common::generated_include(&dep.path, &dep.manifest, config.profile)
+    });
+    let mut gen_flags: Vec<String> = Vec::new();
+    for gen in member_gen.iter().cloned().chain(upstream_gen) {
+        let flag = format!("-I{}", gen.display());
+        if !gen_flags.contains(&flag) {
+            gen_flags.push(flag);
+        }
+    }
+    backend_cfg.extra_flags.retain(|f| !gen_flags.contains(f));
+    backend_cfg.extra_flags.splice(0..0, gen_flags);
 
     // Member-specific include dirs and extra flags from its [build] section
     for dir in &build.include_dirs {
@@ -835,12 +1017,6 @@ pub(crate) fn member_build(
             .push(format!("-I{}", inc_dir.display()));
     }
 
-    // Sorted: the order sets the link command, and with it the link key.
-    let mut transitive_deps: Vec<String> = ws
-        .transitive_member_deps(&member.name)
-        .into_iter()
-        .collect();
-    transitive_deps.sort();
     for dep_name in &transitive_deps {
         for inc_dir in upstream_include_dirs.get(dep_name).into_iter().flatten() {
             let flag = format!("-I{}", inc_dir.display());
@@ -850,7 +1026,7 @@ pub(crate) fn member_build(
         }
     }
 
-    let mut include_dirs = Vec::new();
+    let mut include_dirs: Vec<std::path::PathBuf> = member_gen.into_iter().collect();
     if member_include.is_dir() {
         include_dirs.push(member_include);
     }
@@ -935,6 +1111,21 @@ fn build_workspace(
     // Build members in topological order so dependencies are built first
     let ordered_members = ws.build_order()?;
 
+    // The root's `[build]` reaches every member (`setup_compiler`), and so
+    // does its generated include directory: generate the root's headers
+    // here unless it is a member, which generates its own.
+    if !ws.members.iter().any(|m| m.path == config.root) {
+        generate_package_headers(
+            &config.manifest,
+            &config.root,
+            config.profile,
+            &root.cfg,
+            PackageOrigin::Local,
+            shell,
+            dry_run,
+        )?;
+    }
+
     // Per-member PCM and object paths, keyed by member name.
     // This allows each member to receive only the artifacts from its
     // transitive dependency chain, not from unrelated members.
@@ -975,6 +1166,7 @@ fn build_workspace(
             &git_dep_artifacts.include_dirs,
             &member_include_dirs,
             shell,
+            dry_run,
         )?
         else {
             shell.verbose("Skipping", format!("{} (no source files)", member.name));
@@ -1610,6 +1802,14 @@ pub(crate) fn setup_compiler(
             feature.to_uppercase().replace('-', "_")
         );
         backend_cfg.extra_flags.push(flag);
+    }
+
+    // Generated headers first, so a stale checked-in copy under an include
+    // directory cannot shadow them (ADR 0003)
+    if let Some(gen) =
+        super::common::generated_include(&config.root, &config.manifest, config.profile)
+    {
+        backend_cfg.extra_flags.push(format!("-I{}", gen.display()));
     }
 
     // Add include directories and flags from the folded [build] section

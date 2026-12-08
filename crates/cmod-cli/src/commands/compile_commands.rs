@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use cmod_build::compiler::{make_backend, BackendConfig};
+use cmod_build::generate::PackageOrigin;
 use cmod_build::plan::{BuildPlan, CompileCommand};
 use cmod_build::runner;
 use cmod_core::config::Config;
@@ -12,8 +13,8 @@ use cmod_core::types::Compiler;
 use cmod_workspace::WorkspaceManager;
 
 use super::build::{
-    build_module_graph, member_build, resolve_build_features, root_package, setup_compiler,
-    SourceScan,
+    build_module_graph, generate_package_headers, member_build, resolve_build_features,
+    root_package, setup_compiler, SourceScan,
 };
 use super::common::PackageCfg;
 
@@ -75,6 +76,18 @@ fn package_commands(
     defines: &[String],
     shell: &Shell,
 ) -> Result<Option<Vec<CompileCommand>>, CmodError> {
+    // The generated headers the commands include, as `cmod build` writes
+    // them: clangd needs them on disk, and so does the scan below.
+    generate_package_headers(
+        &config.manifest,
+        &config.root,
+        config.profile,
+        &root.cfg,
+        PackageOrigin::Local,
+        shell,
+        &None,
+    )?;
+
     let src_dirs = root.build.source_dirs(&config.root);
     let sources = runner::discover_build_sources(&config.root, &root.build)?;
 
@@ -100,6 +113,7 @@ fn package_commands(
             config, root, &lockfile, bmi_ext,
         )?);
     }
+    generate_dependency_headers(config, &dep_artifacts, shell)?;
     add_module_files(&mut backend_cfg, &compiler_kind, &dep_artifacts.pcms);
     for inc_dir in &dep_artifacts.include_dirs {
         backend_cfg
@@ -125,6 +139,31 @@ fn package_commands(
     Ok(Some(plan.compile_commands(backend.as_ref(), &config.root)))
 }
 
+/// Generate the headers of the dependencies in `deps` that have
+/// `[[generate]]` entries, each from its own manifest in its own context,
+/// as `cmod build` does: the database points at their generated include
+/// directories, and clangd and the scan need the headers there before the
+/// first build. Checkouts that are not on disk were left out of `deps`;
+/// nothing is fetched.
+fn generate_dependency_headers(
+    config: &Config,
+    deps: &super::common::DepArtifacts,
+    shell: &Shell,
+) -> Result<(), CmodError> {
+    for dep in &deps.generators {
+        generate_package_headers(
+            &dep.manifest,
+            &dep.root,
+            config.profile,
+            &dep.cfg,
+            dep.origin,
+            shell,
+            &None,
+        )?;
+    }
+    Ok(())
+}
+
 /// The entries of every workspace member, each described as `cmod build`
 /// compiles it (see [`member_build`]): its flags, the git dependencies'
 /// BMIs and include directories, and those of the members it depends on.
@@ -140,6 +179,21 @@ fn workspace_commands(
         Ok(lockfile) => super::common::collect_dep_artifacts(config, root, &lockfile, bmi_ext)?,
         Err(_) => Default::default(),
     };
+    generate_dependency_headers(config, &git_deps, shell)?;
+
+    // The root's generated headers reach every member, as in `cmod build`;
+    // a member generates its own in `member_build`.
+    if !ws.members.iter().any(|m| m.path == config.root) {
+        generate_package_headers(
+            &config.manifest,
+            &config.root,
+            config.profile,
+            &root.cfg,
+            PackageOrigin::Local,
+            shell,
+            &None,
+        )?;
+    }
 
     let mut commands = Vec::new();
     let mut member_pcms: HashMap<String, HashMap<String, PathBuf>> = HashMap::new();
@@ -153,6 +207,7 @@ fn workspace_commands(
             &git_deps.include_dirs,
             &member_include_dirs,
             shell,
+            &None,
         )?
         else {
             continue;

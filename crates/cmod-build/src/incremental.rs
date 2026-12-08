@@ -201,6 +201,9 @@ pub enum RebuildReason {
     /// A dependency is not checked out at its locked commit, so a build
     /// would fetch it first (dry runs do not).
     DependencyNotFetched,
+    /// The source last included a generated header that the build's
+    /// generation step would rewrite (dry runs).
+    GeneratedHeaderWillChange(PathBuf),
 }
 
 impl std::fmt::Display for RebuildReason {
@@ -224,6 +227,13 @@ impl std::fmt::Display for RebuildReason {
                 write!(
                     f,
                     "not checked out at the locked commit; a build would fetch it"
+                )
+            }
+            RebuildReason::GeneratedHeaderWillChange(path) => {
+                write!(
+                    f,
+                    "includes {}, which would be generated again",
+                    path.display()
                 )
             }
         }
@@ -306,6 +316,18 @@ impl BuildState {
 
     fn state_path(build_dir: &Path) -> PathBuf {
         build_dir.join(".cmod-build-state.json")
+    }
+
+    /// The headers node `node_id` included when it was last built, as
+    /// recorded; none when unknown.
+    pub fn recorded_headers<'a>(&'a self, node_id: &str) -> impl Iterator<Item = &'a Path> + 'a {
+        self.nodes
+            .get(node_id)
+            .and_then(|node| node.headers.as_ref())
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| self.headers.get(i))
+            .map(|h| h.path.as_path())
     }
 
     /// Check whether a node needs rebuilding.

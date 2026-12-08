@@ -433,8 +433,13 @@ fn compile_tests(
     let mut bmis = collect_bmis(config, &pkg.build, &pcm_dir, backend.bmi_extension());
     let mut obj_files = collect_obj_files(config, &pkg.build, &obj_dir);
 
-    // Collect dependency artifacts (PCMs, objects, include dirs)
-    let mut dep_include_flags: Vec<String> = Vec::new();
+    // Collect dependency artifacts (PCMs, objects, include dirs), after
+    // the package's own generated headers, which the build just wrote
+    let mut dep_include_flags: Vec<String> =
+        super::common::generated_include(&config.root, &config.manifest, config.profile)
+            .map(|gen| format!("-I{}", gen.display()))
+            .into_iter()
+            .collect();
 
     // Path dependencies
     let path_dep_artifacts =

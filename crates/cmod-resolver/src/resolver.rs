@@ -930,6 +930,8 @@ mod tests {
             plugins: None,
             abi: None,
             target: BTreeMap::new(),
+            configure: Default::default(),
+            generate: Vec::new(),
         }
     }
 

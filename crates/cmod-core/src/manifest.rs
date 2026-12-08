@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::cfg::{CfgContext, TargetSelector};
+use crate::configure::{ConfigValue, CONFIG_VALUE_EXPECTED};
 use crate::error::CmodError;
 use crate::types::{Abi, BuildType, Compiler, OptimizationLevel};
 
@@ -86,6 +87,18 @@ pub struct Manifest {
     /// [`crate::cfg::TargetSelector`]).
     #[serde(default)]
     pub target: BTreeMap<String, TargetSpec>,
+
+    /// `[configure]`: the variables `[[generate]]` templates are rendered
+    /// with (ADR 0003). Matching `[target.*.configure]` blocks override
+    /// them (see [`Manifest::effective_configure`]).
+    #[serde(default, skip_serializing_if = "ConfigureTable::is_empty")]
+    pub configure: ConfigureTable,
+
+    /// `[[generate]]`: headers rendered from templates before the build
+    /// scans its sources, into the package's generated include directory
+    /// (see [`generated_include_dir`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generate: Vec<GenerateEntry>,
 }
 
 /// Target-specific configuration block.
@@ -98,6 +111,145 @@ pub struct TargetSpec {
     /// key matches (see [`Manifest::effective_build`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<TargetBuild>,
+
+    /// `[target.'cfg(...)'.configure]`: variables that override
+    /// `[configure]` when the key matches (see
+    /// [`Manifest::effective_configure`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configure: Option<ConfigureTable>,
+}
+
+/// A `[configure]` or `[target.*.configure]` table: variable name to value.
+///
+/// A value that is not a boolean, an integer or a string is kept in
+/// [`ConfigureTable::invalid`] rather than failing the parse, so loading
+/// can name every such variable, and its block, at once (see
+/// [`Manifest::check`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ConfigureTable {
+    /// The variables and their values.
+    pub values: BTreeMap<String, ConfigValue>,
+    /// Variables whose value has another type, with that type ("a float").
+    /// Loading fails when this is not empty.
+    pub invalid: BTreeMap<String, &'static str>,
+}
+
+impl ConfigureTable {
+    /// Whether the table sets nothing.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.invalid.is_empty()
+    }
+}
+
+impl Serialize for ConfigureTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.values.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ConfigureTable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = BTreeMap::<String, toml::Value>::deserialize(deserializer)?;
+        let mut table = ConfigureTable::default();
+        for (name, value) in raw {
+            match ConfigValue::from_toml(&value) {
+                Ok(v) => {
+                    table.values.insert(name, v);
+                }
+                Err(kind) => {
+                    table.invalid.insert(name, kind);
+                }
+            }
+        }
+        Ok(table)
+    }
+}
+
+impl<const N: usize> From<[(&str, ConfigValue); N]> for ConfigureTable {
+    fn from(pairs: [(&str, ConfigValue); N]) -> Self {
+        ConfigureTable {
+            values: pairs
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+            invalid: BTreeMap::new(),
+        }
+    }
+}
+
+/// One `[[generate]]` entry: render `template` into `output`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GenerateEntry {
+    /// The template, relative to the package root, in CMake
+    /// `configure_file` syntax (see [`crate::configure`]).
+    pub template: String,
+    /// The header to write, relative to the package's generated include
+    /// directory ([`generated_include_dir`]), and so the path sources
+    /// `#include`.
+    pub output: String,
+}
+
+impl GenerateEntry {
+    /// `output` with `.` components and repeated `/` dropped: two entries
+    /// with the same normalised output write the same file.
+    pub fn normalized_output(&self) -> String {
+        normalize_relative(&self.output)
+    }
+}
+
+/// The directory a package's `[[generate]]` headers are written to, for a
+/// build in `profile`: `<package root>/build/<profile>/gen/include`. It goes
+/// on the package's include path before `include_dirs`, and on its
+/// consumers' like its `include_dirs`.
+pub fn generated_include_dir(package_root: &Path, profile: crate::types::Profile) -> PathBuf {
+    let profile_name = match profile {
+        crate::types::Profile::Debug => "debug",
+        crate::types::Profile::Release => "release",
+    };
+    package_root
+        .join("build")
+        .join(profile_name)
+        .join("gen")
+        .join("include")
+}
+
+/// `path` without `.` components or empty ones (`a//b`, a trailing `/`).
+fn normalize_relative(path: &str) -> String {
+    path.split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// What is wrong with `path` as a relative path that must stay inside its
+/// directory, or `None`. Manifests are shared between platforms, so
+/// directories are separated by `/` only.
+fn relative_path_problem(path: &str) -> Option<&'static str> {
+    let bytes = path.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if path.is_empty() {
+        Some("is empty")
+    } else if path.contains('\\') {
+        Some("contains `\\`; separate directories with `/`")
+    } else if path.starts_with('/') || has_drive || Path::new(path).is_absolute() {
+        Some("is absolute; it must be relative")
+    } else if path.split('/').any(|c| c == "..") {
+        Some("contains `..`")
+    } else if path.ends_with('/') || normalize_relative(path).is_empty() {
+        Some("does not name a file")
+    } else {
+        None
+    }
+}
+
+/// A configure value as it is written in TOML, for messages.
+fn toml_repr(value: &ConfigValue) -> String {
+    match value {
+        ConfigValue::Bool(b) => b.to_string(),
+        ConfigValue::Int(n) => n.to_string(),
+        ConfigValue::Str(s) => format!("{:?}", s),
+    }
 }
 
 /// The keys a `[target.*.build]` block may set. Each list is appended to
@@ -595,15 +747,16 @@ pub struct Hooks {
 impl Manifest {
     /// Load a manifest from a `cmod.toml` file path.
     ///
-    /// Like [`Manifest::from_str`], this rejects invalid `[target.*]` keys;
-    /// the error names the file.
+    /// Like [`Manifest::from_str`], this rejects invalid `[target.*]` keys,
+    /// configure values and `[[generate]]` entries; the error names the
+    /// file.
     pub fn load(path: &Path) -> Result<Self, CmodError> {
         let content = std::fs::read_to_string(path).map_err(|_| CmodError::ManifestNotFound {
             path: path.display().to_string(),
         })?;
         let manifest = Self::parse_toml(&content)?;
         manifest
-            .check_target_keys()
+            .check()
             .map_err(|reason| CmodError::InvalidManifest {
                 reason: format!("{}: {}", path.display(), reason),
             })?;
@@ -612,15 +765,162 @@ impl Manifest {
 
     /// Parse a manifest from a TOML string.
     ///
-    /// Fails on invalid TOML and on invalid `[target.*]` keys (see
-    /// [`Manifest::check_target_keys`]).
+    /// Fails on invalid TOML and on what [`Manifest::check`] rejects.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(content: &str) -> Result<Self, CmodError> {
         let manifest = Self::parse_toml(content)?;
         manifest
-            .check_target_keys()
+            .check()
             .map_err(|reason| CmodError::InvalidManifest { reason })?;
         Ok(manifest)
+    }
+
+    /// The checks loading runs, every problem reported at once: the
+    /// `[target.*]` keys ([`Manifest::check_target_keys`]) and the
+    /// generated headers ([`Manifest::check_generate`]).
+    pub fn check(&self) -> Result<(), String> {
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(e) = self.check_target_keys() {
+            errors.push(e);
+        }
+        errors.extend(self.check_generate());
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+
+    /// Problems with `[configure]`, `[target.*.configure]` and
+    /// `[[generate]]`, one message each:
+    ///
+    /// - a configure value must be a boolean, an integer or a string;
+    /// - a `template` is a relative path inside the package: not absolute,
+    ///   no `..`, `/` between directories;
+    /// - an `output` is a relative path inside the generated include
+    ///   directory, under the same rules, and no two entries write the same
+    ///   one, ignoring case (one file on a case-insensitive filesystem).
+    ///
+    /// Whether a template exists, and whether it uses only defined
+    /// variables, is checked when the build renders it.
+    pub fn check_generate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let tables = std::iter::once(("[configure]".to_string(), Some(&self.configure))).chain(
+            self.target.iter().map(|(key, spec)| {
+                (
+                    format!("[target.'{}'.configure]", key),
+                    spec.configure.as_ref(),
+                )
+            }),
+        );
+        for (at, table) in tables {
+            for (name, kind) in table.into_iter().flat_map(|t| &t.invalid) {
+                errors.push(format!(
+                    "{}: `{}` is {}; a configure value must be {}",
+                    at, name, kind, CONFIG_VALUE_EXPECTED
+                ));
+            }
+        }
+        let mut outputs: BTreeMap<String, &str> = BTreeMap::new();
+        for entry in &self.generate {
+            if let Some(problem) = relative_path_problem(&entry.template) {
+                errors.push(format!(
+                    "[[generate]] template `{}` {}: a template is a path relative to the \
+                     package root, inside it",
+                    entry.template, problem
+                ));
+            }
+            if let Some(problem) = relative_path_problem(&entry.output) {
+                errors.push(format!(
+                    "[[generate]] output `{}` {}: an output is a path relative to the \
+                     generated include directory (build/<profile>/gen/include), inside it",
+                    entry.output, problem
+                ));
+                continue;
+            }
+            // Case folded: on a case-insensitive filesystem (the default
+            // on macOS and Windows) outputs that differ only in case are one
+            // file, and a manifest is shared across platforms.
+            let key = entry.normalized_output().to_lowercase();
+            match outputs.get(key.as_str()) {
+                Some(first) => errors.push(format!(
+                    "[[generate]] output `{}` is written by two entries (templates `{}` and \
+                     `{}`; outputs that differ only in case are one file on macOS and \
+                     Windows); each output must come from one template",
+                    entry.output, first, entry.template
+                )),
+                None => {
+                    outputs.insert(key, &entry.template);
+                }
+            }
+        }
+        errors
+    }
+
+    /// The keys of the `[target.*.configure]` blocks that match `ctx`, in
+    /// key order.
+    pub fn matched_configure_blocks(&self, ctx: &CfgContext) -> Result<Vec<&str>, CmodError> {
+        let mut matched = Vec::new();
+        for (key, spec) in &self.target {
+            if spec.configure.is_some() && target_key_matches(key, ctx)? {
+                matched.push(key.as_str());
+            }
+        }
+        Ok(matched)
+    }
+
+    /// The configure variables for a build in `ctx`: `[configure]`, with the
+    /// variables of every matching `[target.*.configure]` block set over
+    /// it. A block may also set a variable `[configure]` does not have.
+    ///
+    /// Two matching blocks that set one variable to different values are an
+    /// error naming both blocks and the variable, so the result never
+    /// depends on which block comes first. Like
+    /// [`Manifest::effective_build`], it also fails when a key cannot be
+    /// evaluated in `ctx`.
+    pub fn effective_configure(
+        &self,
+        ctx: &CfgContext,
+    ) -> Result<BTreeMap<String, ConfigValue>, CmodError> {
+        let mut vars = self.configure.values.clone();
+        let mut set_by: BTreeMap<&str, (&str, &ConfigValue)> = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        for (key, spec) in &self.target {
+            let Some(block) = &spec.configure else {
+                continue;
+            };
+            if !target_key_matches(key, ctx)? {
+                continue;
+            }
+            for (name, value) in &block.values {
+                match set_by.get(name.as_str()) {
+                    Some((first, first_value)) if *first_value != value => {
+                        conflicts.push(format!(
+                            "configure variable `{}` is set to {} by [target.'{}'.configure] \
+                             and to {} by [target.'{}'.configure], and both blocks match this \
+                             build; set it in one of them, or make their conditions exclusive",
+                            name,
+                            toml_repr(first_value),
+                            first,
+                            toml_repr(value),
+                            key
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        set_by.insert(name, (key, value));
+                    }
+                }
+                vars.insert(name.clone(), value.clone());
+            }
+        }
+        if conflicts.is_empty() {
+            Ok(vars)
+        } else {
+            Err(CmodError::InvalidManifest {
+                reason: format!("{}: {}", self.package.name, conflicts.join("\n")),
+            })
+        }
     }
 
     fn parse_toml(content: &str) -> Result<Self, CmodError> {
@@ -1291,6 +1591,8 @@ pub fn default_manifest(name: &str) -> Manifest {
         plugins: None,
         abi: None,
         target: BTreeMap::new(),
+        configure: Default::default(),
+        generate: Vec::new(),
     }
 }
 
@@ -1336,6 +1638,8 @@ pub fn default_workspace_manifest(name: &str) -> Manifest {
         plugins: None,
         abi: None,
         target: BTreeMap::new(),
+        configure: Default::default(),
+        generate: Vec::new(),
     }
 }
 
@@ -2991,6 +3295,276 @@ simd = []
         assert_eq!(
             names(manifest.activated_features(&["fast".to_string()], false)),
             vec!["fast", "simd"]
+        );
+    }
+
+    // --- [configure], [target.*.configure], [[generate]] (ADR 0003 section 3) ---
+
+    const ABIBREAK: &str = r#"[configure]
+LLVM_ENABLE_ABI_BREAKING_CHECKS = false
+LLVM_ENABLE_REVERSE_ITERATION = false
+NAME = "x"
+LEVEL = 2
+
+[target.'cfg(profile = "debug")'.configure]
+LLVM_ENABLE_ABI_BREAKING_CHECKS = true
+
+[[generate]]
+template = "include/llvm/Config/abi-breaking.h.cmake"
+output = "llvm/Config/abi-breaking.h""#;
+
+    #[test]
+    fn test_configure_and_generate_parse() {
+        let manifest = Manifest::from_str(&manifest_with(ABIBREAK)).unwrap();
+        assert_eq!(
+            manifest.configure.values["LLVM_ENABLE_ABI_BREAKING_CHECKS"],
+            ConfigValue::Bool(false)
+        );
+        assert_eq!(manifest.configure.values["NAME"], ConfigValue::from("x"));
+        assert_eq!(manifest.configure.values["LEVEL"], ConfigValue::Int(2));
+        assert_eq!(
+            manifest.generate,
+            vec![GenerateEntry {
+                template: "include/llvm/Config/abi-breaking.h.cmake".to_string(),
+                output: "llvm/Config/abi-breaking.h".to_string(),
+            }]
+        );
+        let again = Manifest::from_str(&manifest.to_toml_string().unwrap()).unwrap();
+        assert_eq!(again.configure, manifest.configure);
+        assert_eq!(again.generate, manifest.generate);
+        assert_eq!(
+            again.target[r#"cfg(profile = "debug")"#].configure,
+            manifest.target[r#"cfg(profile = "debug")"#].configure
+        );
+    }
+
+    #[test]
+    fn test_manifest_without_configure_serializes_without_it() {
+        let text = default_manifest("hello").to_toml_string().unwrap();
+        assert!(!text.contains("configure"), "{text}");
+        assert!(!text.contains("generate"), "{text}");
+    }
+
+    #[test]
+    fn test_effective_configure_overrides_with_matching_blocks() {
+        let manifest = Manifest::from_str(&manifest_with(ABIBREAK)).unwrap();
+        let debug = manifest
+            .effective_configure(&ctx(LINUX, Debug, &[]))
+            .unwrap();
+        let release = manifest
+            .effective_configure(&ctx(LINUX, Release, &[]))
+            .unwrap();
+        assert_eq!(
+            debug["LLVM_ENABLE_ABI_BREAKING_CHECKS"],
+            ConfigValue::Bool(true)
+        );
+        assert_eq!(
+            release["LLVM_ENABLE_ABI_BREAKING_CHECKS"],
+            ConfigValue::Bool(false)
+        );
+        assert_eq!(debug["LLVM_ENABLE_REVERSE_ITERATION"], false.into());
+        assert_eq!(
+            manifest
+                .matched_configure_blocks(&ctx(LINUX, Debug, &[]))
+                .unwrap(),
+            vec![r#"cfg(profile = "debug")"#]
+        );
+        assert!(manifest
+            .matched_configure_blocks(&ctx(LINUX, Release, &[]))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_effective_configure_block_can_add_a_variable() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(target_arch = "aarch64")'.configure]
+LLVM_NATIVE_ARCH = "AArch64"
+
+[target.'cfg(target_arch = "x86_64")'.configure]
+LLVM_NATIVE_ARCH = "X86""#,
+        ))
+        .unwrap();
+        assert_eq!(
+            manifest.effective_configure(&ctx(MAC, Debug, &[])).unwrap()["LLVM_NATIVE_ARCH"],
+            "AArch64".into()
+        );
+        assert_eq!(
+            manifest
+                .effective_configure(&ctx(LINUX, Debug, &[]))
+                .unwrap()["LLVM_NATIVE_ARCH"],
+            "X86".into()
+        );
+        assert!(!manifest
+            .effective_configure(&ctx("riscv64gc-unknown-linux-gnu", Debug, &[]))
+            .unwrap()
+            .contains_key("LLVM_NATIVE_ARCH"));
+    }
+
+    #[test]
+    fn test_effective_configure_conflicting_blocks_are_an_error() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[configure]
+A = 0
+
+[target.'cfg(unix)'.configure]
+A = 1
+SAME = "s"
+
+[target.'cfg(target_os = "linux")'.configure]
+A = 2
+SAME = "s""#,
+        ))
+        .unwrap();
+        let err = manifest
+            .effective_configure(&ctx(LINUX, Debug, &[]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`A`"), "{err}");
+        assert!(err.contains("[target.'cfg(unix)'.configure]"), "{err}");
+        assert!(
+            err.contains(r#"[target.'cfg(target_os = "linux")'.configure]"#),
+            "{err}"
+        );
+        assert!(!err.contains("`SAME`"), "{err}");
+        // Only one of them matches on macOS: no conflict.
+        assert_eq!(
+            manifest.effective_configure(&ctx(MAC, Debug, &[])).unwrap()["A"],
+            ConfigValue::Int(1)
+        );
+    }
+
+    #[test]
+    fn test_configure_value_of_another_type_names_the_variable_and_block() {
+        let err = Manifest::from_str(&manifest_with(
+            r#"[configure]
+RATIO = 1.5
+OK = true
+
+[target.'cfg(unix)'.configure]
+LIST = ["a"]"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "[configure]: `RATIO` is a float; a configure value must be a boolean, \
+                 integer or string"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("[target.'cfg(unix)'.configure]: `LIST` is an array"),
+            "{err}"
+        );
+        assert!(!err.contains("`OK`"), "{err}");
+    }
+
+    #[test]
+    fn test_target_configure_with_config_keys_loads() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(all(compiler = "gcc", feature = "simd"))'.configure]
+X = 1"#,
+        ))
+        .unwrap();
+        let gcc = CfgContext::new(LINUX, Debug, Compiler::Gcc, ["simd".to_string()]);
+        assert_eq!(
+            manifest.effective_configure(&gcc).unwrap()["X"],
+            ConfigValue::Int(1)
+        );
+    }
+
+    #[test]
+    fn test_generate_paths_must_stay_inside() {
+        let bad = [
+            ("../t.h.in", "x.h", "template `../t.h.in` contains `..`"),
+            ("/abs/t.h.in", "x.h", "template `/abs/t.h.in` is absolute"),
+            ("t.h.in", "../x.h", "output `../x.h` contains `..`"),
+            (
+                "t.h.in",
+                "a/../../x.h",
+                "output `a/../../x.h` contains `..`",
+            ),
+            ("t.h.in", "/x.h", "output `/x.h` is absolute"),
+            ("t.h.in", "C:/x.h", "output `C:/x.h` is absolute"),
+            ("t.h.in", "a\\x.h", "contains `\\`"),
+            ("t.h.in", "", "output `` is empty"),
+            ("t.h.in", "dir/", "output `dir/` does not name a file"),
+            ("t.h.in", "./.", "output `./.` does not name a file"),
+        ];
+        for (template, output, message) in bad {
+            let err = Manifest::from_str(&manifest_with(&format!(
+                "[[generate]]\ntemplate = {:?}\noutput = {:?}",
+                template, output
+            )))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(message), "{template} -> {output}: {err}");
+        }
+        Manifest::from_str(&manifest_with(
+            "[[generate]]\ntemplate = \"./include/t.h.in\"\noutput = \"./cfg/t.h\"",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn test_generate_output_written_twice_is_an_error() {
+        let err = Manifest::from_str(&manifest_with(
+            r#"[[generate]]
+template = "a.h.in"
+output = "cfg/x.h"
+
+[[generate]]
+template = "b.h.in"
+output = "./cfg//x.h""#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("is written by two entries"), "{err}");
+        assert!(
+            err.contains("`a.h.in`") && err.contains("`b.h.in`"),
+            "{err}"
+        );
+
+        // Outputs that differ only in case are one file on macOS and Windows.
+        let err = Manifest::from_str(&manifest_with(
+            r#"[[generate]]
+template = "a.h.in"
+output = "cfg/Config.h"
+
+[[generate]]
+template = "b.h.in"
+output = "cfg/config.h""#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("output `cfg/config.h` is written by two entries")
+                && err.contains("differ only in case"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_generate_entry_rejects_unknown_keys() {
+        let err = Manifest::from_str(&manifest_with(
+            "[[generate]]\ntemplate = \"a.h.in\"\noutput = \"a.h\"\noutptu = \"b\"",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("outptu"), "{err}");
+    }
+
+    #[test]
+    fn test_generated_include_dir_is_per_profile() {
+        let root = Path::new("/pkg");
+        assert_eq!(
+            generated_include_dir(root, Debug),
+            Path::new("/pkg/build/debug/gen/include")
+        );
+        assert_eq!(
+            generated_include_dir(root, Release),
+            Path::new("/pkg/build/release/gen/include")
         );
     }
 }
