@@ -2,7 +2,8 @@
 # ADR 0006, acceptance 8: `cmod emit-cmake` exports [[generate]] tool steps.
 #
 # 1. The native export of calc builds with CMake (3.28+) and Ninja, and
-#    calc prints the table.
+#    calc prints the table; so does app, a consumer that includes
+#    calc-lib's generated table, in a clean parallel build.
 # 2. calc-lib's export, configured with a cross toolchain file (Linux
 #    AArch64 with Clang), fails naming MKINC_EXECUTABLE; with
 #    MKINC_EXECUTABLE set to the mkinc of step 1 (a host tool) it builds,
@@ -37,6 +38,42 @@ out=$(./build-cmake/calc | tr -d '\r' | tr '\n' ' ')
 [ "$out" = "add=0 sub=1 mul=2 " ] || fail "the CMake build of calc printed '$out'"
 echo "ok: native export -> $out"
 host_mkinc=$dir/calc/build-cmake/mkinc
+
+# A consumer of a dependency's generated header: app includes calc-lib's
+# table, so it must build after calc-lib's step in a clean, parallel build.
+mkdir -p "$dir/app/src"
+cat > "$dir/app/cmod.toml" <<'TOML'
+[package]
+name = "app"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+cxx_standard = "20"
+
+[build]
+type = "binary"
+
+[dependencies]
+calc-lib = { path = "../calc-lib" }
+TOML
+cat > "$dir/app/src/main.cpp" <<'CPP'
+#include <cstdio>
+int calc_op_count();
+int main() {
+#define OP(name, n) std::printf("%s=%d\n", #name, n);
+#include "calc/ops.inc"
+#undef OP
+  return calc_op_count() == 3 ? 0 : 1;
+}
+CPP
+cd "$dir/app"
+"$CMOD" emit-cmake
+cmake -G Ninja -S . -B build-cmake -DCMAKE_CXX_COMPILER="$CLANGXX"
+cmake --build build-cmake --parallel
+out=$(./build-cmake/app | tr -d '\r' | tr '\n' ' ')
+[ "$out" = "add=0 sub=1 mul=2 " ] || fail "the CMake build of app printed '$out'"
+echo "ok: a consumer of calc-lib's generated table -> $out"
 
 # 2. Cross, for Linux AArch64.
 cd "$dir/calc-lib"

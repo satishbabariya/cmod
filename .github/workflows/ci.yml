@@ -159,6 +159,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           command -v ninja || { sudo apt-get update && sudo apt-get install -y ninja-build; }
+          # The runner image has CMake 3.31+; install a current one if not.
+          if ! printf '3.28\n%s\n' "$(cmake --version 2>/dev/null | head -1 | sed 's/^cmake version //')" | sort -V -C; then
+            pipx install cmake && echo "$HOME/.local/bin" >> "$GITHUB_PATH" && export PATH="$HOME/.local/bin:$PATH"
+          fi
           ./scripts/generator-cmake-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" clang++
 
   msrv:
