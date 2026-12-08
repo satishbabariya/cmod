@@ -552,7 +552,14 @@ Sources include it as `#include "llvm/Config/abi-breaking.h"`.
 - The generated directory comes first on the package's include path,
   before `include_dirs`, so an old checked-in copy of the header cannot
   win. Packages that depend on yours get it too, as they get your
-  `include_dirs`.
+  `include_dirs`. In a workspace, a member's generated directories (its
+  own, then those of the members it depends on) come before the workspace
+  root's include directories as well.
+- Two entries may not write the same `output`, ignoring case: on macOS and
+  Windows `Config.h` and `config.h` are one file.
+- Generated headers are never written through a symbolic link. A git
+  dependency that commits its `build/` directory with links in it fails
+  the build instead of writing outside its checkout.
 - A header is written only when its content changes. Changing a
   `[configure]` value rebuilds just the files that include a header whose
   content changed; changing a value no template uses rebuilds nothing.

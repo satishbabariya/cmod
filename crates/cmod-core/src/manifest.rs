@@ -799,7 +799,7 @@ impl Manifest {
     ///   no `..`, `/` between directories;
     /// - an `output` is a relative path inside the generated include
     ///   directory, under the same rules, and no two entries write the same
-    ///   one.
+    ///   one, ignoring case (one file on a case-insensitive filesystem).
     ///
     /// Whether a template exists, and whether it uses only defined
     /// variables, is checked when the build renders it.
@@ -838,14 +838,19 @@ impl Manifest {
                 ));
                 continue;
             }
-            match outputs.get(entry.normalized_output().as_str()) {
+            // Case folded: on a case-insensitive filesystem (the default
+            // on macOS and Windows) outputs that differ only in case are one
+            // file, and a manifest is shared across platforms.
+            let key = entry.normalized_output().to_lowercase();
+            match outputs.get(key.as_str()) {
                 Some(first) => errors.push(format!(
                     "[[generate]] output `{}` is written by two entries (templates `{}` and \
-                     `{}`); each output must come from one template",
+                     `{}`; outputs that differ only in case are one file on macOS and \
+                     Windows); each output must come from one template",
                     entry.output, first, entry.template
                 )),
                 None => {
-                    outputs.insert(entry.normalized_output(), &entry.template);
+                    outputs.insert(key, &entry.template);
                 }
             }
         }
@@ -3518,6 +3523,24 @@ output = "./cfg//x.h""#,
         assert!(err.contains("is written by two entries"), "{err}");
         assert!(
             err.contains("`a.h.in`") && err.contains("`b.h.in`"),
+            "{err}"
+        );
+
+        // Outputs that differ only in case are one file on macOS and Windows.
+        let err = Manifest::from_str(&manifest_with(
+            r#"[[generate]]
+template = "a.h.in"
+output = "cfg/Config.h"
+
+[[generate]]
+template = "b.h.in"
+output = "cfg/config.h""#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("output `cfg/config.h` is written by two entries")
+                && err.contains("differ only in case"),
             "{err}"
         );
     }

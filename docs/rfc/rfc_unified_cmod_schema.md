@@ -419,7 +419,8 @@ to the same value are fine.
 
 Both must be relative paths that stay inside their directory: not
 absolute, no `..`, directories separated by `/`. Two entries may not write
-the same `output`. Any other key is an error. All of this is checked when
+the same `output`, compared ignoring case (on macOS and Windows outputs
+that differ only in case are one file). Any other key is an error. All of this is checked when
 the manifest is loaded.
 
 The rules a build follows:
@@ -432,12 +433,15 @@ The rules a build follows:
   include path *before* its `include_dirs` (so a stale checked-in copy
   cannot shadow the generated header), and on its consumers' include path,
   first among its include directories, exactly as its `include_dirs` are.
-  A package without `[[generate]]` entries gets no such directory, and its
+  A workspace member's own generated directory, then those of the members
+  it depends on, come before every checked-in directory on its path,
+  including the workspace root's. A package without `[[generate]]` entries gets no such directory, and its
   flags and cache keys do not change.
 - **When:** before the package's sources are scanned (the scan
   preprocesses them), for every package the build compiles, including one
   without sources. `cmod build`, `test`, `run` and `compile-commands`
-  generate; `cmod build --dry-run` and `cmod explain` only report.
+  generate (`compile-commands` also generates the headers of the path and
+  git dependencies already on disk, which it does not build); `cmod build --dry-run` and `cmod explain` only report.
 - **Undefined variables:** a template that uses a variable the package's
   configure variables do not define is an error listing every such name,
   naming the package and the template. CMake would read it as false or
@@ -447,6 +451,12 @@ The rules a build follows:
   the file on disk. An unchanged header keeps its mtime, so nothing that
   includes it rebuilds. A header an earlier build generated that no entry
   generates any more is removed.
+- **Links:** nothing is written or removed through a symbolic link. In a
+  git dependency's checkout, no directory from its root down to a header
+  may be a link (it fails the build: a dependency must not commit its
+  `build/`), so generation stays inside the checkout. In the user's own
+  packages `build/` and `build/<profile>/` may be links (a build
+  directory kept elsewhere); nothing under `gen/` may.
 - **Rebuilds:** no build graph edges are added. A changed header is a
   changed header: the compiler lists it among the headers each translation
   unit read (ADR 0004), so exactly the units that include it rebuild, and
@@ -476,7 +486,7 @@ export's context.
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
 7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs` and `extra_flags`**: any other key is an error when the manifest is loaded, naming the block.
 8. **Configure values are booleans, integers or strings**: any other value in `[configure]` or a `[target.*.configure]` block is an error when the manifest is loaded, naming the variable and the table.
-9. **`[[generate]]` paths stay inside the package**: a `template` or `output` that is empty, absolute, contains `..` or `\`, or names no file, and two entries with the same `output`, are errors when the manifest is loaded.
+9. **`[[generate]]` paths stay inside the package**: a `template` or `output` that is empty, absolute, contains `..` or `\`, or names no file, and two entries with the same `output` (ignoring case), are errors when the manifest is loaded.
 
 ## Migration Path
 

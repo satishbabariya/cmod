@@ -17,6 +17,14 @@
 //! it only says *why* a header changes (for `cmod build --dry-run`), and
 //! which headers an earlier build generated that no entry generates any
 //! more, which are removed so a stale copy cannot be included.
+//!
+//! Nothing is written or removed through a symbolic link. A git
+//! dependency's checkout is someone else's tree, and it can commit a
+//! `build/` with links in it (and a record naming files to remove): every
+//! directory from its root down to an output must be a real directory, so
+//! generation never reaches outside the checkout. The user's own packages
+//! may have `build/` or `build/<profile>/` link elsewhere (a build
+//! directory on another disk); below that, in `gen/`, nothing may be a link.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -28,11 +36,26 @@ use cmod_core::configure::{self, ConfigValue};
 use cmod_core::error::CmodError;
 use cmod_core::manifest::GenerateEntry;
 
+/// Where a package comes from, which decides how much of the path to its
+/// generated headers may be a symbolic link (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageOrigin {
+    /// The user's own: the root, a workspace member, a path dependency.
+    /// Its `build/` and `build/<profile>/` may be links; nothing under
+    /// `build/<profile>/gen/` may.
+    Local,
+    /// A git dependency (fetched or vendored): no directory between its
+    /// root and an output may be a link.
+    Fetched,
+}
+
 /// What [`generate_headers`] works on: one package's entries and variables.
 #[derive(Debug, Clone, Copy)]
 pub struct GenerateInput<'a> {
     /// The package name, for messages.
     pub package: &'a str,
+    /// Where it comes from.
+    pub origin: PackageOrigin,
     /// The package root: templates are relative to it.
     pub root: &'a Path,
     /// The generated include directory outputs are relative to
@@ -208,9 +231,14 @@ pub fn generate_headers(
     let mut latest_write = None;
     for (output, text, record) in rendered {
         let path = input.gen_dir.join(&output);
-        let reason = match std::fs::read(&path) {
-            Ok(on_disk) if on_disk == text.as_bytes() => None,
-            Ok(_) => Some(changed_reason(previous.outputs.get(&output), &record)),
+        confine(input, &path)?;
+        let reason = match std::fs::symlink_metadata(&path) {
+            // A link is replaced (the rename does not follow it), never read.
+            Ok(meta) if meta.file_type().is_symlink() => Some(GenerateReason::Modified),
+            Ok(_) => match std::fs::read(&path) {
+                Ok(on_disk) if on_disk == text.as_bytes() => None,
+                _ => Some(changed_reason(previous.outputs.get(&output), &record)),
+            },
             Err(_) => Some(GenerateReason::Missing),
         };
         if write && reason.is_some() {
@@ -234,13 +262,19 @@ pub fn generate_headers(
         next.outputs.insert(output, record);
     }
 
+    // On a case-insensitive filesystem an output renamed only in case is
+    // the file just written: never remove it.
+    let current: BTreeSet<String> = next.outputs.keys().map(|o| o.to_lowercase()).collect();
     for output in previous.outputs.keys() {
-        if next.outputs.contains_key(output) || relative_problem(output) {
+        if current.contains(&output.to_lowercase()) || relative_problem(output) {
             continue;
         }
         let path = input.gen_dir.join(output);
-        if !path.exists() {
-            continue;
+        confine(input, &path)?;
+        // Only a file (or a link, which is removed, not followed).
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => {}
+            _ => continue,
         }
         if write {
             std::fs::remove_file(&path).map_err(|e| CmodError::BuildFailed {
@@ -261,6 +295,7 @@ pub fn generate_headers(
     }
 
     if write && next != previous {
+        confine(input, &state_path(input.gen_dir))?;
         save_state(input.gen_dir, &next).map_err(|e| CmodError::BuildFailed {
             reason: format!(
                 "{}: cannot record generated headers in {}: {}",
@@ -274,6 +309,63 @@ pub fn generate_headers(
         wait_until_after(mtime);
     }
     Ok(statuses)
+}
+
+/// Fail unless writing or removing `path` stays inside the package: no
+/// existing directory between the confining directory and `path` may be a
+/// symbolic link, or a write would follow it out of the package (see the
+/// module docs). `path` itself is replaced or unlinked, never followed.
+/// The confining directory is the package root for a [`PackageOrigin::Fetched`]
+/// package, and the directory above `gen/` (`build/<profile>/`) for a local one.
+fn confine(input: &GenerateInput<'_>, path: &Path) -> Result<(), CmodError> {
+    let base = match input.origin {
+        PackageOrigin::Fetched => input.root,
+        // gen_dir is build/<profile>/gen/include
+        PackageOrigin::Local => input
+            .gen_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(input.gen_dir),
+    };
+    let Ok(below) = path.strip_prefix(base) else {
+        return Err(CmodError::BuildFailed {
+            reason: format!(
+                "{}: generated header {} is outside {}",
+                input.package,
+                path.display(),
+                base.display()
+            ),
+        });
+    };
+    let mut dir = base.to_path_buf();
+    let components: Vec<_> = below.components().collect();
+    // Every directory on the way; the last component is the file itself,
+    // which is replaced or unlinked, never followed.
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        dir.push(component);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CmodError::BuildFailed {
+                    reason: format!(
+                        "{}: refusing to write generated headers through the symbolic link \
+                         {}: generated headers stay inside the package{}",
+                        input.package,
+                        dir.display(),
+                        match input.origin {
+                            PackageOrigin::Fetched => {
+                                " (a git dependency must not commit its build/ directory)"
+                            }
+                            PackageOrigin::Local => "; remove the link",
+                        }
+                    ),
+                });
+            }
+            Ok(_) => {}
+            // Nothing further exists yet: create_dir_all makes real directories.
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 /// Why a header on disk differs from what `record` renders to, given how
@@ -333,7 +425,23 @@ fn write_atomically(path: &Path, content: &[u8]) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{}.{}.tmp", name, std::process::id()));
-    std::fs::write(&tmp, content)?;
+    // A new file, never an existing one (a leftover, or a link planted to
+    // be written through): unlink whatever is there, then create.
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        std::fs::remove_file(&tmp)?;
+    }
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Err(e) = file.write_all(content) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -397,9 +505,19 @@ mod tests {
         vars: &BTreeMap<String, ConfigValue>,
         write: bool,
     ) -> Result<Vec<HeaderStatus>, CmodError> {
+        run_as(p, PackageOrigin::Local, vars, write)
+    }
+
+    fn run_as(
+        p: &Package,
+        origin: PackageOrigin,
+        vars: &BTreeMap<String, ConfigValue>,
+        write: bool,
+    ) -> Result<Vec<HeaderStatus>, CmodError> {
         generate_headers(
             &GenerateInput {
                 package: "pkg",
+                origin,
                 root: &p.root,
                 gen_dir: &p.gen_dir,
                 entries: &p.entries,
@@ -577,5 +695,147 @@ mod tests {
         // Nothing is written when any entry fails.
         assert!(!p.gen_dir.join("ok.h").exists());
         assert_eq!(err.exit_code(), cmod_core::error::EXIT_BUILD_FAILURE);
+    }
+
+    /// A git dependency's checkout can commit a `build/` holding a link out
+    /// of it and a record naming a file there: generation neither writes
+    /// through the link nor removes the file, and a dry run refuses too.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_under_the_gen_dir_is_never_written_through() {
+        let p = package(&[("t.h.in", "evil/pwned.h", "pwned\n")]);
+        let victim = TempDir::new().unwrap();
+        std::fs::write(victim.path().join("victim.txt"), "precious").unwrap();
+        std::fs::create_dir_all(&p.gen_dir).unwrap();
+        std::os::unix::fs::symlink(victim.path(), p.gen_dir.join("evil")).unwrap();
+        std::fs::write(
+            state_path(&p.gen_dir),
+            r#"{"outputs":{"evil/victim.txt":{"template":"t.h.in","template_hash":"x","values":{}}}}"#,
+        )
+        .unwrap();
+
+        for origin in [PackageOrigin::Fetched, PackageOrigin::Local] {
+            for write in [true, false] {
+                let err = run_as(&p, origin, &BTreeMap::new(), write).unwrap_err();
+                let message = err.to_string();
+                assert!(
+                    message.contains(
+                        "pkg: refusing to write generated headers through the symbolic link"
+                    ) && message.contains("evil"),
+                    "{message}"
+                );
+                assert_eq!(err.exit_code(), cmod_core::error::EXIT_BUILD_FAILURE);
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(victim.path().join("victim.txt")).unwrap(),
+            "precious"
+        );
+        assert!(!victim.path().join("pwned.h").exists());
+    }
+
+    /// A recorded output that is a link is unlinked, not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_link_is_unlinked_not_followed() {
+        let p = package(&[("t.h.in", "t.h", "t\n")]);
+        let victim = TempDir::new().unwrap();
+        let target = victim.path().join("victim.txt");
+        std::fs::write(&target, "precious").unwrap();
+        std::fs::create_dir_all(&p.gen_dir).unwrap();
+        std::os::unix::fs::symlink(&target, p.gen_dir.join("old.h")).unwrap();
+        std::fs::write(
+            state_path(&p.gen_dir),
+            r#"{"outputs":{"old.h":{"template":"t.h.in","template_hash":"x","values":{}}}}"#,
+        )
+        .unwrap();
+        run_as(&p, PackageOrigin::Fetched, &BTreeMap::new(), true).unwrap();
+        assert!(std::fs::symlink_metadata(p.gen_dir.join("old.h")).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
+    }
+
+    /// An output that is a link is replaced by the header, even when what it
+    /// points at has the right content, and what it pointed at is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_that_is_a_link_is_replaced() {
+        let p = package(&[("t.h.in", "t.h", "t\n")]);
+        let victim = TempDir::new().unwrap();
+        let target = victim.path().join("t.h");
+        std::fs::write(&target, "t\n").unwrap();
+        std::fs::create_dir_all(&p.gen_dir).unwrap();
+        std::os::unix::fs::symlink(&target, p.gen_dir.join("t.h")).unwrap();
+        let statuses = run_as(&p, PackageOrigin::Fetched, &BTreeMap::new(), true).unwrap();
+        assert_eq!(statuses[0].reason, Some(GenerateReason::Modified));
+        let header = p.gen_dir.join("t.h");
+        assert!(!std::fs::symlink_metadata(&header)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&header).unwrap(), "t\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "t\n");
+    }
+
+    /// A temporary file planted as a link is unlinked, not written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_temporary_link_is_not_written_through() {
+        let p = package(&[("t.h.in", "t.h", "pwned\n")]);
+        let victim = TempDir::new().unwrap();
+        let target = victim.path().join("victim.txt");
+        std::fs::write(&target, "precious").unwrap();
+        std::fs::create_dir_all(&p.gen_dir).unwrap();
+        let tmp = p.gen_dir.join(format!(".t.h.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        run_as(&p, PackageOrigin::Fetched, &BTreeMap::new(), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
+        assert_eq!(
+            std::fs::read_to_string(p.gen_dir.join("t.h")).unwrap(),
+            "pwned\n"
+        );
+        assert!(std::fs::symlink_metadata(&tmp).is_err());
+    }
+
+    /// A git dependency's `build/` may not be a link at all (nor `gen/`);
+    /// the user's own package may keep its build directory elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_build_dir_is_refused_for_a_git_dependency_only() {
+        let p = package(&[("t.h.in", "t.h", "t\n")]);
+        let elsewhere = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), p.root.join("build")).unwrap();
+        let err = run_as(&p, PackageOrigin::Fetched, &BTreeMap::new(), true).unwrap_err();
+        assert!(
+            err.to_string().contains("must not commit its build/"),
+            "{err}"
+        );
+        assert!(!elsewhere.path().join("debug").exists());
+
+        run_as(&p, PackageOrigin::Local, &BTreeMap::new(), true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.path().join("debug/gen/include/t.h")).unwrap(),
+            "t\n"
+        );
+
+        // A linked gen/ is refused for the user's own package too.
+        let q = package(&[("t.h.in", "t.h", "t\n")]);
+        let other = TempDir::new().unwrap();
+        std::fs::create_dir_all(q.root.join("build/debug")).unwrap();
+        std::os::unix::fs::symlink(other.path(), q.root.join("build/debug/gen")).unwrap();
+        let err = run_as(&q, PackageOrigin::Local, &BTreeMap::new(), true).unwrap_err();
+        assert!(err.to_string().contains("remove the link"), "{err}");
+        assert!(std::fs::read_dir(other.path()).unwrap().next().is_none());
+    }
+
+    /// An output renamed only in case is the same file on a case-insensitive
+    /// filesystem: the old record entry must not remove what was just written.
+    #[test]
+    fn an_output_renamed_in_case_is_not_removed() {
+        let mut p = package(&[("t.h.in", "cfg/Config.h", "t\n")]);
+        run(&p, &BTreeMap::new(), true).unwrap();
+        p.entries[0].output = "cfg/config.h".to_string();
+        let statuses = run(&p, &BTreeMap::new(), true).unwrap();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert!(p.gen_dir.join("cfg/config.h").is_file());
     }
 }

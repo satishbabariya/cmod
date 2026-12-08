@@ -366,6 +366,10 @@ pub struct DepArtifacts {
     pub objs: Vec<PathBuf>,
     /// Include directories (`-I` paths) from dependencies.
     pub include_dirs: Vec<PathBuf>,
+    /// The dependencies with `[[generate]]` entries, for a command that
+    /// does not build them but needs their generated headers on disk
+    /// (`cmod compile-commands`).
+    pub generators: Vec<DepGenerator>,
 }
 
 impl DepArtifacts {
@@ -373,7 +377,19 @@ impl DepArtifacts {
         self.pcms.extend(other.pcms.clone());
         self.objs.extend(other.objs.clone());
         self.include_dirs.extend(other.include_dirs.clone());
+        self.generators.extend(other.generators.clone());
     }
+}
+
+/// A dependency that generates headers, with what `cmod build` generates
+/// them from: its root, its manifest and its context (the build's, with
+/// the dependency's own features).
+#[derive(Debug, Clone)]
+pub struct DepGenerator {
+    pub root: PathBuf,
+    pub manifest: Manifest,
+    pub cfg: CfgContext,
+    pub origin: cmod_build::generate::PackageOrigin,
 }
 
 /// Map each module that `sources` declare to its BMI in `bmi_dir`.
@@ -1118,6 +1134,14 @@ pub fn collect_path_dep_artifacts(
             &dep_build,
             config.profile,
         ));
+        if !dep_config.manifest.generate.is_empty() {
+            result.generators.push(DepGenerator {
+                root: dep_path.clone(),
+                manifest: dep_config.manifest.clone(),
+                cfg: dep_cfg.clone(),
+                origin: cmod_build::generate::PackageOrigin::Local,
+            });
+        }
 
         // PCM files
         let dep_build_dir = dep_config.build_dir();
@@ -1188,6 +1212,14 @@ pub fn collect_dep_artifacts(
             &dep_build,
             config.profile,
         ));
+        if !dep_config.manifest.generate.is_empty() {
+            result.generators.push(DepGenerator {
+                root: dep_dir.clone(),
+                manifest: dep_config.manifest.clone(),
+                cfg: dep_cfg.clone(),
+                origin: cmod_build::generate::PackageOrigin::Fetched,
+            });
+        }
 
         // Collect PCM files from the dep's build directory
         let dep_build_dir = dep_config.build_dir();

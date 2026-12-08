@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use cmod_build::compiler::BackendConfig;
+use cmod_build::generate::PackageOrigin;
 use cmod_build::graph::{ModuleGraph, ModuleNode};
 use cmod_build::incremental::HeaderState;
 use cmod_build::runner::{self, BuildRunner, BuildStats, DryRunReport};
@@ -274,11 +275,16 @@ pub fn print_dry_run(report: &DryRunReport) {
 ///
 /// A dry run writes nothing: it adds each header and why it would be
 /// written to the report, which also marks the units that last included it.
+///
+/// `origin` says whether the package is the user's own or a git
+/// dependency's checkout, whose `build/` may not be a link at all
+/// ([`cmod_build::generate::PackageOrigin`]).
 pub(crate) fn generate_package_headers(
     manifest: &cmod_core::manifest::Manifest,
     root: &std::path::Path,
     profile: Profile,
     cfg: &CfgContext,
+    origin: PackageOrigin,
     shell: &Shell,
     dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<(), CmodError> {
@@ -297,6 +303,7 @@ pub(crate) fn generate_package_headers(
     let statuses = cmod_build::generate::generate_headers(
         &cmod_build::generate::GenerateInput {
             package: name,
+            origin,
             root,
             gen_dir: &gen_dir,
             entries: &manifest.generate,
@@ -381,12 +388,14 @@ fn build_module(
         dep_artifacts.merge(&ven_artifacts);
     }
 
-    // Generated headers, before anything scans the sources
+    // Generated headers, before anything scans the sources (the root or a
+    // path dependency: git dependencies are built elsewhere)
     generate_package_headers(
         &config.manifest,
         &config.root,
         config.profile,
         &pkg.cfg,
+        PackageOrigin::Local,
         shell,
         dry_run,
     )?;
@@ -625,6 +634,7 @@ fn build_path_dependencies(
                 &dep_config.root,
                 dep_config.profile,
                 &dep_pkg.cfg,
+                PackageOrigin::Local,
                 shell,
                 dry_run,
             )?;
@@ -761,6 +771,7 @@ fn build_vendored_dependencies(
             &dep_config.root,
             dep_config.profile,
             &dep_pkg.cfg,
+            PackageOrigin::Fetched,
             shell,
             dry_run,
         )?;
@@ -941,6 +952,7 @@ pub(crate) fn member_build(
         &member.path,
         config.profile,
         &member_cfg,
+        PackageOrigin::Local,
         shell,
         dry_run,
     )?;
@@ -953,15 +965,32 @@ pub(crate) fn member_build(
 
     let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, &[]);
 
-    // The member's generated headers before its include directories
+    // Sorted: the order sets the link command, and with it the link key.
+    let mut transitive_deps: Vec<String> = ws
+        .transitive_member_deps(&member.name)
+        .into_iter()
+        .collect();
+    transitive_deps.sort();
+
+    // Generated headers first: the member's own, then those of the members
+    // it depends on, ahead of every checked-in include directory (the
+    // workspace root's, which `setup_compiler` added, included), so a stale
+    // copy anywhere on the path cannot shadow one (ADR 0003).
     let member_gen =
         super::common::generated_include(&member.path, &member.manifest, config.profile);
-    if let Some(gen) = &member_gen {
+    let upstream_gen = transitive_deps.iter().filter_map(|name| {
+        let dep = ws.members.iter().find(|m| &m.name == name)?;
+        super::common::generated_include(&dep.path, &dep.manifest, config.profile)
+    });
+    let mut gen_flags: Vec<String> = Vec::new();
+    for gen in member_gen.iter().cloned().chain(upstream_gen) {
         let flag = format!("-I{}", gen.display());
-        if !backend_cfg.extra_flags.contains(&flag) {
-            backend_cfg.extra_flags.push(flag);
+        if !gen_flags.contains(&flag) {
+            gen_flags.push(flag);
         }
     }
+    backend_cfg.extra_flags.retain(|f| !gen_flags.contains(f));
+    backend_cfg.extra_flags.splice(0..0, gen_flags);
 
     // Member-specific include dirs and extra flags from its [build] section
     for dir in &build.include_dirs {
@@ -988,12 +1017,6 @@ pub(crate) fn member_build(
             .push(format!("-I{}", inc_dir.display()));
     }
 
-    // Sorted: the order sets the link command, and with it the link key.
-    let mut transitive_deps: Vec<String> = ws
-        .transitive_member_deps(&member.name)
-        .into_iter()
-        .collect();
-    transitive_deps.sort();
     for dep_name in &transitive_deps {
         for inc_dir in upstream_include_dirs.get(dep_name).into_iter().flatten() {
             let flag = format!("-I{}", inc_dir.display());
@@ -1097,6 +1120,7 @@ fn build_workspace(
             &config.root,
             config.profile,
             &root.cfg,
+            PackageOrigin::Local,
             shell,
             dry_run,
         )?;

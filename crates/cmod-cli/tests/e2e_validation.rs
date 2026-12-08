@@ -4724,6 +4724,15 @@ fn test_e2e_path_dependency_exports_generated_headers() {
     )
     .unwrap();
 
+    // On a fresh tree, the compile database's dependency headers are on
+    // disk before any build: compile-commands generates them.
+    let output = run_cmod_with_llvm(&app, &["compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(dep.join("build/debug/gen/include/cfgdep/config.h")).unwrap(),
+        "#define CFGDEP_ANSWER 42\n"
+    );
+
     assert_eq!(build_and_run(&app, "app", &["build"]), "42");
     assert!(dep
         .join("build/debug/gen/include/cfgdep/config.h")
@@ -4782,9 +4791,14 @@ fn test_e2e_workspace_member_generated_headers() {
     fs::write(lib.join("lib_config.h.in"), "#define LIB_VALUE @VALUE@\n").unwrap();
     fs::write(
         lib.join("src/lib.cpp"),
-        "#include \"lib/config.h\"\nint lib_value() { return LIB_VALUE; }\n",
+        "#include \"lib/config.h\"\nstatic_assert(LIB_VALUE == 7, \"stale header\");\n\
+         int lib_value() { return LIB_VALUE; }\n",
     )
     .unwrap();
+    // A stale copy in the workspace root's include/, which is on every
+    // member's path: the generated headers come before it.
+    fs::create_dir_all(root.join("include/lib")).unwrap();
+    fs::write(root.join("include/lib/config.h"), "#define LIB_VALUE 999\n").unwrap();
     let app = root.join("app");
     fs::create_dir_all(app.join("src")).unwrap();
     fs::write(
@@ -4797,7 +4811,8 @@ fn test_e2e_workspace_member_generated_headers() {
     .unwrap();
     fs::write(
         app.join("src/main.cpp"),
-        "#include \"lib/config.h\"\nint lib_value();\n\
+        "#include \"lib/config.h\"\nstatic_assert(LIB_VALUE == 7, \"stale header in app\");\n\
+         int lib_value();\n\
          int main() { return lib_value() == LIB_VALUE ? 0 : 1; }\n",
     )
     .unwrap();
@@ -4808,4 +4823,30 @@ fn test_e2e_workspace_member_generated_headers() {
         fs::read_to_string(lib.join("build/debug/gen/include/lib/config.h")).unwrap(),
         "#define LIB_VALUE 7\n"
     );
+
+    // The compile database describes the same order.
+    let output = run_cmod_with_llvm(root, &["compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let db: Vec<serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(root.join("compile_commands.json")).unwrap())
+            .unwrap();
+    assert_eq!(db.len(), 2, "{db:?}");
+    for entry in &db {
+        let args: Vec<&str> = entry["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        let gen = args
+            .iter()
+            .position(|a| a.starts_with("-I") && a.ends_with("lib/build/debug/gen/include"))
+            .unwrap_or_else(|| panic!("no generated include dir in {args:?}"));
+        let stale = args
+            .iter()
+            // The root's include/: the only checked-in include directory
+            .position(|a| a.starts_with("-I") && a.ends_with("/include") && !a.contains("/build/"))
+            .unwrap_or_else(|| panic!("no root include dir in {args:?}"));
+        assert!(gen < stale, "{args:?}");
+    }
 }
