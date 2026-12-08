@@ -1500,8 +1500,8 @@ fn check_claim(
         return Err(CmodError::UnresolvableConstraints {
             name: name.to_string(),
             reason: format!(
-                "{} declares it as {}, which does not accept {} ({}), resolved from {}'s \
-                 declaration ({}): a name is resolved to one version. Constrain '{}' in \
+                "{} declares it as {}, which does not accept {} ({}), resolved for {} \
+                 ({}): a name is resolved to one version. Constrain '{}' in \
                  the root manifest to a version every declaration accepts",
                 from,
                 describe_declaration(name, dep),
@@ -3404,9 +3404,11 @@ mod tests {
             &format!("'{DEP_A}'"),
             "tag v1.1.0",
             "Constrain",
+            &format!("resolved for '{DEP_A}' ("),
         ] {
             assert!(err.contains(part), "{part}: {err}");
         }
+        assert!(!err.contains("''s"), "{err}");
 
         // The root pins what `a` accepts.
         let (lock, _) = diamond("\"^1\"", "{ tag = \"v1.0.0\" }").unwrap();
