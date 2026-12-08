@@ -7,8 +7,9 @@
 # 2. calc-lib's export, configured with a cross toolchain file (Linux
 #    AArch64 with Clang), fails naming MKINC_EXECUTABLE; with
 #    MKINC_EXECUTABLE set to the mkinc of step 1 (a host tool) it builds,
-#    without building mkinc for the target, and `file` reports an AArch64
-#    object.
+#    without building mkinc or mklib (a library only mkinc links, as
+#    llvm-tblgen links Support) for the target, and `file` reports an
+#    AArch64 object.
 #
 # Usage: scripts/generator-cmake-smoke.sh <path-to-cmod> [<clang++>]
 set -euo pipefail
@@ -28,6 +29,27 @@ printf '3.28\n%s\n' "$version" | sort -V -C || fail "CMake $version is older tha
 
 dir=$(mktemp -d)
 cp -R "$FIXTURE/mkinc" "$FIXTURE/calc" "$FIXTURE/calc-lib" "$dir/"
+
+# mkinc links mklib, whose source needs the C++ library's headers: a cross
+# build with no target sysroot cannot compile it, and must not try.
+mkdir -p "$dir/mklib/src"
+cat > "$dir/mklib/cmod.toml" <<'TOML'
+[package]
+name = "mklib"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+cxx_standard = "20"
+
+[build]
+type = "static-lib"
+TOML
+cat > "$dir/mklib/src/lib.cpp" <<'CPP'
+#include <string>
+std::string mklib_name() { return "mklib"; }
+CPP
+printf '\n[dependencies]\nmklib = { path = "../mklib" }\n' >> "$dir/mkinc/cmod.toml"
 
 # 1. Native.
 cd "$dir/calc"
@@ -98,6 +120,7 @@ echo "ok: a cross configure fails naming MKINC_EXECUTABLE"
 cmake "${cross[@]}" -B cross -DMKINC_EXECUTABLE="$host_mkinc"
 cmake --build cross
 [ ! -e cross/mkinc ] || fail "mkinc was built for the target"
+[ -z "$(find cross -path '*mklib.dir*' -name '*.o')" ] || fail "mklib was built for the target"
 object=$(find cross -path '*calc-lib.dir*' -name '*.o')
 [ -n "$object" ] || fail "no calc-lib object"
 seen=$(file -b "$object")
