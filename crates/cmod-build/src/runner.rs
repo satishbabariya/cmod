@@ -93,6 +93,8 @@ struct DryRunInner {
     rebuilt_outputs: std::collections::HashSet<PathBuf>,
     /// Generated headers, in the order the packages were examined.
     headers: Vec<crate::generate::HeaderStatus>,
+    /// Tool steps (ADR 0006), in the order the packages were examined.
+    steps: Vec<crate::generate::StepStatus>,
 }
 
 impl DryRunReport {
@@ -113,7 +115,20 @@ impl DryRunReport {
         self.lock().headers.push(header);
     }
 
-    /// The first of `paths` that a generation step would write or remove.
+    /// Every tool step so far, run or not, in the order the packages were
+    /// examined.
+    pub fn steps(&self) -> Vec<crate::generate::StepStatus> {
+        self.lock().steps.clone()
+    }
+
+    /// Add what a tool step would do. A node that last read an output of a
+    /// step that would run is reported as rebuilt: the run may change it.
+    pub fn push_step(&self, step: crate::generate::StepStatus) {
+        self.lock().steps.push(step);
+    }
+
+    /// The first of `paths` that a generation step would write or remove,
+    /// or a tool step that would run may write.
     fn regenerated_header<'a>(&self, mut paths: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
         let inner = self.lock();
         paths
@@ -122,6 +137,10 @@ impl DryRunReport {
                     .headers
                     .iter()
                     .any(|h| h.reason.is_some() && h.path == *p)
+                    || inner
+                        .steps
+                        .iter()
+                        .any(|s| s.reason.is_some() && s.outputs.iter().any(|o| o == p))
             })
             .map(Path::to_path_buf)
     }

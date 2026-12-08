@@ -79,9 +79,6 @@ impl PackageCfg {
         // build run tools.
         host.refuse_fetched()?;
         host.check_native(config)?;
-        // This version cannot run a tool step yet, and a build without its
-        // outputs would fail later.
-        packages.reject_tool_steps()?;
         let features = FeaturePlan::new(config, &cfg, &packages)?;
         Ok(PackageCfg {
             cfg,
@@ -1349,16 +1346,6 @@ impl BuildPackages {
         })
     }
 
-    /// Fail, naming the package and the step, when a package the build
-    /// uses has a `[[generate]]` step that runs a tool (ADR 0006): this
-    /// version parses and locks them, and does not run them yet. Packages
-    /// are checked in name order, so the error does not depend on the walk.
-    pub fn reject_tool_steps(&self) -> Result<(), CmodError> {
-        let mut manifests: Vec<&Manifest> = self.walk.manifests.values().collect();
-        manifests.sort_by(|a, b| a.package.name.cmp(&b.package.name));
-        manifests.into_iter().try_for_each(reject_tool_steps)
-    }
-
     /// Whether any manifest the walk read, or any package of `lockfile`,
     /// has build-dependencies (ADR 0006): without one, nothing in the
     /// build runs code at build time.
@@ -1385,22 +1372,6 @@ impl BuildPackages {
         } else {
             Ok(None)
         }
-    }
-}
-
-/// The error for the first `[[generate]]` step of `manifest` that runs a
-/// tool, if it has one: this version parses and locks them (ADR 0006), and
-/// does not run them yet.
-pub fn reject_tool_steps(manifest: &Manifest) -> Result<(), CmodError> {
-    match manifest.tool_steps().next() {
-        None => Ok(()),
-        Some((index, step)) => Err(CmodError::Other(format!(
-            "{}: {} runs the tool `{}`: [[generate]] steps with `tool` are not supported by \
-             this version yet (ADR 0006); they are parsed and locked, but not run",
-            manifest.package.name,
-            step.label(index),
-            step.tool
-        ))),
     }
 }
 
@@ -2293,10 +2264,11 @@ mod tests {
         assert!(inactive.is_empty(), "{:?}", inactive);
     }
 
-    /// ADR 0006: until tool steps run, a build whose graph has one fails
-    /// before anything is built, naming the package and the step.
+    /// ADR 0006: a local package's tool steps run, so a graph with one is
+    /// no longer refused up front (a fetched one is, by origin: see
+    /// `host::tests`); neither is a [build-dependencies] table without one.
     #[test]
-    fn tool_steps_are_refused_up_front() {
+    fn local_tool_steps_are_not_refused_up_front() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("calc");
         manifest(
@@ -2308,20 +2280,15 @@ mod tests {
         );
         let config = Config::load(&dir).unwrap();
         let cfg = CfgContext::platform(LINUX);
-        let err = PackageCfg::root(
+        let root = PackageCfg::root(
             &config,
             cfg.clone(),
             None,
             |_| Ok(None),
             &Shell::new(cmod_core::shell::Verbosity::Quiet),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("p: [[generate]] step 2 (`calc/ops.inc`) runs the tool `mkinc`")
-                && err.contains("not supported by this version yet (ADR 0006)"),
-            "{err}"
-        );
+        .unwrap();
+        assert_eq!(root.host.first_with_steps().unwrap().name, "p");
 
         // A [build-dependencies] table without a tool step builds as before.
         manifest(

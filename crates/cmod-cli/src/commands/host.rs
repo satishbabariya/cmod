@@ -565,6 +565,18 @@ impl HostBuilds {
         &self.build_time
     }
 
+    /// The root's compiler family, which builds the tools and is what
+    /// steps see as `CMOD_COMPILER`.
+    pub fn compiler(&self) -> &Compiler {
+        &self.compiler
+    }
+
+    /// The directory of the locked git package `name` as the build's walk
+    /// found it (a checkout or a vendored copy), for `{dep:<name>}`.
+    pub fn checkout_of(&self, name: &str) -> Option<PathBuf> {
+        self.packages.checkout_of(name).map(Path::to_path_buf)
+    }
+
     /// The first package of the build that has a `[[generate]]` tool
     /// step, if any.
     pub fn first_with_steps(&self) -> Option<&BuildTimePackage> {
@@ -686,8 +698,6 @@ impl HostBuilds {
     /// one cmod linked; otherwise it is relinked (and rebuilt as needed)
     /// and the new one returned. Call it once per tool before a package's
     /// steps run, not inside each step.
-    // Called before tool steps run, which this version does not do yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ensure_current(
         self: &Arc<Self>,
         tool: &HostTool,
@@ -707,8 +717,6 @@ impl HostBuilds {
     /// and up to date: the executable cmod linked, and a dry run of its
     /// host build finds nothing to do. Builds nothing: for
     /// `cmod compile-commands`, which runs a step only then.
-    // Called by compile-commands once tool steps run.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn built_tool(
         self: &Arc<Self>,
         declarer: &Manifest,
@@ -731,11 +739,33 @@ impl HostBuilds {
             return Ok(None);
         };
         let stale = report.entries().iter().any(|e| e.reason.is_some())
-            || report.headers().iter().any(|h| h.reason.is_some());
+            || report.headers().iter().any(|h| h.reason.is_some())
+            || report.steps().iter().any(|s| s.reason.is_some());
         Ok((!stale).then_some(HostTool {
             hash: Some(hash),
             ..tool
         }))
+    }
+
+    /// Where the build-dependency `key` of `declarer` (in `declarer_dir`)
+    /// is, and the executable its host build links (whether it is built or
+    /// not): for `cmod plan`.
+    pub fn tool_path(
+        &self,
+        declarer: &Manifest,
+        declarer_dir: &Path,
+        key: &str,
+    ) -> Result<(PathBuf, PathBuf), CmodError> {
+        let dir = tool_dir(declarer, declarer_dir, key)?;
+        let ctx = self.context()?;
+        let mut config = Config::load_package(&dir)?;
+        config.host = Some(ctx.dir_name.clone());
+        let path = host_files::tool_path(
+            &config.build_dir(),
+            &config.manifest.package.name,
+            &ctx.triple,
+        );
+        Ok((dir, path))
     }
 
     /// [`HostBuilds::build_tool`] for the package in `dir`.
@@ -789,9 +819,6 @@ impl HostBuilds {
         config.target = Some(ctx.triple.clone());
         config.host = Some(ctx.dir_name.clone());
         super::build::use_compiler(&mut config, &self.compiler, &name, shell);
-        // This version runs no tool step yet, so a tool whose own build
-        // needs one cannot be built (its steps would build first).
-        super::common::reject_tool_steps(&config.manifest)?;
 
         let features = ctx
             .features
@@ -1149,8 +1176,7 @@ mod tests {
             }
         );
 
-        // Through the build's root: refused before A1's refusal of the
-        // step, and before anything is built.
+        // Through the build's root: refused before anything is built.
         let err = PackageCfg::root(
             &config,
             CfgContext::platform(LINUX),
@@ -1171,7 +1197,6 @@ mod tests {
         ] {
             assert!(err.contains(part), "{part} not in: {err}");
         }
-        assert!(!err.contains("not supported by this version yet"), "{err}");
     }
 
     /// ADR 0006 section 9: moving the step and the tool into a path
@@ -1358,8 +1383,9 @@ mod tests {
         );
     }
 
-    /// The native check runs with the build's root, before A1's refusal of
-    /// tool steps, and only asks for the host when a target is given.
+    /// The native check runs with the build's root, before anything is
+    /// built, and only asks for the host when a target is given: a native
+    /// build with local tool steps is not refused.
     #[test]
     fn a_cross_build_with_tool_steps_fails_before_anything_is_built() {
         let tmp = TempDir::new().unwrap();
@@ -1374,17 +1400,15 @@ mod tests {
         );
         write(&t.join("mkinc"), "mkinc", BINARY);
         let mut config = Config::load(&t.join("calc")).unwrap();
-        // Native: A1's refusal, as before.
-        let err = PackageCfg::root(
+        // Native: built, and its steps run.
+        PackageCfg::root(
             &config,
             CfgContext::platform(LINUX),
             None,
             |_| Ok(None),
             &quiet(),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("not supported by this version yet"), "{err}");
+        .unwrap();
 
         // For a target no compiler's host is: the native check refuses it
         // (or, without a compiler here, cannot tell the host).
@@ -1403,7 +1427,6 @@ mod tests {
                 || err.contains("cannot tell which triple to build host tools for"),
             "{err}"
         );
-        assert!(!err.contains("not supported by this version yet"), "{err}");
     }
 
     // --- host builds, with a real compiler ---

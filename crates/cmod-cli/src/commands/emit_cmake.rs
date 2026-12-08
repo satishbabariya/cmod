@@ -170,7 +170,7 @@ impl<'a> PackageGraph<'a> {
         // into a library, or dropping the step, would export a tree that
         // does not build.
         if let Some(ref config) = config {
-            super::common::reject_tool_steps(&config.manifest)?;
+            reject_tool_steps(&config.manifest)?;
         }
 
         let mut deps = Vec::new();
@@ -722,6 +722,22 @@ fn cmake_version(version: &str) -> String {
         "0".to_string()
     } else {
         numeric.join(".")
+    }
+}
+
+/// The error for the first `[[generate]]` step of `manifest` that runs a
+/// tool, if it has one: `cmod build` runs them (ADR 0006), and this version
+/// cannot export them to CMake yet.
+fn reject_tool_steps(manifest: &cmod_core::manifest::Manifest) -> Result<(), CmodError> {
+    match manifest.tool_steps().next() {
+        None => Ok(()),
+        Some((index, step)) => Err(CmodError::Other(format!(
+            "{}: {} runs the tool `{}`: `cmod emit-cmake` cannot export [[generate]] steps \
+             with `tool` yet (ADR 0006); `cmod build` runs them",
+            manifest.package.name,
+            step.label(index),
+            step.tool
+        ))),
     }
 }
 
