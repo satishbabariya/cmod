@@ -450,6 +450,13 @@ fn placeholders(arg: &str) -> Result<Vec<&str>, String> {
     Ok(names)
 }
 
+/// The directory a tool step's staging directory gives the tool for its
+/// temporary files (`TMPDIR`); nothing under it is an output.
+pub const STEP_TMP_DIR: &str = "tmp";
+
+/// The file in a tool step's staging directory that `{depfile}` names.
+pub const STEP_DEPFILE: &str = ".cmod-depfile.d";
+
 /// `arg`, a tool step's argument, with each placeholder replaced by what
 /// `value` gives for its name (`input`, `dep:llvm`) and `{{`, `}}` turned
 /// into braces: the grammar [`Manifest::check_generate`] checks when the
@@ -1273,6 +1280,15 @@ impl Manifest {
                 continue;
             }
             let key = normalize_relative(output).to_lowercase();
+            let first = key.split('/').next().unwrap_or_default();
+            if first == STEP_TMP_DIR || key == STEP_DEPFILE.to_lowercase() {
+                errors.push(format!(
+                    "{}: output `{}` is a name the step's staging directory keeps for \
+                     itself (`{}/` and `{}`); choose another",
+                    label, output, STEP_TMP_DIR, STEP_DEPFILE
+                ));
+                continue;
+            }
             let this = Writer::Step(label.clone());
             match outputs.get(&key) {
                 Some(first) => errors.push(written_twice(output, first, &this)),
@@ -4444,6 +4460,21 @@ outputs = []"#,
                 r#"tool = "mkinc"
 outputs = ["../x.inc"]"#,
                 "step 1 (`../x.inc`): output `../x.inc` contains `..`",
+            ),
+            (
+                r#"tool = "mkinc"
+outputs = ["tmp/x.inc"]"#,
+                "output `tmp/x.inc` is a name the step's staging directory keeps for itself",
+            ),
+            (
+                r#"tool = "mkinc"
+outputs = ["TMP"]"#,
+                "output `TMP` is a name the step's staging directory keeps for itself",
+            ),
+            (
+                r#"tool = "mkinc"
+outputs = [".cmod-depfile.d"]"#,
+                "output `.cmod-depfile.d` is a name the step's staging directory keeps",
             ),
             (
                 r#"tool = "mkinc"

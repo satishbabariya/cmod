@@ -525,7 +525,7 @@ fn wait_until_after(mtime: u64) {
 // ---------------------------------------------------------------------------
 
 /// The name of a step's depfile, in its staging directory.
-const STEP_DEPFILE: &str = ".cmod-depfile.d";
+use cmod_core::manifest::{STEP_DEPFILE, STEP_TMP_DIR};
 
 /// A tool a step runs, built for the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1022,7 +1022,7 @@ pub fn run_tool_steps(input: &StepsInput<'_>, write: bool) -> Result<Vec<StepSta
         let vars = step_environment(
             |name| std::env::var_os(name),
             cfg!(windows),
-            &staging.join("tmp"),
+            &staging.join(STEP_TMP_DIR),
             input.env,
             input.package,
         );
@@ -1266,7 +1266,7 @@ fn run_one(input: &StepsInput<'_>, p: &Prepared<'_>) -> Result<Ran, String> {
         input.origin,
         input.root,
         input.gen_dir,
-        &p.staging.join("tmp"),
+        &p.staging.join(STEP_TMP_DIR),
     )
     .map_err(|e| e.to_string())?;
     let io = |what: &str, path: &Path, e: std::io::Error| {
@@ -1275,7 +1275,7 @@ fn run_one(input: &StepsInput<'_>, p: &Prepared<'_>) -> Result<Ran, String> {
     if std::fs::symlink_metadata(&p.staging).is_ok() {
         std::fs::remove_dir_all(&p.staging).map_err(|e| io("empty", &p.staging, e))?;
     }
-    let tmp = p.staging.join("tmp");
+    let tmp = p.staging.join(STEP_TMP_DIR);
     std::fs::create_dir_all(&tmp).map_err(|e| io("create", &tmp, e))?;
     let outputs: Vec<String> = p.step.outputs.iter().map(|o| normalize(o)).collect();
     for output in &outputs {
@@ -1334,6 +1334,7 @@ fn run_one(input: &StepsInput<'_>, p: &Prepared<'_>) -> Result<Ran, String> {
         &p.staging,
         &p.staging,
         &declared,
+        p.step.depfile,
         &mut undeclared,
         &mut links,
     )
@@ -1426,12 +1427,14 @@ fn run_one(input: &StepsInput<'_>, p: &Prepared<'_>) -> Result<Ran, String> {
 
 /// Collect, under `dir` in `staging`, the files that are not declared
 /// outputs (`undeclared`) and the declared outputs that are links or not
-/// regular files (`links`), as paths relative to `staging` with `/`. The
-/// depfile and `tmp/` are skipped; links are never followed.
+/// regular files (`links`), as paths relative to `staging` with `/`.
+/// `tmp/`, and the depfile when the step has one (`depfile`), are skipped;
+/// links are never followed.
 fn walk_staging(
     staging: &Path,
     dir: &Path,
     declared: &BTreeSet<&str>,
+    depfile: bool,
     undeclared: &mut Vec<String>,
     links: &mut Vec<String>,
 ) -> std::io::Result<()> {
@@ -1446,12 +1449,12 @@ fn walk_staging(
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        if rel == "tmp" || rel == STEP_DEPFILE {
+        if rel == STEP_TMP_DIR || (depfile && rel == STEP_DEPFILE) {
             continue;
         }
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.is_dir() {
-            walk_staging(staging, &path, declared, undeclared, links)?;
+            walk_staging(staging, &path, declared, depfile, undeclared, links)?;
         } else if declared.contains(rel.as_str()) {
             if !meta.is_file() {
                 links.push(rel);
@@ -2211,6 +2214,12 @@ mod step_tests {
             ],
         );
         check("echo nothing", &["did not write its output `calc/ops.inc`"]);
+        // Without `depfile = true`, a file at the depfile's name is an
+        // undeclared output like any other.
+        check(
+            &format!("{}; echo x > .cmod-depfile.d", UPCASE),
+            &["wrote `.cmod-depfile.d`"],
+        );
         check(
             "echo x > /dev/null; ln -s \"$1\" \"$2\"",
             &["output `calc/ops.inc` is a symbolic link"],
