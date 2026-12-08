@@ -494,6 +494,7 @@ mod tests {
             no_default_features: false,
             no_cache: false,
             host: None,
+            host_dir: None,
         }
     }
 

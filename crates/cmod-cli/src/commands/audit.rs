@@ -24,10 +24,23 @@ pub fn run(shell: &Shell) -> Result<(), CmodError> {
 
     let report = audit_dependencies(&config.manifest, &lockfile)?;
 
+    // What runs at build time, and whether the root consents to it (ADR
+    // 0006 section 9): reported as warnings, as a build refuses an
+    // unlisted package itself.
+    let build_time_warnings = super::host::audit_build_time(&config, &lockfile, shell)?;
+
     if report.findings.is_empty() {
         shell.status(
             "Audited",
-            format!("no issues found ({} dependencies)", lockfile.packages.len()),
+            if build_time_warnings == 0 {
+                format!("no issues found ({} dependencies)", lockfile.packages.len())
+            } else {
+                format!(
+                    "{} build-time warning(s) ({} dependencies)",
+                    build_time_warnings,
+                    lockfile.packages.len()
+                )
+            },
         );
         return Ok(());
     }
@@ -68,7 +81,7 @@ pub fn run(shell: &Shell) -> Result<(), CmodError> {
         format!(
             "{} error(s), {} warning(s), {} info(s)",
             report.error_count(),
-            report.warning_count(),
+            report.warning_count() + build_time_warnings,
             infos.len(),
         ),
     );

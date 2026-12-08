@@ -50,16 +50,37 @@ pub struct Config {
     /// to ([`Config::build_dir`]), whatever the profile. `None` for a build
     /// for the target.
     pub host: Option<String>,
+
+    /// The host build directory itself, for a fetched package built for
+    /// the host (ADR 0006 section 5): outside its checkout, under the
+    /// root's `build/host/`, so a `build/` committed in the checkout is
+    /// never read or written. It overrides [`Config::build_dir`]; `None`
+    /// builds under the package's own `build/`.
+    pub host_dir: Option<PathBuf>,
 }
 
 impl Config {
     /// Load configuration from the current working directory (or a specified path).
+    ///
+    /// This is the root of whatever command runs: its `[security]
+    /// build_tools` entries are checked here, and only here, since only the
+    /// root's count (ADR 0006 section 9); a dependency's, loaded with
+    /// [`Config::load_package`], is never read.
     pub fn load(start_dir: &Path) -> Result<Self, CmodError> {
         let manifest_path =
             Manifest::find(start_dir).ok_or_else(|| CmodError::ManifestNotFound {
                 path: start_dir.join("cmod.toml").display().to_string(),
             })?;
-        Self::from_manifest_path(manifest_path)
+        let config = Self::from_manifest_path(manifest_path)?;
+        if let Some(security) = &config.manifest.security {
+            security.check_build_tools().map_err(|e| match e {
+                CmodError::InvalidManifest { reason } => CmodError::InvalidManifest {
+                    reason: format!("{}: {}", config.manifest_path.display(), reason),
+                },
+                other => other,
+            })?;
+        }
+        Ok(config)
     }
 
     /// Load the configuration of the package in `dir`, a dependency's
@@ -101,12 +122,17 @@ impl Config {
             no_default_features: false,
             no_cache: false,
             host: None,
+            host_dir: None,
         })
     }
 
     /// Build output directory: `build/<profile>`, or for a host build
-    /// (ADR 0006) `build/host/<triple>-<compiler>` (see [`Config::host`]).
+    /// (ADR 0006) `build/host/<triple>-<compiler>` (see [`Config::host`]),
+    /// or [`Config::host_dir`] when it is set.
     pub fn build_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.host_dir {
+            return dir.clone();
+        }
         if let Some(host) = &self.host {
             return self.root.join("build").join("host").join(host);
         }
@@ -308,6 +334,12 @@ version = "0.1.0"
         config.profile = Profile::Debug;
         assert_eq!(config.build_dir(), host);
         assert_eq!(config.generated_include_dir(), host.join("gen/include"));
+
+        // A fetched package's host build is elsewhere, outside its tree.
+        let outside = PathBuf::from("/root/build/host/aarch64-apple-darwin-clang/p-0123456789ab");
+        config.host_dir = Some(outside.clone());
+        assert_eq!(config.build_dir(), outside);
+        assert_eq!(config.generated_include_dir(), outside.join("gen/include"));
     }
 
     #[test]
@@ -504,5 +536,53 @@ exclude = ["third_party/**"]
         let tmp = setup_project();
         let config = Config::load(tmp.path()).unwrap();
         assert!(config.lint_exclude().is_empty());
+    }
+
+    /// ADR 0006 section 9: the root's `[security] build_tools` entries are
+    /// checked when it is loaded, the error naming the entry; a
+    /// dependency's are never read, so a bad one does not break its
+    /// consumers.
+    #[test]
+    fn build_tools_entries_are_checked_for_the_root_only() {
+        let tmp = TempDir::new().unwrap();
+        let manifest = |entry: &str| {
+            format!(
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n\
+                 [security]\nbuild_tools = [\"{entry}\"]\n"
+            )
+        };
+        for entry in [
+            "github.com/org/repo",
+            "https://GitHub.com/org/repo.git",
+            "git@github.com:org/repo",
+            "file:///srv/repos/mkinc",
+        ] {
+            std::fs::write(tmp.path().join("cmod.toml"), manifest(entry)).unwrap();
+            let config = Config::load(tmp.path()).unwrap();
+            assert_eq!(config.manifest.security.unwrap().build_tools, [entry]);
+        }
+        for (entry, why) in [
+            ("github.com/*", "is a pattern"),
+            ("github.com/org/*", "is a pattern"),
+            (
+                "https://github.com/org/../evil/x",
+                "is not a repository URL",
+            ),
+            ("ftp://github.com/org/repo", "is not a repository URL"),
+            ("", "is empty"),
+        ] {
+            std::fs::write(tmp.path().join("cmod.toml"), manifest(entry)).unwrap();
+            let err = match Config::load(tmp.path()) {
+                Ok(_) => panic!("{entry}: loaded"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(&format!("build_tools entry '{entry}' {why}"))
+                    && err.contains("cmod.toml"),
+                "{entry}: {err}"
+            );
+            // As a dependency, loaded as a package: not read.
+            assert!(Config::load_package(tmp.path()).is_ok(), "{entry}");
+        }
     }
 }

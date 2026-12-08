@@ -5,9 +5,21 @@ use cmod_core::shell::Shell;
 use cmod_resolver::Resolver;
 
 /// Run `cmod update` — re-resolve dependencies to latest matching versions.
-pub fn run(name: Option<String>, patch_only: bool, shell: &Shell) -> Result<(), CmodError> {
+///
+/// An update that changes code run at build time (ADR 0006 section 9: a
+/// new commit of a fetched package that runs tools, is a tool or is in a
+/// tool's host closure, or a package new to a locked tool's closure) is not
+/// written unless `allow_build_tools`.
+pub fn run(
+    name: Option<String>,
+    patch_only: bool,
+    allow_build_tools: bool,
+    shell: &Shell,
+) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let config = Config::load(&cwd)?;
+    // The lock before, which a change of build-time code is checked against.
+    let previous = Lockfile::load(&config.lockfile_path).ok();
 
     if patch_only {
         shell.status("Updating", "dependencies (patch-level only)...");
@@ -48,6 +60,13 @@ pub fn run(name: Option<String>, patch_only: bool, shell: &Shell) -> Result<(), 
             }
         }
 
+        super::host::check_build_tool_changes(
+            &config,
+            previous.as_ref(),
+            &lockfile,
+            allow_build_tools,
+            shell,
+        )?;
         lockfile.save(&config.lockfile_path)?;
 
         if let Some(pkg) = lockfile.find_package(dep_name) {
@@ -79,6 +98,13 @@ pub fn run(name: Option<String>, patch_only: bool, shell: &Shell) -> Result<(), 
             }
         }
 
+        super::host::check_build_tool_changes(
+            &config,
+            previous.as_ref(),
+            &lockfile,
+            allow_build_tools,
+            shell,
+        )?;
         lockfile.save(&config.lockfile_path)?;
 
         shell.status(

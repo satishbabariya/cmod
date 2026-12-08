@@ -715,14 +715,43 @@ then its steps run, then its sources are scanned:
   object with `nodes` and `generate`). `cmod emit-cmake` cannot export
   steps yet and fails naming the step.
 
-**Local packages only, for now.** Steps run for local packages: the root,
-workspace members, and path dependencies reached only through them. A
-fetched package (reached through a git or vendored package, even by
-`path`, or inside a git checkout or vendored copy, even when your own
-package names it by `path`) that has a step, is a tool, or is something
-a tool needs stops the build before anything is built: its code would
-run on your machine during the build, which will need your consent in
-the root manifest (`[security] build_tools`) in a later version. Cross
-builds (`--target` or `[toolchain] target` for another platform) with
-steps are not supported yet either, and fail before anything is built;
+**Fetched packages need your consent.** Steps of local packages run as
+they are: the root, workspace members, and path dependencies reached only
+through them. A fetched package (reached through a git or vendored
+package, even by `path`, or inside a git checkout or vendored copy, even
+when your own package names it by `path`) that has a step, is a tool, or
+is something a tool needs runs its code on your machine during the build.
+It runs only when the root manifest lists its repository:
+
+```toml
+[security]
+build_tools = ["github.com/acme/calc", "github.com/acme/mkinc"]
+```
+
+Each entry is one repository URL, compared as the resolver compares
+repositories (no scheme or user, `git@host:path` as `host/path`, the
+host's case ignored, no trailing `/` or `.git`) with the URL the package
+was resolved from, exactly: no patterns, no prefixes, never by package
+name. A path sub-package inside a git package's repository is covered by
+that repository's entry. An entry that is not one repository URL is an
+error when the manifest is loaded. Only the root's `[security]` counts; a
+dependency's is ignored, and `--untrusted` does not bypass it.
+`build_tools` is independent of `trusted_sources`.
+
+Without the entries, `cmod build`, `test`, `run`, `plan` and `build
+--dry-run` fail before any tool is built or step runs (exit code 3),
+listing each package with its URL, locked commit, steps (tool and
+arguments) or the tool's host closure, and the `build_tools` line to add.
+`cmod compile-commands` warns and skips such steps instead. The line is
+consent for the commits locked when it is added: a later `cmod resolve`,
+`update` or `add` that moves one of these packages to another commit, or
+adds a package to a locked tool's host closure, fails listing the old and
+new commits unless given `--allow-build-tools`. `cmod audit` lists them
+all, and whether each is listed. A fetched tool and what it links are
+built for the host in `build/host/<triple>-<compiler>/<name>-<commit>/` of
+the root, outside their checkouts. Consent is a review record, not a
+sandbox: see [Security](security.md#build-time-code).
+
+Cross builds (`--target` or `[toolchain] target` for another platform)
+with steps are not supported yet, and fail before anything is built;
 under MSVC they stay unsupported.

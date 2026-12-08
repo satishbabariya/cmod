@@ -27,5 +27,6 @@ pub fn create_member_config(
         no_default_features: parent_config.no_default_features,
         no_cache: parent_config.no_cache,
         host: None,
+        host_dir: None,
     })
 }

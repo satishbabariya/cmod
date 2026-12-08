@@ -991,6 +991,45 @@ pub struct Security {
     /// Certificate identity (email) for Sigstore verification.
     #[serde(default)]
     pub certificate_identity: Option<String>,
+    /// The repositories whose packages may run code at build time (ADR
+    /// 0006 section 9): a fetched package that declares a `[[generate]]`
+    /// tool step, provides a tool, or is in a tool's host closure needs its
+    /// repository here. Each entry is one repository URL, compared after
+    /// [`crate::types::normalize_repo_url`] with the URL the package was
+    /// resolved from; no patterns. Only the root manifest's list counts
+    /// ([`Security::check_build_tools`] is checked when the root is
+    /// loaded); a dependency's is ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_tools: Vec<String>,
+}
+
+impl Security {
+    /// Check that every `build_tools` entry names one repository: it parses
+    /// as a repository URL ([`crate::types::normalize_repo_url`]) and has no
+    /// `*`, as consent is never given by pattern. The error names the entry.
+    pub fn check_build_tools(&self) -> Result<(), CmodError> {
+        for entry in &self.build_tools {
+            let invalid = |why: String| CmodError::InvalidManifest {
+                reason: format!(
+                    "[security] build_tools entry '{}' {}; write one repository URL, \
+                     such as \"github.com/org/repo\"",
+                    entry.escape_debug(),
+                    why
+                ),
+            };
+            if entry.contains('*') {
+                return Err(invalid(
+                    "is a pattern: consent names repositories one by one".into(),
+                ));
+            }
+            if entry.trim().is_empty() {
+                return Err(invalid("is empty".into()));
+            }
+            crate::types::normalize_repo_url(entry)
+                .map_err(|e| invalid(format!("is not a repository URL ({})", e)))?;
+        }
+        Ok(())
+    }
 }
 
 /// Publish configuration for distributing the module.
@@ -3109,6 +3148,7 @@ tags = ["v0.1.0", "latest"]
             signature_policy: Some("invalid_policy".to_string()),
             oidc_issuer: None,
             certificate_identity: None,
+            build_tools: vec![],
         });
         assert!(manifest.validate().is_err());
     }

@@ -130,6 +130,68 @@ verify_checksums = true
 - `verify_checksums = true` — verify content hashes on every dependency fetch
 - `trusted_sources` — wildcard patterns for sources that bypass extra scrutiny. URLs and patterns are compared as the resolver compares repositories (no scheme or user, `git@host:path` as `host/path`, the host's case ignored, no trailing `/` or `.git`), and matched by host and path segment: `github.com/*` matches the repositories on `github.com` (not `github.com.evil.com`), `org/*` the repositories under `org/` only, and `*` alone every URL that parses and every path dependency (only `*` matches a path dependency). A `*` anywhere else (`github.com*`, `org*`) matches nothing, and no pattern, not even `*`, matches a URL refused as ambiguous
 
+## Build-time code
+
+A package with `[[generate]]` tool steps runs programs during the build
+(ADR 0006): the tool, built for your machine from its
+`[build-dependencies]` entry, and everything that tool is built from (its
+host closure). For your own packages that is like a hook. For a fetched
+package (a git or vendored dependency, a path package inside one, or
+anything those reach) it is a third party's program on your machine, so
+it runs only when the root manifest names its repository:
+
+```toml
+[security]
+build_tools = [
+    "github.com/acme/calc",    # runs mkinc to generate calc/ops.inc
+    "github.com/acme/mkinc",   # the tool
+]
+```
+
+- Each entry is one repository, matched exactly against the URL the
+  package was resolved from (after the same normalisation as
+  `trusted_sources`: scheme, user, the host's case and a trailing `/` or
+  `.git` do not matter). No patterns or prefixes: `github.com/acme`
+  consents to nothing in `github.com/acme/calc`, and another repository
+  whose package has the same name is not covered. A path sub-package is
+  covered by its repository's entry. The checkout on disk must have been
+  cloned from that repository, and be the locked commit: a checkout at
+  another commit (moved by hand, say) runs nothing, and a vendored copy
+  must match the checksums `cmod vendor` recorded.
+- Only the root manifest's `[security]` counts; a dependency's is
+  ignored. `--untrusted` does not bypass it.
+- Without consent, every command that may run a step fails (exit code 3)
+  before any tool is built or step runs, listing each package's URL,
+  locked commit, steps (tool and arguments), the tool's whole host
+  closure, and the exact line to add. A dry run fails the same way and
+  runs nothing. `cmod compile-commands` warns and skips those steps. The
+  LSP server never runs a step.
+- **Changes need new consent.** The line consents to the commits locked
+  when you add it. A later `cmod resolve`, `cmod update` or `cmod add`
+  that moves one of these packages to another commit, or adds a package
+  to the host closure of a tool already locked, fails and lists each
+  change with its old and new commit; review them, then run it again
+  with `--allow-build-tools`. A refused change leaves `cmod.lock` as it
+  was and puts the checkouts in `build/deps/` back at its commits. A
+  newly listed repository is consented to as it is locked.
+- `cmod audit` lists every fetched package that runs at build time, with
+  its role, URL, commit, steps and host closure, says whether
+  `build_tools` lists it, and flags entries that match nothing.
+
+**Consent is a review record, not a sandbox.** It makes the supported
+way of running code at build time visible and opt-in; it does not stop a
+hostile dependency. A consented tool runs with your permissions: it can
+read and write anything you can, use the network, change other checkouts
+under `build/deps/`, other host tools and the local artifact cache (which
+other projects read and `cmod cache push` uploads), and read secrets in
+files such as `~/.ssh`, `~/.git-credentials`, and on CI the token
+`actions/checkout` leaves in `.git/config` unless `persist-credentials:
+false`. A CI job that runs a consented tool runs it with the job's
+credentials. The environment a step gets is cleared for determinism, not
+for secrecy. A git dependency can also run programs through compiler
+flags (`-B`, `-fplugin=`, `-fuse-ld=`, ...) with no entry anywhere; that
+path stays open. Review what you list, and the lock diffs that move it.
+
 ## Publishing with Signatures
 
 Sign release tags when publishing:
@@ -156,6 +218,8 @@ This checks for:
 - Known vulnerabilities in dependencies
 - Dependency age and maintenance status
 - Unsigned or unverified sources
+- Fetched packages that run code at build time, and whether `[security]
+  build_tools` lists each (see [Build-time code](#build-time-code))
 
 ## Software Bill of Materials (SBOM)
 
@@ -182,3 +246,4 @@ The SBOM includes:
 6. **Run `cmod audit` regularly** — check for known vulnerabilities
 7. **Generate SBOMs for releases** — `cmod sbom -o sbom.json`
 8. **Review `cmod.lock` diffs in PRs** — catch unexpected dependency changes
+9. **List build-time repositories one by one** — `[security] build_tools` is consent to run their code; use `--allow-build-tools` only after reviewing the changes it lists

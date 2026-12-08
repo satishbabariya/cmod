@@ -14,6 +14,12 @@ use cmod_workspace::WorkspaceManager;
 ///
 /// The lockfile covers every target's dependencies (`[dependencies]` and
 /// every `[target.*.dependencies]` block), so `--target` does not change it.
+///
+/// A resolution that changes code run at build time (a new commit of a
+/// fetched package that runs tools, is a tool or is in a tool's host
+/// closure, or a package new to a locked tool's closure) is not written
+/// unless `allow_build_tools` (ADR 0006 section 9).
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     locked: bool,
     offline: bool,
@@ -21,6 +27,7 @@ pub fn run(
     features: &[String],
     no_default_features: bool,
     untrusted: bool,
+    allow_build_tools: bool,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let config = Config::load(&cwd)?;
@@ -50,6 +57,7 @@ pub fn run(
             features,
             no_default_features,
             untrusted,
+            allow_build_tools,
         );
     }
 
@@ -68,6 +76,13 @@ pub fn run(
         offline,
         features,
         no_default_features,
+    )?;
+    super::host::check_build_tool_changes(
+        &config,
+        existing_lock.as_ref(),
+        &lockfile,
+        allow_build_tools,
+        shell,
     )?;
 
     // Save trust database after successful resolution
@@ -107,6 +122,7 @@ fn resolve_workspace(
     features: &[String],
     no_default_features: bool,
     untrusted: bool,
+    allow_build_tools: bool,
 ) -> Result<(), CmodError> {
     let ws = WorkspaceManager::load(&config.root)?;
     let combined_manifest = resolution_manifest(config)?;
@@ -124,6 +140,13 @@ fn resolve_workspace(
         offline,
         features,
         no_default_features,
+    )?;
+    super::host::check_build_tool_changes(
+        config,
+        existing_lock.as_ref(),
+        &lockfile,
+        allow_build_tools,
+        shell,
     )?;
 
     resolver.save_trust_db()?;

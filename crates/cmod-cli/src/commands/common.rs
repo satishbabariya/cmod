@@ -54,6 +54,20 @@ pub struct PackageCfg {
     pub relink: Option<cmod_build::incremental::RebuildReason>,
 }
 
+/// What [`PackageCfg::root`] does when a fetched package would run code at
+/// build time without the root's consent (ADR 0006 section 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingConsent {
+    /// Fail before anything is built: every command that may run a step
+    /// (`build`, `test`, `run`, `plan`), and a dry run (`explain` too, as
+    /// it asks one).
+    Fail,
+    /// Warn, and go on: for the root a command reads without running
+    /// (`compile-commands`, which then skips an unconsented step, so an
+    /// editor still gets its database).
+    Warn,
+}
+
 impl PackageCfg {
     /// The root package of `config` in `cfg`: its `[build]` folded for
     /// `cfg`, the packages the build uses (one walk, see
@@ -61,23 +75,51 @@ impl PackageCfg {
     /// reaches) and their features, worked out from `cfg`'s over those
     /// packages (see [`FeaturePlan::new`]).
     ///
-    /// Before anything is built or generated, the build is refused when a
-    /// fetched package would run code at build time, or a cross build has
-    /// tool steps (ADR 0006, [`super::host::HostBuilds`]).
+    /// Before anything is built or generated (ADR 0006,
+    /// [`super::host::HostBuilds`]): a fetched package that would run code
+    /// at build time needs the root's consent (`[security] build_tools`),
+    /// checked first from the lock and the checkouts the walk found, so an
+    /// unconsented tool is not even fetched; then the checkouts of the
+    /// fetched tools and their host closures are asked of `checkout` too,
+    /// and consent is checked again with what they hold. Without consent,
+    /// `missing_consent` says whether that fails or warns. A cross build
+    /// with tool steps is refused.
     pub fn root(
         config: &Config,
         cfg: CfgContext,
         lockfile: Option<&Lockfile>,
-        checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+        mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
         shell: &Shell,
+        missing_consent: MissingConsent,
     ) -> Result<Self, CmodError> {
         let build = package_build(&config.manifest, &cfg, shell)?;
-        let packages = Arc::new(BuildPackages::new(config, &cfg, lockfile, checkout)?);
+        let mut packages = BuildPackages::new(config, &cfg, lockfile, &mut checkout)?;
+        let consent = |result: Result<(), CmodError>| match (result, missing_consent) {
+            (Err(e), MissingConsent::Warn) => {
+                shell.warn(e.to_string());
+                Ok(())
+            }
+            (result, _) => result,
+        };
+        let found = super::host::find_build_time(config, &cfg, &packages, lockfile)?;
+        let policy = cmod_security::policy::BuildToolsPolicy::from_manifest(
+            config.manifest.security.as_ref(),
+        )?;
+        let first = super::host::check_consent(&found, &policy, lockfile);
+        let warned = first.is_err();
+        consent(first)?;
+        packages.add_checkouts(
+            super::host::checkouts_to_find(&found, lockfile),
+            &mut checkout,
+        )?;
+        let packages = Arc::new(packages);
         let host = super::host::HostBuilds::new(config, &cfg, packages.clone(), lockfile)?;
-        // Before anything is built or generated: a fetched package may not
-        // run code at build time yet (consent comes later), nor may a cross
-        // build run tools.
-        host.refuse_fetched()?;
+        // Again, with the fetched tools' own manifests read: fail closed on
+        // anything they add. A warning is given once.
+        let again = host.check_consent();
+        if !(warned && again.is_err()) {
+            consent(again)?;
+        }
         host.check_native(config)?;
         let features = FeaturePlan::new(config, &cfg, &packages)?;
         Ok(PackageCfg {
@@ -1346,6 +1388,25 @@ impl BuildPackages {
         })
     }
 
+    /// Ask `checkout` for the directories of `pkgs` the walk did not ask
+    /// about: the fetched packages a build runs at build time that the
+    /// target does not use (ADR 0006), so that their manifests are read and
+    /// [`BuildPackages::checkout_of`] (and the feature plan) find them.
+    pub(crate) fn add_checkouts(
+        &mut self,
+        pkgs: Vec<&LockedPackage>,
+        mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+    ) -> Result<(), CmodError> {
+        for pkg in pkgs {
+            if self.checkouts.contains_key(&pkg.name) {
+                continue;
+            }
+            let dir = checkout(pkg)?;
+            self.checkouts.insert(pkg.name.clone(), dir);
+        }
+        Ok(())
+    }
+
     /// Whether any manifest the walk read, or any package of `lockfile`,
     /// has build-dependencies (ADR 0006): without one, nothing in the
     /// build runs code at build time.
@@ -1553,7 +1614,8 @@ pub fn collect_path_dep_artifacts(
 /// `bmi_ext` is the root backend's BMI extension, and each dependency's
 /// blocks are evaluated in `root`'s context with its own features, as for
 /// [`collect_path_dep_artifacts`]. As there, a dependency whose `cmod.toml`
-/// does not load is an error.
+/// does not load is an error. A dependency is read only at its locked
+/// commit ([`locked_checkout_on_disk`]): its steps may run.
 pub fn collect_dep_artifacts(
     config: &Config,
     root: &PackageCfg,
@@ -1569,7 +1631,7 @@ pub fn collect_dep_artifacts(
             continue;
         }
 
-        let find = || Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name));
+        let find = || Ok(locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir));
         let dep_dir = match root.packages.checkout(config, pkg, find)? {
             Some(d) if d.join("cmod.toml").exists() => d,
             _ => continue,
@@ -2286,6 +2348,7 @@ mod tests {
             None,
             |_| Ok(None),
             &Shell::new(cmod_core::shell::Verbosity::Quiet),
+            MissingConsent::Fail,
         )
         .unwrap();
         assert_eq!(root.host.first_with_steps().unwrap().name, "p");
@@ -2302,6 +2365,7 @@ mod tests {
             None,
             |_| Ok(None),
             &Shell::new(cmod_core::shell::Verbosity::Quiet),
+            MissingConsent::Fail,
         )
         .unwrap();
     }

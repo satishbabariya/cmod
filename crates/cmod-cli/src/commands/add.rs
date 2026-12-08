@@ -8,6 +8,10 @@ use cmod_core::shell::Shell;
 use cmod_resolver::Resolver;
 
 /// Run `cmod add <dep>` — add a dependency.
+///
+/// Adding re-resolves with the lock: when that changes code run at build
+/// time (ADR 0006 section 9), neither the manifest nor the lock is written
+/// unless `allow_build_tools`.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     dep: String,
@@ -16,6 +20,7 @@ pub fn run(
     rev: Option<String>,
     path: Option<String>,
     features: Vec<String>,
+    allow_build_tools: bool,
     _locked: bool,
     offline: bool,
     shell: &Shell,
@@ -114,6 +119,14 @@ pub fn run(
         dep_key.clone(),
         dependency,
         existing_lock.as_ref(),
+    )?;
+
+    super::host::check_build_tool_changes(
+        &config,
+        existing_lock.as_ref(),
+        &lockfile,
+        allow_build_tools,
+        shell,
     )?;
 
     // Save updated manifest and lockfile

@@ -185,6 +185,7 @@ signing_backend = "pgp"             # "pgp", "ssh", or "sigstore"
 signature_policy = "warn"           # "none", "warn", or "require"
 oidc_issuer = "https://accounts.google.com"  # OIDC issuer for Sigstore keyless signing
 certificate_identity = "user@example.com"    # Certificate identity for Sigstore verification
+build_tools = ["github.com/llvm/llvm-tblgen"]  # Repositories whose packages may run at build time (root only, ADR 0006)
 
 # === Cache Configuration ===
 [cache]
@@ -710,17 +711,26 @@ otherwise; the LSP server never runs one).
   then an object with `nodes` and `generate`); `cmod emit-cmake` fails
   naming the step, as it cannot export one yet.
 
-**Local packages only, in this version.** Steps run for the root,
-workspace members and path dependencies reached only through them. A
-fetched package, one reached through a git or vendored package whatever
-its own declaration, or one inside a git checkout or vendored copy even
-when a local package declares it by path, that has a step, is a tool, or is in a tool's host
-closure stops the build before anything is built: running its code at
-build time will need the root's consent (`[security] build_tools`), which
-a later version adds. The error lists each such package with its
-repository, commit and why it runs at build time. A cross build
-(`--target` or `[toolchain] target` naming another platform than the
-host) with steps fails up front too; under MSVC that stays so.
+**Consent for fetched packages** (ADR 0006 section 9). Steps of the root,
+workspace members and path dependencies reached only through them run
+as they are. A fetched package, one reached through a git or vendored
+package whatever its own declaration, or one inside a git checkout or
+vendored copy even when a local package declares it by path, that has a
+step, is a tool, or is in a tool's host closure runs only when the root
+manifest's `[security] build_tools` lists its repository: the normalised
+URL its lock entry was resolved from (for a path sub-package, its git
+package's), exactly, and the URL its checkout was cloned from must be the
+same. Otherwise the build fails before any tool is built or step runs
+(exit code 3), listing each such package with its repository, locked
+commit, steps, the tool's host closure, and the line to add;
+`compile-commands` warns and skips the step. A `cmod resolve`, `update`
+or `add` that changes the commit of such a package, or adds a package to a
+locked tool's host closure, fails unless given `--allow-build-tools`. A
+fetched tool and its host closure build in
+`<root>/build/host/<triple>-<compiler>/<name>-<commit, 12 hex>/`, outside
+their checkouts. A cross build (`--target` or `[toolchain] target`
+naming another platform than the host) with steps fails up front; under
+MSVC that stays so.
 
 ## Validation Rules
 
@@ -732,6 +742,7 @@ host) with steps fails up front too; under MSVC that stays so.
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
 7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs`, `extra_flags` and `assembly`**: any other key is an error when the manifest is loaded, naming the block.
 10. **`assembly` patterns name assembly files**: every pattern, in `[build]` or any `[target.*.build]` block, must match a file in the source directories of every context, and only `.S`, `.s` or `.asm` files; the files a build assembles must suit its compiler (`.asm` for MSVC, `.S` and `.s` for Clang and GCC). Checked on every build, naming the package, the manifest and the pattern or file.
+11. **`[security] build_tools` entries name one repository each**: in the root manifest, each entry must parse as a repository URL and have no `*`; otherwise the manifest fails to load, naming the entry. A dependency's `[security]` is not read.
 8. **Configure values are booleans, integers or strings**: any other value in `[configure]` or a `[target.*.configure]` block is an error when the manifest is loaded, naming the variable and the table.
 9. **`[[generate]]` paths stay inside the package**: a `template` or `output` that is empty, absolute, contains `..` or `\`, or names no file, and two entries with the same `output` (ignoring case), are errors when the manifest is loaded.
 11. **`[[generate]]` tool steps are checked when the manifest is loaded** (ADR 0006): `tool` is a `[build-dependencies]` key; `args` use only the placeholders of "Tool steps", with their rules; `inputs` and `outputs` follow the rules there. Each error names the step and the value.

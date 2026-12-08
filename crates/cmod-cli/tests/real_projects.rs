@@ -3181,8 +3181,8 @@ fn test_real_git_build_dependencies_are_locked() {
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
 
     // A fetched package that uses a tool, and the fetched tool, would run
-    // at build time: refused until consent arrives, before anything is
-    // built (ADR 0006 section 9), whatever the compiler.
+    // at build time: refused without the root's consent, before anything
+    // is built (ADR 0006 section 9), whatever the compiler.
     let output = run_cmod_with_local_git(&app, &["build", "--untrusted", "--no-cache"]);
     assert!(!output.status.success());
     let err = stderr(&output);
@@ -3675,9 +3675,9 @@ fn test_real_generator_step_environment_is_cleared() {
 
 /// ADR 0006 section 9, through `cmod build`: a git package that moves its
 /// step's tool into a path sub-package of its own checkout does not make it
-/// local. The build is refused up front, before anything is built, naming
-/// the repository, and consent arrives in a later version. No compiler is
-/// needed: nothing gets that far.
+/// local. Without the root's consent, the build is refused up front, before
+/// anything is built, naming the repository. No compiler is needed:
+/// nothing gets that far.
 #[test]
 fn test_real_generator_tool_in_a_git_package_sub_package_is_refused() {
     let tmp = TempDir::new().unwrap();
@@ -3737,4 +3737,719 @@ fn test_real_generator_tool_in_a_git_package_sub_package_is_refused() {
     assert!(!app.join("build/deps/g/build").exists());
     assert!(!app.join("build/deps/g/tools/gen/build").exists());
     assert!(!app.join("build/debug").exists());
+}
+
+// ─── ADR 0006: consent for fetched build-time packages ──────────────────────
+
+/// How [`consent_project`] lays out `app -> calc -> mkinc`.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    /// Three git repositories: `calc` a git dependency of `app`, `mkinc` a
+    /// git build-dependency of `calc`.
+    Git,
+    /// The same as path dependencies, no repository anywhere.
+    Path,
+    /// `calc` a git repository holding `mkinc` as its path sub-package
+    /// `tools/mkinc`.
+    SubPackage,
+    /// As [`Layout::Git`], with `mkinc` linking the git package `support`
+    /// (its host closure), which writes the table's first line.
+    GitWithSupport,
+}
+
+/// `mkinc` for [`Layout::GitWithSupport`]: the table's first line comes
+/// from `support`.
+const MKINC_WITH_SUPPORT: &str = "#include <fstream>\n#include <string>\n\
+                                  const char *mkinc_banner();\n\
+                                  int main(int argc, char **argv) {\n  if (argc != 3) return 2;\n  \
+                                  std::ifstream in(argv[1]);\n  if (!in) return 1;\n  \
+                                  std::ofstream out(argv[2]);\n  std::string name;\n  int n = 0;\n  \
+                                  out << mkinc_banner() << \"\\n\";\n  \
+                                  while (in >> name) out << \"OP(\" << name << \", \" << n++ << \")\\n\";\n  \
+                                  return 0;\n}\n";
+
+/// A manifest for the package `name` of type `ty`, built with Clang, with
+/// `rest` after its `[build]` table.
+fn clang_package(name: &str, ty: &str, rest: &str) -> String {
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n[toolchain]\n\
+         compiler = \"clang\"\ncxx_standard = \"20\"\n\n[build]\ntype = \"{ty}\"\n{rest}"
+    )
+}
+
+/// `calc`'s tool step: `mkinc` writes `calc/ops.inc` from `ops.def`.
+const CALC_STEP: &str = "\n[[generate]]\ntool = \"mkinc\"\nargs = [\"{input}\", \"{output}\"]\n\
+                         inputs = [\"ops.def\"]\noutputs = [\"calc/ops.inc\"]\n";
+
+/// `calc`'s library: it compiles only with the table `mkinc` writes.
+const CALC_LIB: &str = "enum Op {\n#define OP(name, n) name = n,\n#include \"calc/ops.inc\"\n\
+                        #undef OP\n};\nint calc_mul() { return mul; }\n";
+
+/// `app`'s main: prints what `calc` says, and fails unless it is 2.
+const APP_MAIN: &str = "#include <cstdio>\nint calc_mul();\nint main() {\n  \
+                        std::printf(\"mul=%d\\n\", calc_mul());\n  \
+                        return calc_mul() == 2 ? 0 : 1;\n}\n";
+
+/// `mkinc`'s files, from the generators fixture.
+fn mkinc_files() -> Vec<(String, String)> {
+    let main = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators/mkinc/src/main.cpp"),
+    )
+    .unwrap();
+    vec![
+        ("cmod.toml".into(), clang_package("mkinc", "binary", "")),
+        ("src/main.cpp".into(), main),
+    ]
+}
+
+/// Commit `files` to a new repository in `dir`, tagged `v1.0.0`.
+fn tagged_repo(dir: &Path, files: &[(String, String)]) {
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    create_local_git_repo(dir, &files, &[("v1.0.0", &[])]);
+}
+
+/// `app -> calc -> mkinc (build-dependency)` in `top`, laid out as
+/// `layout`; returns `app`'s directory. `app` has no `[security]` table.
+fn consent_project(top: &Path, layout: Layout) -> PathBuf {
+    let calc = top.join("calc");
+    let (mkinc_dep, mut calc_files) = match layout {
+        Layout::Git => {
+            tagged_repo(&top.join("mkinc"), &mkinc_files());
+            (
+                format!(
+                    "mkinc = {{ git = \"{}\", version = \"^1\" }}",
+                    local_file_url(&top.join("mkinc"))
+                ),
+                vec![],
+            )
+        }
+        Layout::Path => {
+            for (path, content) in mkinc_files() {
+                let file = top.join("mkinc").join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, content).unwrap();
+            }
+            ("mkinc = { path = \"../mkinc\" }".to_string(), vec![])
+        }
+        Layout::GitWithSupport => {
+            tagged_repo(
+                &top.join("support"),
+                &[
+                    (
+                        "cmod.toml".into(),
+                        clang_package("support", "static-lib", ""),
+                    ),
+                    (
+                        "src/banner.cpp".into(),
+                        "const char *mkinc_banner() { return \"// generated by mkinc\"; }\n".into(),
+                    ),
+                ],
+            );
+            tagged_repo(
+                &top.join("mkinc"),
+                &[
+                    (
+                        "cmod.toml".into(),
+                        clang_package(
+                            "mkinc",
+                            "binary",
+                            &format!(
+                                "\n[dependencies]\nsupport = {{ git = \"{}\", version = \"^1\" }}\n",
+                                local_file_url(&top.join("support"))
+                            ),
+                        ),
+                    ),
+                    ("src/main.cpp".into(), MKINC_WITH_SUPPORT.into()),
+                ],
+            );
+            (
+                format!(
+                    "mkinc = {{ git = \"{}\", version = \"^1\" }}",
+                    local_file_url(&top.join("mkinc"))
+                ),
+                vec![],
+            )
+        }
+        Layout::SubPackage => (
+            "mkinc = { path = \"tools/mkinc\" }".to_string(),
+            mkinc_files()
+                .into_iter()
+                .map(|(p, c)| (format!("tools/mkinc/{p}"), c))
+                .collect(),
+        ),
+    };
+    calc_files.extend([
+        (
+            "cmod.toml".to_string(),
+            clang_package(
+                "calc",
+                "static-lib",
+                &format!("\n[build-dependencies]\n{mkinc_dep}\n{CALC_STEP}"),
+            ),
+        ),
+        ("ops.def".to_string(), "add\nsub\nmul\n".to_string()),
+        ("src/calc.cpp".to_string(), CALC_LIB.to_string()),
+    ]);
+    if layout == Layout::Path {
+        for (path, content) in &calc_files {
+            let file = calc.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content).unwrap();
+        }
+    } else {
+        tagged_repo(&calc, &calc_files);
+    }
+    let calc_dep = match layout {
+        Layout::Path => "calc = { path = \"../calc\" }".to_string(),
+        _ => format!(
+            "calc = {{ git = \"{}\", version = \"^1\" }}",
+            local_file_url(&calc)
+        ),
+    };
+    let app = top.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        clang_package("app", "binary", &format!("\n[dependencies]\n{calc_dep}\n")),
+    )
+    .unwrap();
+    fs::write(app.join("src/main.cpp"), APP_MAIN).unwrap();
+    app
+}
+
+/// Give `app` the `[security] build_tools` entries `entries`, replacing
+/// any it had.
+fn set_build_tools(app: &Path, entries: &[String]) {
+    let manifest = fs::read_to_string(app.join("cmod.toml")).unwrap();
+    let manifest = manifest.split("\n[security]\n").next().unwrap().to_string();
+    let list: Vec<String> = entries.iter().map(|e| format!("\"{e}\"")).collect();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "{manifest}\n[security]\nbuild_tools = [{}]\n",
+            list.join(", ")
+        ),
+    )
+    .unwrap();
+}
+
+/// The `build_tools` entry for the repository in `dir`: its `file://` URL
+/// normalised, as cmod suggests it (`/C:/...` on Windows).
+fn entry_for(dir: &Path) -> String {
+    cmod_core::types::normalize_repo_url(&local_file_url(dir)).unwrap()
+}
+
+/// The first 12 hex digits of the commit `dir`'s repository is at.
+fn head12(dir: &Path) -> String {
+    git_head(dir)[..12].to_string()
+}
+
+/// Run cmod in `dir` with local git URLs and LLVM, `--untrusted` (which
+/// never bypasses consent) and `--no-cache`.
+fn cmod_untrusted(dir: &Path, args: &[&str]) -> std::process::Output {
+    let mut all = vec!["--untrusted"];
+    all.extend_from_slice(args);
+    run_cmod_with_local_git_and_llvm(dir, &all)
+}
+
+/// What `app` prints.
+fn run_app(app: &Path) -> String {
+    let out = Command::new(app.join("build/debug/app")).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    stdout(&out).trim().to_string()
+}
+
+/// The one directory under `app/build/host/`, named `<triple>-clang`.
+fn app_host_dir(app: &Path) -> PathBuf {
+    let dirs: Vec<PathBuf> = fs::read_dir(app.join("build/host"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    assert!(dirs[0].to_string_lossy().ends_with("-clang"), "{dirs:?}");
+    dirs[0].clone()
+}
+
+/// ADR 0006 acceptance 6: `app -> calc -> mkinc`, all git. Without
+/// `build_tools` lines the build fails (exit 3, `--untrusted` or not)
+/// before `mkinc` is fetched or built, naming each URL and commit, `calc`'s
+/// step, `mkinc`'s host closure, and the line to add. A line for another
+/// repository whose package is also `mkinc` does not cover it. With the
+/// lines the error gave, the first resolve and build succeed: `calc`'s
+/// table is generated in its checkout's build directory, and `mkinc` is
+/// built for the host in `app/build/host/<triple>-clang/mkinc-<commit>/`,
+/// outside its checkout.
+#[test]
+fn test_real_consent_fetched_tools_need_the_roots_line() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::Git);
+    let (calc, mkinc) = (top.join("calc"), top.join("mkinc"));
+
+    let output = cmod_untrusted(&app, &["build"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let err = stderr(&output);
+    for part in [
+        format!(
+            "calc ({} at {}): runs [[generate]] step 1 (`calc/ops.inc`) (`mkinc {{input}} \
+             {{output}}`)",
+            local_file_url(&calc),
+            head12(&calc)
+        ),
+        format!(
+            "mkinc ({} at {}): is a tool of calc, with the host closure [] (nothing else)",
+            local_file_url(&mkinc),
+            head12(&mkinc)
+        ),
+        format!(
+            "[security]\n  build_tools = [\"{}\", \"{}\"]",
+            entry_for(&calc),
+            entry_for(&mkinc)
+        ),
+    ] {
+        assert!(err.contains(&part), "{part}\nnot in:\n{err}");
+    }
+    // The first resolve needed no flag (it cloned what it resolved);
+    // nothing was built for the host, or in the tool's checkout.
+    let lock = fs::read_to_string(app.join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"mkinc\""), "{lock}");
+    assert!(!app.join("build/deps/mkinc/build").exists());
+    assert!(!app.join("build/host").exists());
+    assert!(!app.join("build/debug").exists());
+
+    // A line for another repository with a package of the same name.
+    let other = top.join("other/mkinc");
+    tagged_repo(&other, &mkinc_files());
+    set_build_tools(&app, &[entry_for(&calc), entry_for(&other)]);
+    let output = cmod_untrusted(&app, &["build"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains(&format!("mkinc ({} at", local_file_url(&mkinc)))
+            && !err.contains("  calc (")
+            && err.contains(&format!(
+                "build_tools = [\"{}\", \"{}\", \"{}\"]",
+                entry_for(&calc),
+                entry_for(&other),
+                entry_for(&mkinc)
+            )),
+        "{err}"
+    );
+    assert!(!app.join("build/host").exists());
+
+    // The lines the error gave.
+    set_build_tools(&app, &[entry_for(&calc), entry_for(&mkinc)]);
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(run_app(&app), "mul=2");
+    assert_eq!(
+        fs::read_to_string(app.join("build/deps/calc/build/debug/gen/include/calc/ops.inc"))
+            .unwrap(),
+        "// generated by mkinc\nOP(add, 0)\nOP(sub, 1)\nOP(mul, 2)\n"
+    );
+    let tool_dir = app_host_dir(&app).join(format!("mkinc-{}", head12(&mkinc)));
+    assert!(tool_dir.join("mkinc").is_file(), "{}", tool_dir.display());
+    assert!(!app.join("build/deps/mkinc/build").exists());
+    // A second build runs nothing again.
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        status_lines(&output, "Ran").is_empty(),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// ADR 0006 acceptance 6: as path dependencies, the same graph is local
+/// and builds without a `[security]` table.
+#[test]
+fn test_real_consent_path_dependencies_need_none() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let app = consent_project(tmp.path(), Layout::Path);
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(run_app(&app), "mul=2");
+}
+
+/// ADR 0006 acceptance 6: a tool in its own path sub-package, inside
+/// `calc`'s repository, is fetched: it needs `calc`'s line, which covers
+/// it, and is built outside the checkout under its name and `calc`'s
+/// commit.
+#[test]
+fn test_real_consent_tool_in_a_sub_package_needs_its_repositorys_line() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let app = consent_project(tmp.path(), Layout::SubPackage);
+    let calc = tmp.path().join("calc");
+
+    let output = cmod_untrusted(&app, &["build"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains(&format!(
+            "mkinc ({} at {}, inside calc): is a tool of calc",
+            local_file_url(&calc),
+            head12(&calc)
+        )) && err.contains(&format!("build_tools = [\"{}\"]", entry_for(&calc))),
+        "{err}"
+    );
+    assert!(!app.join("build/host").exists());
+
+    set_build_tools(&app, &[entry_for(&calc)]);
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(run_app(&app), "mul=2");
+    let tool = app_host_dir(&app)
+        .join(format!("mkinc-{}", head12(&calc)))
+        .join("mkinc");
+    assert!(tool.is_file(), "{}", tool.display());
+    assert!(!app.join("build/deps/calc/tools/mkinc/build").exists());
+}
+
+/// ADR 0006 section 5: a fetched tool's host closure is consented to and
+/// built like the tool: without `support`'s line the error lists it in
+/// `mkinc`'s host closure; with it, `support` (a git package `mkinc`
+/// links) is built for the host in its own `<name>-<commit>` directory,
+/// outside its checkout, and linked into `mkinc`, whose table proves it.
+#[test]
+fn test_real_consent_a_fetched_tools_git_dependency_is_built_for_the_host() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::GitWithSupport);
+    let (calc, mkinc, support) = (top.join("calc"), top.join("mkinc"), top.join("support"));
+
+    set_build_tools(&app, &[entry_for(&calc)]);
+    let output = cmod_untrusted(&app, &["build"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains(&format!(
+            "is a tool of calc, with the host closure [support ({} at {})]",
+            local_file_url(&support),
+            head12(&support)
+        )) && err.contains(&format!(
+            "support ({} at {}): is in the host closure of the tool mkinc",
+            local_file_url(&support),
+            head12(&support)
+        )),
+        "{err}"
+    );
+    assert!(!app.join("build/host").exists());
+    // With the tool's line alone, its host closure is still refused.
+    set_build_tools(&app, &[entry_for(&calc), entry_for(&mkinc)]);
+    let output = cmod_untrusted(&app, &["build"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("  support (") && !stderr(&output).contains("  mkinc ("),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!app.join("build/host").exists());
+
+    set_build_tools(
+        &app,
+        &[entry_for(&calc), entry_for(&mkinc), entry_for(&support)],
+    );
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(run_app(&app), "mul=2");
+    assert!(
+        fs::read_to_string(app.join("build/deps/calc/build/debug/gen/include/calc/ops.inc"))
+            .unwrap()
+            .starts_with("// generated by mkinc\nOP(add, 0)\n")
+    );
+    let host = app_host_dir(&app);
+    assert!(host
+        .join(format!("support-{}", head12(&support)))
+        .join("libsupport.a")
+        .is_file());
+    assert!(host
+        .join(format!("mkinc-{}", head12(&mkinc)))
+        .join("mkinc")
+        .is_file());
+    assert!(!app.join("build/deps/support/build").exists());
+}
+
+/// ADR 0006 section 9: the `build_tools` line is consent for the first
+/// lock; after a new `mkinc` commit (tagged within `calc`'s constraint),
+/// `cmod update` fails without `--allow-build-tools`, naming the old and
+/// new commits and leaving the lock as it was, and succeeds with it. No
+/// compiler is needed: nothing is built.
+#[test]
+fn test_real_consent_update_of_a_tool_needs_allow_build_tools() {
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::Git);
+    let (calc, mkinc) = (top.join("calc"), top.join("mkinc"));
+    set_build_tools(&app, &[entry_for(&calc), entry_for(&mkinc)]);
+    let lock_path = app.join("cmod.lock");
+
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fs::read_to_string(&lock_path).unwrap();
+    let old = git_head(&mkinc);
+    // Resolving again changes nothing, and needs nothing.
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    fs::write(mkinc.join("NOTES"), "a new commit\n").unwrap();
+    for args in [
+        &["add", "."][..],
+        &["commit", "-qm", "v1.1.0"],
+        &["tag", "v1.1.0"],
+    ] {
+        git_in(&mkinc, args);
+    }
+    let new = git_head(&mkinc);
+    assert_ne!(old, new);
+
+    for args in [&["update"][..], &["resolve"]] {
+        let mut all = vec!["--untrusted"];
+        all.extend_from_slice(args);
+        let output = run_cmod_with_local_git(&app, &all);
+        if args == ["resolve"] {
+            // The lock still accepts v1.0.0: resolve keeps it.
+            assert!(output.status.success(), "{}", stderr(&output));
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+        let err = stderr(&output);
+        assert!(
+            err.contains(&format!(
+                "mkinc ({}): {} -> {}",
+                local_file_url(&mkinc),
+                &old[..12],
+                &new[..12]
+            )) && err.contains("--allow-build-tools"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+        // Nor is the refused commit left checked out.
+        assert_eq!(git_head(&app.join("build/deps/mkinc")), old);
+    }
+
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "update", "--allow-build-tools"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    assert!(lock.contains(&new) && !lock.contains(&old), "{lock}");
+    assert!(
+        stderr(&output).contains(&format!("{} -> {}", &old[..12], &new[..12])),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// ADR 0006 section 9: `cmod audit` lists each fetched package that runs
+/// at build time, with its role, URL, commit and steps, and `mkinc` with
+/// its host closure, saying whether `build_tools` lists each; it flags an
+/// entry that matches nothing. These are warnings. No compiler is needed.
+#[test]
+fn test_real_consent_audit_lists_build_time_packages() {
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::GitWithSupport);
+    let (calc, mkinc, support) = (top.join("calc"), top.join("mkinc"), top.join("support"));
+    let unused = "github.com/acme/unused".to_string();
+    set_build_tools(&app, &[entry_for(&calc), unused.clone()]);
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = run_cmod(&app, &["audit"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    for part in [
+        format!(
+            "Listed calc ({} at {}): runs [[generate]] step 1 (`calc/ops.inc`) (`mkinc \
+             {{input}} {{output}}`)",
+            local_file_url(&calc),
+            head12(&calc)
+        ),
+        format!(
+            "not listed in [security] build_tools: mkinc ({} at {}): is a tool of calc, \
+             with the host closure [support ({} at {})]",
+            local_file_url(&mkinc),
+            head12(&mkinc),
+            local_file_url(&support),
+            head12(&support)
+        ),
+        format!(
+            "not listed in [security] build_tools: support ({} at {}): is in the host \
+             closure of the tool mkinc",
+            local_file_url(&support),
+            head12(&support)
+        ),
+        format!("[security] build_tools entry '{unused}' matches no package"),
+    ] {
+        assert!(err.contains(&part), "{part}\nnot in:\n{err}");
+    }
+}
+
+/// ADR 0006 sections 9 and 10: `cmod compile-commands` never runs an
+/// unlisted step, and never builds a tool: without consent it warns and
+/// writes the database without `calc`'s table; with consent and no tool
+/// built yet, it still builds nothing. A dry run checks consent as a build
+/// does, and fails the same way.
+#[test]
+fn test_real_consent_compile_commands_runs_no_unlisted_step() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::Git);
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let table = app.join("build/deps/calc/build/debug/gen/include/calc/ops.inc");
+
+    let output = cmod_untrusted(&app, &["build", "--dry-run"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("build_tools = ["),
+        "{}",
+        stderr(&output)
+    );
+
+    let output = cmod_untrusted(&app, &["compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("[security] build_tools does not list")
+            && err.contains("its [[generate]] tool steps are not run"),
+        "{err}"
+    );
+    assert!(app.join("compile_commands.json").is_file());
+    assert!(!table.exists());
+    assert!(!app.join("build/host").exists());
+
+    set_build_tools(
+        &app,
+        &[entry_for(&top.join("calc")), entry_for(&top.join("mkinc"))],
+    );
+    let output = cmod_untrusted(&app, &["build", "--dry-run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = cmod_untrusted(&app, &["compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("is not built or not up to date"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!table.exists());
+    assert!(!app.join("build/host").exists());
+}
+
+/// ADR 0006 section 9: a refused change of build-time code leaves nothing
+/// to run. After a consented build, a new `calc` commit whose step has the
+/// (already built) `mkinc` write outside the project is refused by `cmod
+/// update`, which leaves both the lock and `calc`'s checkout at the locked
+/// commit. Nor does `cmod compile-commands` run a step from a checkout
+/// moved to that commit by hand: consent is for the locked commit only.
+#[test]
+fn test_real_consent_a_refused_update_runs_no_new_step() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::Git);
+    let (calc, mkinc) = (top.join("calc"), top.join("mkinc"));
+    set_build_tools(&app, &[entry_for(&calc), entry_for(&mkinc)]);
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock_path = app.join("cmod.lock");
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let checkout = app.join("build/deps/calc");
+    let old = git_head(&calc);
+    assert_eq!(git_head(&checkout), old);
+
+    // calc v1.0.1: the same tool, now told to write outside the project.
+    let outside = top.join("OUTSIDE.txt");
+    let manifest = fs::read_to_string(calc.join("cmod.toml")).unwrap().replace(
+        "args = [\"{input}\", \"{output}\"]",
+        &format!(
+            "args = [\"{{input}}\", \"{}\"]",
+            outside.display().to_string().replace('\\', "/")
+        ),
+    );
+    fs::write(calc.join("cmod.toml"), manifest).unwrap();
+    for args in [
+        &["add", "."][..],
+        &["commit", "-qm", "v1.0.1"],
+        &["tag", "v1.0.1"],
+    ] {
+        git_in(&calc, args);
+    }
+    let new = git_head(&calc);
+    assert_ne!(old, new);
+
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "update"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(&format!("{} -> {}", &old[..12], &new[..12])),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+    assert_eq!(
+        git_head(&checkout),
+        old,
+        "the refused commit stayed checked out"
+    );
+
+    // The checkout at the refused commit all the same.
+    git_in(&checkout, &["checkout", "-q", &new]);
+    assert_eq!(git_head(&checkout), new);
+    let output = cmod_untrusted(&app, &["compile-commands"]);
+    assert!(!outside.exists(), "{}", stderr(&output));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("calc in ")
+            && stderr(&output).contains("is not the commit cmod.lock locks, and is not read"),
+        "{}",
+        stderr(&output)
+    );
+    let output = cmod_untrusted(&app, &["build", "--dry-run"]);
+    assert!(!outside.exists(), "{}", stderr(&output));
+    assert_eq!(git_head(&checkout), new, "a dry run changed the checkout");
+    // `cmod audit` says why the listed calc would not run.
+    let output = run_cmod(&app, &["audit"]);
+    let at_new = format!(
+        "is at commit {}, but cmod.lock locks {}",
+        &new[..12],
+        &old[..12]
+    );
+    assert!(
+        stderr(&output)
+            .contains("listed in [security] build_tools, but not run as it is on disk: calc (")
+            && stderr(&output).contains(&at_new),
+        "{}",
+        stderr(&output)
+    );
+
+    // A build fetches the locked commit again, and runs its step.
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(git_head(&checkout), old);
+    assert!(!outside.exists());
+    assert_eq!(run_app(&app), "mul=2");
 }
