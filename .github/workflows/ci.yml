@@ -136,6 +136,22 @@ jobs:
         run: |
           cargo build -p cmod-cli
           ./scripts/generator-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" clang
+      # ADR 0006, acceptance 2: a cross build of calc-lib, a static library
+      # whose only source includes the table and no system header. The
+      # architectures are checked, not that it ran (Rosetta 2): an x86-64
+      # tool and an AArch64 object on Linux (`file`), an arm64 tool and an
+      # x86_64 object on macOS arm64 (`lipo -archs`). HOST_TARGET moves the
+      # host build to its own directory.
+      - name: Generator steps, cross build (ADR 0006)
+        run: |
+          CMOD="$GITHUB_WORKSPACE/target/debug/cmod"
+          if [ "$RUNNER_OS" = Linux ]; then
+            ./scripts/generator-cross-smoke.sh "$CMOD" aarch64-unknown-linux-gnu \
+              x86-64 "ARM aarch64" "x86_64-unknown-linux-gnu x86_64-pc-linux-gnu"
+          else
+            ./scripts/generator-cross-smoke.sh "$CMOD" x86_64-apple-darwin \
+              arm64 x86_64 x86_64-apple-darwin
+          fi
 
   msrv:
     name: MSRV (1.80)
