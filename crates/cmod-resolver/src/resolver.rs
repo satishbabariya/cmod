@@ -499,6 +499,7 @@ impl Resolver {
                                 &locked_pkg.deps,
                                 existing_lock,
                                 &self.deps_dir,
+                                &self.root_sources,
                                 state,
                             )?;
                             return Ok(());
@@ -1223,12 +1224,15 @@ fn dep_dir_in(deps_dir: &Path, name: &str) -> Result<PathBuf, CmodError> {
 /// Carry the lock entries of `deps` (the locked dependencies of `name`),
 /// and theirs, over from `existing_lock` as they are: offline, when `name`
 /// is not on disk to read them from. A dependency the lock does not have
-/// cannot be resolved without fetching `name`, and is an error.
+/// cannot be resolved without fetching `name`, and is an error, as is an
+/// entry from elsewhere than a root declaration of its name
+/// (`root_sources`) names.
 fn carry_locked_deps(
     name: &str,
     deps: &[String],
     existing_lock: Option<&Lockfile>,
     deps_dir: &Path,
+    root_sources: &BTreeMap<String, (Source, String)>,
     state: &mut Resolution,
 ) -> Result<(), CmodError> {
     let mut todo: Vec<(String, String)> = deps
@@ -1258,6 +1262,20 @@ fn carry_locked_deps(
                 Source::Git(normalize_repo_url(&repo_url)),
             ),
         };
+        // A name the root declares comes from what the root names.
+        if let Some((root_source, declaration)) = root_sources.get(&dep) {
+            if !same_source(&source, root_source) {
+                return Err(CmodError::UnresolvableConstraints {
+                    name: dep.clone(),
+                    reason: format!(
+                        "{} declares it as {}, and cmod.lock has it from {} for '{}': a \
+                         name is one package, so every declaration of it must name the \
+                         same repository or path: run `cmod resolve` online",
+                        ROOT_DECLARER, declaration, repo_url, parent
+                    ),
+                });
+            }
+        }
         let version = version::parse_version(&pkg.version)?;
         state.claims.insert(
             dep.clone(),
@@ -3245,6 +3263,52 @@ mod tests {
             .to_string();
         assert!(err.contains("'..'"), "{err}");
         assert!(project.join("NOTES.txt").is_file());
+    }
+
+    /// Offline, without `a`'s checkout, the lock's entries for `a`'s
+    /// dependencies are carried over: one for a name the root declares,
+    /// optional or not, must come from what the root names.
+    #[test]
+    fn test_resolve_offline_carries_no_other_package_for_a_root_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        let evil = tmp.path().join("upstream/evil");
+        commit_tagged(&evil, &[("cmod.toml", &package_toml("zz", ""))], "v1.0.0");
+        clone_from(&evil, &resolver.dep_repo_dir("zz").unwrap(), EVIL);
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_A,
+            &[(
+                "cmod.toml",
+                &package_toml(
+                    "a",
+                    &format!("[dependencies]\nzz = {{ git = \"{EVIL}\", version = \"^1\" }}\n"),
+                ),
+            )],
+        );
+        let a_only = Manifest::from_str(&format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+             \"{DEP_A}\" = \"^1\"\n"
+        ))
+        .unwrap();
+        let lock = resolver.resolve(&a_only, None, false, false).unwrap();
+        assert_eq!(lock.find_package("zz").unwrap().repo.as_deref(), Some(EVIL));
+
+        let with_zz = Manifest::from_str(&format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[features]\nfancy = [\"zz\"]\n\n\
+             [dependencies]\n\"{DEP_A}\" = \"^1\"\nzz = {{ git = \
+             \"https://github.com/cmod-test/good\", version = \"^1\", optional = true }}\n"
+        ))
+        .unwrap();
+        let err = Resolver::new(tmp.path().join("no-checkouts"))
+            .resolve(&with_zz, Some(&lock), false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("'zz'") && err.contains(ROOT_DECLARER) && err.contains("one package"),
+            "{err}"
+        );
     }
 
     /// Two names with one checkout directory (`a/zz` and `a_zz`, or `ZZ`
