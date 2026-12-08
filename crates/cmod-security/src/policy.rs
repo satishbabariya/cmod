@@ -254,19 +254,19 @@ impl Default for SecurityPolicy {
 /// port) exactly, then each path segment. Supports:
 /// - `github.com/*` → matches any repo on github.com (not `github.com.evil.com`)
 /// - `github.com/myorg/*` → matches any repo under myorg (not `myorg2`)
-/// - `*` → matches everything
+/// - `*` → matches every URL that parses
 /// - Exact URL match
 ///
 /// A `*` anywhere else (`github.com*`, `github.com/org*`) matches nothing,
 /// as does a URL or pattern that does not parse.
 fn source_matches_pattern(url: &str, pattern: &str) -> bool {
+    let Ok(url) = normalize_repo_url(url) else {
+        return false;
+    };
     let pattern = pattern.trim();
     if pattern == "*" {
         return true;
     }
-    let Ok(url) = normalize_repo_url(url) else {
-        return false;
-    };
     // `prefix/*`: the repositories below `prefix`.
     let (prefix, below) = match pattern.strip_suffix("/*") {
         Some(prefix) => (prefix, true),
@@ -375,6 +375,7 @@ mod tests {
             ("https://evil.com?@github.com/myorg/x", "github.com/myorg/*"),
             ("git@evil.com:github.com/myorg/x", "github.com/myorg/*"),
             ("https://github.com/myorg/x", "github.com/myorg/../*"),
+            ("https://evil.com?@good.com/x", "*"),
         ] {
             assert!(!source_matches_pattern(url, pattern), "{url} {pattern}");
         }
