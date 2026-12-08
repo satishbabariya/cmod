@@ -719,7 +719,10 @@ impl CompilerBackend for ClangBackend {
         cmd.args(test.flags);
         cmd.args(make_depfile_args(test.output));
         cmd.arg("-o").arg(test.output).arg(test.source);
-        cmd.args(test.objects);
+        cmd.args(link_inputs(
+            test.objects,
+            links_archives_in_order(self.target.as_deref()),
+        ));
         Ok(cmd)
     }
 
@@ -788,9 +791,10 @@ impl CompilerBackend for ClangBackend {
         }
 
         cmd.arg("-o").arg(output);
-        for obj in objects {
-            cmd.arg(obj);
-        }
+        cmd.args(link_inputs(
+            objects,
+            links_archives_in_order(self.target.as_deref()),
+        ));
 
         let status = cmd.status().map_err(|e| CmodError::BuildFailed {
             reason: format!("linker failed: {}", e),
@@ -804,6 +808,54 @@ impl CompilerBackend for ClangBackend {
 
         Ok(())
     }
+}
+
+/// Whether the linker a GCC-style driver runs for `target` (the host when
+/// `None`) reads static archives once, left to right: GNU ld and gold do,
+/// so an archive is searched only for symbols the inputs before it left
+/// undefined. Apple's ld64 and the MSVC-style linkers search every archive
+/// for every undefined symbol, and ld64 does not take `--start-group`.
+fn links_archives_in_order(target: Option<&str>) -> bool {
+    match target {
+        Some(triple) => {
+            let triple = triple.to_ascii_lowercase();
+            !(triple.contains("apple")
+                || triple.contains("darwin")
+                || triple.contains("macos")
+                || triple.contains("ios")
+                || triple.contains("msvc"))
+        }
+        None => !(cfg!(target_vendor = "apple") || cfg!(target_env = "msvc")),
+    }
+}
+
+/// The link inputs `objects`, in order, with their static archives wrapped
+/// in `-Wl,--start-group` ... `-Wl,--end-group` when `in_order` (see
+/// [`links_archives_in_order`]) and there are two or more. Dependency
+/// archives are collected dependencies first, so without the group GNU ld
+/// leaves a symbol undefined that only an earlier archive needs from a
+/// later one (#184).
+fn link_inputs<P: AsRef<Path>>(objects: &[P], in_order: bool) -> Vec<std::ffi::OsString> {
+    let is_archive = |p: &P| p.as_ref().extension().and_then(|e| e.to_str()) == Some("a");
+    let first = objects.iter().position(is_archive);
+    let last = objects.iter().rposition(is_archive);
+    let group = match (first, last) {
+        (Some(f), Some(l)) if in_order && objects.iter().filter(|p| is_archive(p)).count() > 1 => {
+            Some((f, l))
+        }
+        _ => None,
+    };
+    let mut args = Vec::with_capacity(objects.len() + 2);
+    for (i, obj) in objects.iter().enumerate() {
+        if group.is_some_and(|(f, _)| f == i) {
+            args.push("-Wl,--start-group".into());
+        }
+        args.push(obj.as_ref().as_os_str().to_owned());
+        if group.is_some_and(|(_, l)| l == i) {
+            args.push("-Wl,--end-group".into());
+        }
+    }
+    args
 }
 
 /// The modules a P1689 scan result (`clang-scan-deps`, `g++ -fdeps-*`)
@@ -1096,9 +1148,10 @@ impl CompilerBackend for GccBackend {
                     cmd.arg("-shared");
                 }
                 cmd.arg("-o").arg(output);
-                for obj in objects {
-                    cmd.arg(obj);
-                }
+                cmd.args(link_inputs(
+                    objects,
+                    links_archives_in_order(self.config.target.as_deref()),
+                ));
                 let status = cmd.status().map_err(|e| CmodError::BuildFailed {
                     reason: format!("linker failed: {}", e),
                 })?;
@@ -1163,7 +1216,10 @@ impl CompilerBackend for GccBackend {
             .arg("-o")
             .arg(test.output)
             .arg(test.source)
-            .args(test.objects);
+            .args(link_inputs(
+                test.objects,
+                links_archives_in_order(self.config.target.as_deref()),
+            ));
         Ok(cmd)
     }
 
@@ -1712,6 +1768,62 @@ fn find_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- archive order (#184) ---
+
+    fn strs(args: &[std::ffi::OsString]) -> Vec<&str> {
+        args.iter().map(|a| a.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn link_inputs_groups_archives_for_gnu_ld() {
+        let objects = ["obj/main.o", "deps/b/libb.a", "deps/a/liba.a"].map(Path::new);
+        assert_eq!(
+            strs(&link_inputs(&objects, true)),
+            [
+                "obj/main.o",
+                "-Wl,--start-group",
+                "deps/b/libb.a",
+                "deps/a/liba.a",
+                "-Wl,--end-group"
+            ]
+        );
+        assert_eq!(
+            strs(&link_inputs(&objects, false)),
+            ["obj/main.o", "deps/b/libb.a", "deps/a/liba.a"]
+        );
+    }
+
+    #[test]
+    fn link_inputs_leaves_one_archive_alone() {
+        let objects = ["obj/main.o", "libb.a", "obj/x.o"].map(Path::new);
+        assert_eq!(
+            strs(&link_inputs(&objects, true)),
+            ["obj/main.o", "libb.a", "obj/x.o"]
+        );
+        let none: [&Path; 0] = [];
+        assert!(link_inputs(&none, true).is_empty());
+    }
+
+    #[test]
+    fn archives_are_grouped_except_for_apple_and_msvc_linkers() {
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-linux-gnu",
+            "x86_64-w64-windows-gnu",
+            "x86_64-unknown-freebsd",
+        ] {
+            assert!(links_archives_in_order(Some(triple)), "{triple}");
+        }
+        for triple in [
+            "arm64-apple-macosx14.0",
+            "x86_64-apple-darwin",
+            "aarch64-apple-ios",
+            "x86_64-pc-windows-msvc",
+        ] {
+            assert!(!links_archives_in_order(Some(triple)), "{triple}");
+        }
+    }
 
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
