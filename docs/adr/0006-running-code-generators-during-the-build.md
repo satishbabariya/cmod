@@ -1,7 +1,7 @@
 # ADR 0006: Running code generators during the build
 
-- Status: Proposed
-- Date: 2026-12-08
+- Status: Accepted
+- Date: 2026-12-08 (proposed and accepted)
 - Issue: #22 (Tier 3)
 
 ## Context
