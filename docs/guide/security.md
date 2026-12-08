@@ -155,7 +155,9 @@ build_tools = [
   consents to nothing in `github.com/acme/calc`, and another repository
   whose package has the same name is not covered. A path sub-package is
   covered by its repository's entry. The checkout on disk must have been
-  cloned from that repository.
+  cloned from that repository, and be the locked commit: a checkout at
+  another commit (moved by hand, say) runs nothing, and a vendored copy
+  must match the checksums `cmod vendor` recorded.
 - Only the root manifest's `[security]` counts; a dependency's is
   ignored. `--untrusted` does not bypass it.
 - Without consent, every command that may run a step fails (exit code 3)
@@ -169,8 +171,9 @@ build_tools = [
   that moves one of these packages to another commit, or adds a package
   to the host closure of a tool already locked, fails and lists each
   change with its old and new commit; review them, then run it again
-  with `--allow-build-tools`. A newly listed repository is consented to
-  as it is locked.
+  with `--allow-build-tools`. A refused change leaves `cmod.lock` as it
+  was and puts the checkouts in `build/deps/` back at its commits. A
+  newly listed repository is consented to as it is locked.
 - `cmod audit` lists every fetched package that runs at build time, with
   its role, URL, commit, steps and host closure, says whether
   `build_tools` lists it, and flags entries that match nothing.
