@@ -5,6 +5,7 @@
 //! A build's [`HostBuilds`] is made with its root ([`PackageCfg::root`])
 //! and shared by every package of the build through its [`PackageCfg`].
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -70,12 +71,13 @@ pub struct BuildTimePackage {
     pub steps: Vec<(usize, ToolStep)>,
 }
 
-/// A package as [`build_time_packages`] knows it.
+/// A package as [`build_time_packages`] knows it: one directory is one
+/// package, however many declarations reach it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum NodeKey {
-    /// A local package, by canonical directory.
+    /// A package whose directory is known, by canonical directory.
     Dir(PathBuf),
-    /// A fetched one, by locked name.
+    /// A fetched one known only from the lock, by locked name.
     Locked(String),
 }
 
@@ -108,9 +110,12 @@ struct Edge {
 /// context) and its build-dependencies; on the host side, every dependency
 /// of a host package (whatever its target blocks match; the host's triple
 /// is not needed here) and its build-dependencies. A package is local when
-/// it is a root or a path dependency of a local package; anything reached
-/// through a git (or vendored) package is fetched, including a path
-/// sub-package inside its checkout, which reports the checkout's URL.
+/// it is a root or a path dependency reached only through local packages;
+/// anything reached through a git (or vendored) package is fetched,
+/// including a path sub-package inside its checkout, which reports the
+/// checkout's URL. Fetched wins: a directory that is also declared by path
+/// from a local package, or that lies inside a fetched package's
+/// directory, is fetched ([`mark_fetched`]).
 ///
 /// Nothing is fetched: a git package's manifest is read only from the
 /// checkout the build's walk found (`packages`); a package without one is
@@ -124,9 +129,11 @@ pub fn build_time_packages(
     let mut nodes: BTreeMap<NodeKey, Node> = BTreeMap::new();
     let mut edges: Edges = HashMap::new();
     let mut queue: Vec<(Side, NodeKey)> = Vec::new();
+    let mut root_keys: BTreeSet<NodeKey> = BTreeSet::new();
 
     for (manifest, dir) in roots {
         let key = NodeKey::Dir(canonical(dir));
+        root_keys.insert(key.clone());
         nodes.entry(key.clone()).or_insert_with(|| Node {
             name: manifest.package.name.clone(),
             origin: Origin::Local { dir: dir.clone() },
@@ -179,13 +186,30 @@ pub fn build_time_packages(
             else {
                 continue;
             };
-            nodes.entry(child_key.clone()).or_insert(child);
+            match nodes.entry(child_key.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(child);
+                }
+                // The same directory, reached again: found to be a git
+                // package now, it is fetched, under its locked name.
+                Entry::Occupied(mut slot) => {
+                    let known = slot.get_mut();
+                    if matches!(known.origin, Origin::Local { .. })
+                        && matches!(child.origin, Origin::Fetched { .. })
+                        && !root_keys.contains(&child_key)
+                    {
+                        known.origin = child.origin;
+                        known.name = child.name;
+                    }
+                }
+            }
             let child_side = if edge.build { Side::Host } else { side };
             children.push((child_side, child_key.clone(), edge.build));
             queue.push((child_side, child_key));
         }
         edges.insert((side, key), children);
     }
+    mark_fetched(&mut nodes, &edges, &root_keys);
 
     let mut roles: BTreeMap<NodeKey, BTreeSet<Role>> = BTreeMap::new();
     for ((_, from), out) in &edges {
@@ -261,6 +285,12 @@ fn child_node(
             Ok(None)
         }
     };
+    // Keyed by directory whenever it is known, so that two declarations
+    // of one directory are one package.
+    let key_of = |dir: &Option<PathBuf>| match dir {
+        Some(dir) => NodeKey::Dir(canonical(dir)),
+        None => NodeKey::Locked(edge.name.clone()),
+    };
     if let Some(path) = path {
         let dir = parent.dir.as_ref().map(|d| d.join(&path));
         return Ok(Some(match &parent.origin {
@@ -289,7 +319,7 @@ fn child_node(
                     None => None,
                 };
                 (
-                    NodeKey::Locked(edge.name.clone()),
+                    key_of(&dir),
                     Node {
                         name: edge.name.clone(),
                         origin: parent.origin.clone(),
@@ -315,7 +345,7 @@ fn child_node(
         None => None,
     };
     Ok(Some((
-        NodeKey::Locked(edge.name.clone()),
+        key_of(&dir),
         Node {
             name: edge.name.clone(),
             origin: Origin::Fetched {
@@ -330,6 +360,55 @@ fn child_node(
             manifest,
         },
     )))
+}
+
+/// Make fetched every package but a root that the walk found local and
+/// that is fetched code all the same (ADR 0006 section 9: fetched wins):
+/// one reached from a fetched package through an edge the walk had
+/// already followed from a local package, or one whose directory is
+/// inside a fetched package's (a path into a git checkout or a vendored
+/// copy). Each takes the origin of the fetched package it is reached
+/// through or lies inside, and passes it on, until nothing changes.
+fn mark_fetched(nodes: &mut BTreeMap<NodeKey, Node>, edges: &Edges, root_keys: &BTreeSet<NodeKey>) {
+    loop {
+        let fetched_dirs: Vec<(&Path, &Origin)> = nodes
+            .iter()
+            .filter_map(|(key, node)| match (key, &node.origin) {
+                (NodeKey::Dir(dir), Origin::Fetched { .. }) => Some((dir.as_path(), &node.origin)),
+                _ => None,
+            })
+            .collect();
+        let mut updates: BTreeMap<NodeKey, Origin> = BTreeMap::new();
+        for (key, node) in nodes.iter() {
+            if root_keys.contains(key) || matches!(node.origin, Origin::Fetched { .. }) {
+                continue;
+            }
+            if let NodeKey::Dir(dir) = key {
+                if let Some((_, origin)) = fetched_dirs.iter().find(|(d, _)| dir.starts_with(d)) {
+                    updates.insert(key.clone(), (*origin).clone());
+                }
+            }
+        }
+        for ((_, from), out) in edges {
+            let origin = &nodes[from].origin;
+            if !matches!(origin, Origin::Fetched { .. }) {
+                continue;
+            }
+            for (_, to, _) in out {
+                if !root_keys.contains(to) && matches!(nodes[to].origin, Origin::Local { .. }) {
+                    updates.entry(to.clone()).or_insert_with(|| origin.clone());
+                }
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        for (key, origin) in updates {
+            if let Some(node) = nodes.get_mut(&key) {
+                node.origin = origin;
+            }
+        }
+    }
 }
 
 /// Refuse a build in which a fetched package runs at build time (ADR 0006
@@ -1235,6 +1314,112 @@ mod tests {
         assert!(
             err.contains(
                 "sub (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): runs"
+            ),
+            "{err}"
+        );
+    }
+
+    /// `app` using the git package `g`, whose checkout holds the path
+    /// sub-package `tools/gen` (a binary), with `g_manifest`; and `app`
+    /// itself declaring that directory as its build-dependency `gen` by
+    /// path, into the checkout, and running it.
+    fn app_using_a_tool_inside_a_checkout(t: &Path, g_manifest: &str) -> (Config, PathBuf) {
+        write(
+            &t.join("app"),
+            "app",
+            &format!(
+                "[dependencies]\n\"github.com/acme/g\" = \"^1\"\n\n\
+                 [build-dependencies]\n\
+                 gen = {{ path = \"build/deps/github.com_acme_g/tools/gen\" }}\n\n{}",
+                step("gen")
+            ),
+        );
+        let checkout = t.join("app/build/deps/github.com_acme_g");
+        write(&checkout, "g", g_manifest);
+        write(&checkout.join("tools/gen"), "gen", BINARY);
+        (Config::load(&t.join("app")).unwrap(), checkout)
+    }
+
+    /// ADR 0006 section 9: a directory the build reaches through a git
+    /// package is fetched even when a local package also declares it by
+    /// path; declaring it a second time does not make it local.
+    #[test]
+    fn a_local_path_to_a_package_a_git_package_reaches_is_fetched() {
+        let tmp = TempDir::new().unwrap();
+        let (config, checkout) = app_using_a_tool_inside_a_checkout(
+            tmp.path(),
+            "[dependencies]\ngen = { path = \"tools/gen\" }\n",
+        );
+        let lock = lock_of(vec![
+            locked(
+                "github.com/acme/g",
+                "https://github.com/acme/g",
+                &["gen"],
+                &[],
+            ),
+            locked("gen", "path:tools/gen", &[], &[]),
+        ]);
+        let found = found(&config, Some(&lock), |_| Ok(Some(checkout.clone())));
+        assert_eq!(
+            summary(&found),
+            [
+                ("app".to_string(), false, vec![Role::RunsTools]),
+                ("gen".to_string(), true, vec![tool("app")]),
+            ]
+        );
+        assert_eq!(
+            found[1].origin,
+            Origin::Fetched {
+                repo: "https://github.com/acme/g".into(),
+                commit: Some(COMMIT.into()),
+                via: "github.com/acme/g".into(),
+            }
+        );
+
+        // Through the build's root: refused before anything is built.
+        let err = PackageCfg::root(
+            &config,
+            CfgContext::platform(LINUX),
+            Some(&lock),
+            |_| Ok(Some(checkout.clone())),
+            &quiet(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CmodError::SecurityViolation { .. }), "{err}");
+        assert!(
+            err.to_string().contains(
+                "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
+                 is a tool of app"
+            ),
+            "{err}"
+        );
+    }
+
+    /// ADR 0006 section 9: a path into a git package's checkout is fetched
+    /// code, even when the git package itself never uses that directory.
+    #[test]
+    fn a_local_path_into_a_git_checkout_is_fetched() {
+        let tmp = TempDir::new().unwrap();
+        let (config, checkout) = app_using_a_tool_inside_a_checkout(tmp.path(), "");
+        let lock = lock_of(vec![locked(
+            "github.com/acme/g",
+            "https://github.com/acme/g",
+            &[],
+            &[],
+        )]);
+        let found = found(&config, Some(&lock), |_| Ok(Some(checkout.clone())));
+        assert_eq!(
+            summary(&found),
+            [
+                ("app".to_string(), false, vec![Role::RunsTools]),
+                ("gen".to_string(), true, vec![tool("app")]),
+            ]
+        );
+        let err = refuse_fetched(&found).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
+                 is a tool of app"
             ),
             "{err}"
         );
