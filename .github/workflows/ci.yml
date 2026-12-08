@@ -171,26 +171,39 @@ jobs:
       - name: Header edits rebuild (GCC)
         run: CXX=g++-14 ./scripts/header-rebuild-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" gcc
 
-      # ADR 0005, acceptance 2, as far as GCC can build it: BLAKE3's four
-      # _unix.S files assembled by g++-14 with no -mavx512vl, and their
-      # functions defined. The rest of llvm-blake3-asm needs GCC to compile
-      # .c as C, which cmod does not do yet. Also reports whether a .s unit
-      # builds under -Werror (ADR 0005, open question 2).
+      # ADR 0005, acceptance 2: llvm-blake3-asm built by g++-14 through its
+      # driver, which links the library as a static-lib path dependency.
+      # The four _unix.S files are assembled with no -mavx512vl, their
+      # functions are defined, the C units compile as C (#174), and the
+      # driver prints the expected hashes. Then a C file that is not valid
+      # C++, and whether a .s unit builds under -Werror (ADR 0005, open
+      # question 2).
       - name: Assembly sources (GCC)
         run: |
           set -ex
           CMOD=$GITHUB_WORKSPACE/target/debug/cmod
           FIX=$GITHUB_WORKSPACE/crates/cmod-cli/tests/fixtures/llvm/llvm-blake3-asm
-          mkdir -p /tmp/gccasm/src && cd /tmp/gccasm
-          cp "$FIX"/src/blake3_*_x86-64_unix.S "$FIX"/src/llvm_blake3_prefix.h src/
-          printf '[package]\nname = "blake3-asm"\nversion = "0.1.0"\n\n[toolchain]\ncompiler = "gcc"\n\n[build]\ntype = "static-lib"\nassembly = ["blake3_*_x86-64_unix.S"]\n' > cmod.toml
-          CXX=g++-14 $CMOD build --verbose
-          nm --defined-only build/debug/libblake3-asm.a | tee symbols.txt
+          cp -r "$FIX" /tmp/gccb3 && cd /tmp/gccb3
+          sed -i 's/^compiler = "clang"/compiler = "gcc"/' cmod.toml driver/cmod.toml
+          (cd driver && CXX=g++-14 $CMOD build --verbose 2>&1 | tee build.log)
+          test "$(grep -c 'Assembled.*_x86-64_unix\.S' driver/build.log)" -eq 4
+          nm --defined-only build/debug/libllvm-blake3.a | tee symbols.txt
           for f in hash_many_sse2 hash_many_sse41 hash_many_avx2 hash_many_avx512 \
                    compress_in_place_sse2 compress_in_place_sse41 compress_in_place_avx512 \
                    compress_xof_sse2 compress_xof_sse41 compress_xof_avx512; do
             grep -q " T llvm_blake3_$f\$" symbols.txt
           done
+          ./driver/build/debug/b3sum | tee out.txt
+          grep '^hash ' out.txt | diff driver/expected-hashes.txt -
+          grep -q '^isa sse2: ran, matches portable$' out.txt
+          grep -q '^isa sse41: ran, matches portable$' out.txt
+          if grep MISMATCH out.txt; then exit 1; fi
+          mkdir -p /tmp/gccc/src && cd /tmp/gccc
+          printf '#include <stdlib.h>\nenum color { RED, GREEN };\nint legacy(void) { int *p = malloc(sizeof *p); enum color c = 1; *p = c; int v = *p; free(p); return v; }\n' > src/legacy.c
+          printf 'extern "C" int legacy(void);\nint main() { return legacy() == 1 ? 0 : 1; }\n' > src/main.cpp
+          printf '[package]\nname = "gccc"\nversion = "0.1.0"\n\n[toolchain]\ncompiler = "gcc"\n\n[build]\ntype = "binary"\n' > cmod.toml
+          CXX=g++-14 $CMOD build --verbose
+          ./build/debug/gccc
           mkdir -p /tmp/gccs/src && cd /tmp/gccs
           printf '.text\n.globl f\nf:\n  ret\n' > src/f.s
           printf '[package]\nname = "gccs"\nversion = "0.1.0"\n\n[toolchain]\ncompiler = "gcc"\n\n[build]\ntype = "static-lib"\nassembly = ["f.s"]\nextra_flags = ["-Werror", "-DUNUSED=1"]\n' > cmod.toml

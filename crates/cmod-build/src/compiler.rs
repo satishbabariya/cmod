@@ -71,6 +71,17 @@ pub trait CompilerBackend: Send + Sync {
     /// codegen. Hashed into incremental-build state and cache keys.
     fn fingerprint(&self) -> String;
 
+    /// What the keys of a unit compiled from `source` hash besides
+    /// [`CompilerBackend::fingerprint`]: its incremental-build record and
+    /// its cache key. Set when this backend now compiles such a unit
+    /// differently from an earlier cmod with the same fingerprint, so an
+    /// object that earlier compile left is not reused. `None`, which leaves
+    /// the keys as they were, for every other unit.
+    fn key_salt(&self, source: &Path) -> Option<&'static str> {
+        let _ = source;
+        None
+    }
+
     /// File extension of this compiler's BMI artifacts (without the dot).
     /// Clang emits `.pcm`, MSVC `.ifc`, GCC `.gcm`. `BuildPlan::from_graph`
     /// consumes this to shape interface/partition output paths.
@@ -247,8 +258,13 @@ fn filter_flags(flags: &[String], drop: impl Fn(&str) -> bool) -> Vec<String> {
     kept
 }
 
-/// The flags of a C unit under Clang: the C++ standard and module options
-/// go (`-std=c17 -x c` follow).
+/// Whether `source` is a C unit (`.c`), which Clang and GCC compile as C.
+fn is_c_source(source: &Path) -> bool {
+    source.extension().and_then(|e| e.to_str()) == Some("c")
+}
+
+/// The flags of a C unit under Clang and GCC: the C++ standard and module
+/// options go, which covers GCC's `-fmodules-ts` (`-std=c17 -x c` follow).
 fn c_flags(flags: &[String]) -> Vec<String> {
     filter_flags(flags, |f| {
         f.starts_with("-std=c++") || f.starts_with("-fmodule")
@@ -596,8 +612,7 @@ impl CompilerBackend for ClangBackend {
                 ])
             }
             UnitKind::Implementation => {
-                let is_c_file = unit.source.extension().and_then(|e| e.to_str()) == Some("c");
-                let mut args = if is_c_file {
+                let mut args = if is_c_source(unit.source) {
                     // Plain C: the C++ standard and module flags go, and the
                     // language is C.
                     let mut args = c_flags(&self.common_flags());
@@ -944,6 +959,15 @@ impl CompilerBackend for GccBackend {
                 args.extend(["-x".to_string(), "c++".to_string()]);
                 args
             }
+            // Plain C, as under Clang: g++ alone compiles a `.c` as C++,
+            // which rejects valid C and mangles the names of functions
+            // that C and assembly define (#174).
+            UnitKind::Implementation if is_c_source(unit.source) => {
+                let mut args = c_flags(&self.config_flags());
+                args.extend(["-std=c17", "-x", "c"].map(String::from));
+                args.extend(depfile_args(unit.obj));
+                args
+            }
             UnitKind::Implementation => {
                 let mut args = self.config_flags();
                 args.push(format!(
@@ -1014,6 +1038,8 @@ impl CompilerBackend for GccBackend {
                 self.write_mapper(bmi, &entries)?;
                 remove_depfile(unit.obj);
             }
+            // A C unit has no module mapper.
+            UnitKind::Implementation if is_c_source(unit.source) => remove_depfile(unit.obj),
             UnitKind::Implementation => {
                 let entries: Vec<(String, PathBuf)> = bmis().collect();
                 self.write_mapper(unit.obj, &entries)?;
@@ -1155,6 +1181,12 @@ impl CompilerBackend for GccBackend {
 
     fn bmi_extension(&self) -> &'static str {
         "gcm"
+    }
+
+    /// A C unit: cmod before #174 compiled it as C++ with the same
+    /// fingerprint, and that object must not be reused.
+    fn key_salt(&self, source: &Path) -> Option<&'static str> {
+        is_c_source(source).then_some("lang=c17")
     }
 
     /// As for Clang, less the module mapper and the CMIs g++ also lists.
@@ -2066,6 +2098,96 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("mapper")), "{:?}", args);
         assert!(args.contains(&"-Iinclude".to_string()), "{:?}", args);
         assert_eq!(args[args.len() - 4..], ["-c", "-o", "obj/f_S.o", "src/f.S"]);
+    }
+
+    /// #174: GCC compiles a `.c` unit as C, as Clang does: the C++ standard
+    /// and module options go, `-std=c17 -x c` follow, and there is no module
+    /// mapper. Through g++, so `CXX=g++-14` picks the toolchain.
+    #[test]
+    fn test_gcc_compiles_c_units_as_c() {
+        let mut backend = GccBackend::from_config(&package_config());
+        backend.gxx_path = PathBuf::from("/opt/gcc/bin/g++-14");
+        let unit = CompileUnit {
+            source: Path::new("src/a.c"),
+            kind: UnitKind::Implementation,
+            obj: Path::new("obj/a.o"),
+            bmis: &[],
+        };
+        let commands = backend.unit_commands(&unit).unwrap();
+        assert_eq!(commands.len(), 1, "{:?}", commands);
+        assert_eq!(commands[0].program, Path::new("/opt/gcc/bin/g++-14"));
+        assert_eq!(
+            commands[0].args,
+            [
+                "-O2",
+                "-DNDEBUG",
+                "-DCMOD_FEATURE_FAST=1",
+                "-Ibuild/gen",
+                "-Iinclude",
+                "-Werror",
+                "/DUSER=1",
+                "-std=c17",
+                "-x",
+                "c",
+                "-MD",
+                "-MF",
+                "obj/a.o.d",
+                "-c",
+                "-o",
+                "obj/a.o",
+                "src/a.c",
+            ]
+        );
+        assert_eq!(backend.key_salt(unit.source), Some("lang=c17"));
+    }
+
+    /// GCC's C++ units keep the command line and keys they had before #174.
+    #[test]
+    fn test_gcc_cxx_unit_command_is_unchanged() {
+        let backend = GccBackend::from_config(&package_config());
+        for source in ["src/a.cpp", "src/a.cc", "src/a.cxx"] {
+            let args = only_command(
+                &backend,
+                &CompileUnit {
+                    source: Path::new(source),
+                    kind: UnitKind::Implementation,
+                    obj: Path::new("obj/a.o"),
+                    bmis: &[],
+                },
+            );
+            assert_eq!(
+                args,
+                [
+                    "-std=c++20",
+                    "-fmodules-ts",
+                    "-O2",
+                    "-DNDEBUG",
+                    "-DCMOD_FEATURE_FAST=1",
+                    "-Ibuild/gen",
+                    "-Iinclude",
+                    "-Xclang",
+                    "-fmodules-embed-all-files",
+                    "-Werror",
+                    "/DUSER=1",
+                    "-fmodule-mapper=obj/a.o.map",
+                    "-MD",
+                    "-MF",
+                    "obj/a.o.d",
+                    "-c",
+                    "-o",
+                    "obj/a.o",
+                    source,
+                ]
+            );
+            assert_eq!(backend.key_salt(Path::new(source)), None);
+        }
+        // Clang and MSVC never salt a key.
+        let clang = ClangBackend::from_config(&package_config());
+        let msvc = MsvcBackend::from_config(&package_config());
+        for source in ["src/a.c", "src/a.cpp", "src/a.S"] {
+            assert_eq!(clang.key_salt(Path::new(source)), None);
+            assert_eq!(msvc.key_salt(Path::new(source)), None);
+        }
     }
 
     /// Each backend refuses the other's assembly.

@@ -5653,6 +5653,118 @@ fn test_e2e_compile_commands_ml64_entry_is_what_the_build_ran() {
     }
 }
 
+/// #174: GCC compiles a `.c` unit as C, through g++ with `-std=c17 -x c`
+/// and none of the C++ standard, `-fmodules-ts` or a module mapper; C++
+/// units keep theirs. `compile_commands.json` lists what ran, and a second
+/// build finds both units up to date. The g++ is a script that logs its
+/// arguments and writes its output, so this runs on any Unix host.
+#[cfg(unix)]
+#[test]
+fn test_e2e_gcc_compiles_c_units_as_c() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("argv.log");
+    let gxx = tmp.path().join("bin/g++-14");
+    fs::create_dir_all(gxx.parent().unwrap()).unwrap();
+    // GCC 13: no `-fdeps-*` scanner, so every call is a compile or a link.
+    // A compile lists no headers in its depfile.
+    write_script(
+        &gxx,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'g++-14 (GCC) 13.2.0'; exit 0; fi\n\
+             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{}'.$$\n\
+             out=; dep=; prev=\nfor a; do case \"$prev\" in -o) out=$a;; -MF) dep=$a;; esac; prev=$a; done\n\
+             [ -n \"$out\" ] && : > \"$out\"\n[ -n \"$dep\" ] && echo 'x:' > \"$dep\"\nexit 0\n",
+            log.display()
+        ),
+    );
+    let pkg = tmp.path().join("pkg");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(
+        pkg.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"gcc\"\ncxx_standard = \"20\"\n\n\
+             [build]\ntype = \"binary\"\nextra_flags = [\"-DUSER=1\"]\n\n\
+             [cache]\nlocal_path = '{}'\n",
+            tmp.path().join("cache").display()
+        ),
+    )
+    .unwrap();
+    // Valid C, not valid C++: an implicit conversion from void * and from
+    // int to an enum.
+    fs::write(
+        pkg.join("src/legacy.c"),
+        "#include <stdlib.h>\nenum color { RED, GREEN };\n\
+         int legacy(void) { int *p = malloc(sizeof *p); enum color c = 1; \
+         *p = c; int v = *p; free(p); return v; }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/main.cpp"),
+        "extern \"C\" int legacy(void);\nint main() { return legacy() - 1; }\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(args)
+            .current_dir(&pkg)
+            .env("CXX", &gxx)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
+    };
+    run(&["build"]);
+    let ran = logged_commands(&log);
+    let compiles: Vec<Vec<String>> = ran
+        .iter()
+        .filter(|c| c.iter().any(|a| a == "-c"))
+        .cloned()
+        .collect();
+    assert_eq!(compiles.len(), 2, "{ran:?}");
+    let of = |file: &str| {
+        compiles
+            .iter()
+            .find(|c| c.last().unwrap().ends_with(file))
+            .unwrap_or_else(|| panic!("{file}: {compiles:?}"))
+            .clone()
+    };
+    let c = of("legacy.c");
+    assert_eq!(c[0], gxx.display().to_string());
+    assert!(c.windows(3).any(|w| w == ["-std=c17", "-x", "c"]), "{c:?}");
+    assert!(c.contains(&"-DUSER=1".to_string()), "{c:?}");
+    assert!(
+        !c.iter()
+            .any(|a| a.starts_with("-std=c++") || a.starts_with("-fmodule")),
+        "{c:?}"
+    );
+    let cxx = of("main.cpp");
+    assert!(cxx.contains(&"-std=c++20".to_string()), "{cxx:?}");
+    assert!(cxx.contains(&"-fmodules-ts".to_string()), "{cxx:?}");
+    assert!(
+        cxx.iter().any(|a| a.starts_with("-fmodule-mapper=")),
+        "{cxx:?}"
+    );
+    assert!(!cxx.contains(&"-x".to_string()), "{cxx:?}");
+    // No module mapper for the C unit.
+    let mappers: Vec<String> = walkdir::WalkDir::new(pkg.join("build"))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".map"))
+        .collect();
+    assert_eq!(mappers.len(), 1, "{mappers:?}");
+    assert!(!mappers[0].contains("legacy"), "{mappers:?}");
+
+    run(&["compile-commands"]);
+    let files = assert_database_is_what_ran(&pkg, &compiles, |argv| argv.last().cloned().unwrap());
+    assert_eq!(files, ["legacy.c", "main.cpp"]);
+
+    // The C unit's record matches what the next build checks.
+    run(&["build"]);
+    assert_eq!(logged_commands(&log).len(), ran.len(), "rebuilt");
+}
+
 /// Acceptance 13: the CMakeLists.txt that `cmod emit-cmake` writes
 /// configures and builds with CMake and Ninja for `llvm-blake3` (C
 /// sources) and for the `llvm-blake3-asm` driver, which prints the

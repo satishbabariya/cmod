@@ -714,7 +714,7 @@ problems that the later ADR has to answer:
   assembler has no such option (`clang -cc1as -help` lists none).
 - A language override (a `.c` compiled as C++, a `.s` preprocessed on Linux)
   and a C standard setting. `-std=c17` stays fixed.
-- GCC compiling `.c` as C++ (compiler.rs:824-845) is left as it is.
+- GCC compiling `.c` as C++ (compiler.rs:824-845) is left as it is here. (#174 later made GCC compile `.c` as C, as Clang does.)
 - Running generators such as `llvm-tblgen`, which gets its own ADR.
 
 ## Consequences
