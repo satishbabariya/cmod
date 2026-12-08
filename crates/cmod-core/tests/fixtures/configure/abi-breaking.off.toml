@@ -1,0 +1,3 @@
+# Release build: ABI breaking checks off.
+LLVM_ENABLE_ABI_BREAKING_CHECKS = false
+LLVM_ENABLE_REVERSE_ITERATION = false

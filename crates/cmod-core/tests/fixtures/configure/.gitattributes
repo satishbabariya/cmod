@@ -1,0 +1,4 @@
+# Templates and goldens are compared byte for byte; never convert line endings.
+* -text
+# crlf.h.in and crlf.h are CRLF on purpose.
+crlf.* whitespace=cr-at-eol

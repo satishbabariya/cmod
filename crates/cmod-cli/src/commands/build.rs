@@ -36,6 +36,7 @@ pub fn run(
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let mut config = Config::load(&cwd)?;
+    super::common::warn_cfg(shell, &config.manifest, &config.manifest_path);
 
     config.profile = if release {
         Profile::Release
@@ -886,6 +887,10 @@ fn build_workspace(
     dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<(), CmodError> {
     let ws = WorkspaceManager::load(&config.root)?;
+    // The root's notes were printed when it was loaded.
+    for member in ws.members.iter().filter(|m| m.path != config.root) {
+        super::common::warn_cfg(shell, &member.manifest, &member.path.join("cmod.toml"));
+    }
 
     shell.status(
         if dry_run.is_some() {

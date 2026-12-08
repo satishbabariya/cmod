@@ -394,7 +394,7 @@ unix-utils = "^1.0"
 ```
 
 **Supported `cfg()` predicates:**
-- `target_os` — `"linux"`, `"macos"`, `"darwin"`, `"windows"`, `"freebsd"`, etc.
+- `target_os` — `"linux"`, `"macos"`, `"windows"`, `"freebsd"`, etc.
 - `target_arch` — `"x86_64"`, `"aarch64"`, etc.
 - `target_family` — `"unix"` or `"windows"`
 - `target_env` — `"gnu"`, `"msvc"`, `"musl"`, etc.
@@ -402,6 +402,19 @@ unix-utils = "^1.0"
 - `windows` — shorthand for `target_family = "windows"`
 
 **Combinators:** `all(...)`, `any(...)`, `not(...)`
+
+The target triple is normalised before matching: on Apple Silicon
+(`arm64-apple-darwin`), `target_arch = "aarch64"` and `target_os = "macos"`
+both match. `target_os = "darwin"` still matches macOS but is deprecated, and
+cmod warns about it.
+
+An unknown key or word is an error when the manifest is loaded, not a
+condition that is silently false: `cfg(taget_os = "linux")` fails with
+"unknown cfg key `taget_os` (did you mean `target_os`?)". `profile`,
+`compiler` and `feature` are not allowed in a `dependencies` block; use an
+optional dependency and `dep:` in `[features]` instead. See the
+[schema reference](../rfc/rfc_unified_cmod_schema.md#target-keys-cfg) for the
+full list of keys.
 
 You can also use a literal target triple as the key:
 

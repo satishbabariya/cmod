@@ -18,6 +18,7 @@ pub fn run(
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let config = Config::load(&cwd)?;
+    super::common::warn_cfg(shell, &config.manifest, &config.manifest_path);
 
     // Run pre-resolve hook
     super::build::run_hook(
