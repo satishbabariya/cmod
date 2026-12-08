@@ -120,7 +120,8 @@ mkinc = { path = "../mkinc" }
   `--locked` reports a lock without them as outdated. A name is one package
   across both tables: declaring it in `[dependencies]` too must name the
   same repository or path, and every declaration must accept the version
-  chosen.
+  chosen. Your package's own requirements in either table bound that
+  choice wherever the name is resolved.
 - `optional = true` is not allowed here, and there is no
   `[target.*.build-dependencies]`.
 - A package only build-dependencies reach is never compiled for your

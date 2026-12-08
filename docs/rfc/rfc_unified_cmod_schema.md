@@ -595,6 +595,10 @@ llvm-tblgen = { git = "https://github.com/cmod-ecosystem/llvm-project", version 
   declaration of a name must accept the commit the first one chose: a
   normal dependency whose constraint does not accept the version a
   build-dependency already chose fails resolution, naming both declarers.
+  The root manifest's requirements and `rev`/`tag` pins steer the version
+  wherever a name is resolved, from either table: where the root declares
+  a name in both, the version is chosen within both (an optional
+  `[dependencies]` entry no feature enables steers nothing).
 - **Not optional.** `optional = true` is an error: no feature selects a
   tool. There is no `[target.*.build-dependencies]`.
 - **Locked.** `cmod resolve` locks build-dependencies transitively with
