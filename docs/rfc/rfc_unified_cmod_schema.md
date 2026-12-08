@@ -720,7 +720,9 @@ server never runs one).
   runs, whatever reaches it, never linked, and LLVM's `LLVM_TABLEGEN`
   pattern for each: a `<TOOL>_EXECUTABLE` cache variable (the target name
   upper-cased, other characters `_`). When it is set, steps run it and
-  the tool's target leaves `all`; when it is empty and
+  the tool's target leaves `all`; a library only tools link (none of the
+  exported packages reach it) is always out of `all`, built only when a
+  tool target that links it is; when it is empty and
   `CMAKE_CROSSCOMPILING` is true, configuring fails with a `FATAL_ERROR`
   naming it; otherwise steps run `$<TARGET_FILE:<tool>>` and depend on the
   target. Each step is an `add_custom_command(OUTPUT ... COMMAND ...

@@ -281,7 +281,7 @@ It needs CMake 3.28+ and a generator that supports C++20 modules (Ninja). Each p
 
 - Every tool a step runs is an `add_executable` target, never linked, with a cache variable named after it: `MKINC_EXECUTABLE` for `mkinc` (upper-cased, other characters `_`, so `llvm-tblgen` is `LLVM_TBLGEN_EXECUTABLE`).
 - Each step is an `add_custom_command` (`VERBATIM`, no shell) whose outputs go to the package's generated include directory in the build tree, which the package's target gets as an include directory and builds after. Placeholders become CMake paths: `{root}` and inputs under the exported tree are `${CMAKE_CURRENT_SOURCE_DIR}`-relative, `{output}` and `{gen}` are in the build tree, and a `depfile = true` step's `{depfile}` is the command's `DEPFILE`.
-- Natively, steps run `$<TARGET_FILE:mkinc>` and depend on `mkinc`. Set `-DMKINC_EXECUTABLE=/path/to/mkinc` to run a tool built elsewhere instead; the `mkinc` target then leaves `all`. A cross build (`CMAKE_CROSSCOMPILING`) without it fails at configure time, naming the variable: build the tool for the host first (a native CMake or cmod build) and pass it.
+- Natively, steps run `$<TARGET_FILE:mkinc>` and depend on `mkinc`. Set `-DMKINC_EXECUTABLE=/path/to/mkinc` to run a tool built elsewhere instead; the `mkinc` target then leaves `all`. A library that only tools link (as `llvm-tblgen` links Support) is always out of `all`: it is built when a tool target that links it is, and never for the target in a cross build. A cross build (`CMAKE_CROSSCOMPILING`) without it fails at configure time, naming the variable: build the tool for the host first (a native CMake or cmod build) and pass it.
 
 ```bash
 cmake -S . -B cross -G Ninja -DCMAKE_TOOLCHAIN_FILE=aarch64.cmake \

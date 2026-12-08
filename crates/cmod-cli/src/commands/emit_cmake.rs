@@ -99,6 +99,10 @@ struct Package {
     /// Whether a step runs it: an executable, whatever reaches it, with a
     /// `<TOOL>_EXECUTABLE` cache variable.
     tool: bool,
+    /// Whether only tools' host closures reach it (ADR 0006 section 5):
+    /// it is left out of `all`, so a cross build that runs a host tool
+    /// from `<TOOL>_EXECUTABLE` never compiles it for the target.
+    host_only: bool,
 }
 
 /// One `[[generate]]` tool step (ADR 0006) as CMake runs it.
@@ -238,6 +242,9 @@ impl<'a> PackageGraph<'a> {
                 if reach == Reach::Tool {
                     self.make_tool(slot)?;
                 }
+                if !reach.on_host() {
+                    self.mark_target_side(slot);
+                }
                 return Ok(());
             }
             None => {}
@@ -316,6 +323,27 @@ impl<'a> PackageGraph<'a> {
         self.packages.push(package);
         self.index.insert(dir, slot);
         Ok(())
+    }
+
+    /// The package in `slot`, already added from a tool's host closure, is
+    /// also reached from the target side: it and everything it links are
+    /// built for the target too.
+    fn mark_target_side(&mut self, slot: usize) {
+        let mut pending = vec![slot];
+        while let Some(slot) = pending.pop() {
+            let package = &mut self.packages[slot];
+            if !package.host_only {
+                continue;
+            }
+            package.host_only = false;
+            for dep in &package.deps {
+                if let Some(&dep_slot) = self.index.get(dep) {
+                    if dep_slot != usize::MAX {
+                        pending.push(dep_slot);
+                    }
+                }
+            }
+        }
     }
 
     /// The package in `slot`, already added, is also a tool: an executable,
@@ -452,6 +480,7 @@ impl<'a> PackageGraph<'a> {
                 steps,
                 binary: false,
                 tool: false,
+                host_only: reach.on_host(),
             });
         };
 
@@ -513,6 +542,7 @@ impl<'a> PackageGraph<'a> {
             steps,
             binary,
             tool,
+            host_only: reach.on_host(),
         })
     }
 
@@ -745,8 +775,14 @@ impl<'a> PackageGraph<'a> {
                 deps.join(" ")
             ));
         }
-        if let Some(stem) = targets.stems.get(p.dir.as_path()) {
-            render_tool(out, &p.target, stem);
+        match targets.stems.get(p.dir.as_path()) {
+            Some(stem) => render_tool(out, &p.target, stem),
+            // Built only when a tool built here links it.
+            None if p.host_only && p.kind != TargetKind::Interface => out.push_str(&format!(
+                "set_target_properties({} PROPERTIES EXCLUDE_FROM_ALL ON)\n",
+                p.target
+            )),
+            None => {}
         }
     }
 
@@ -1562,6 +1598,104 @@ mod tests {
         }
         assert_eq!(text.matches("add_executable(llvm-tblgen)").count(), 1);
         assert!(!text.contains("target_link_libraries(ir PUBLIC td llvm-tblgen"));
+    }
+
+    /// Write a `type = "binary"` package `name` in `dir` with
+    /// `[dependencies]` `deps`.
+    fn write_tool(dir: &Path, name: &str, deps: &str) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+                 [build]\ntype = \"binary\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+    }
+
+    /// Give the package in `dir` a step that runs `tool` (in `../<tool>`).
+    fn add_step(dir: &Path, tool: &str) {
+        let manifest = std::fs::read_to_string(dir.join("cmod.toml")).unwrap();
+        std::fs::write(
+            dir.join("cmod.toml"),
+            format!(
+                "{manifest}\n[build-dependencies]\n{tool} = {{ path = \"../{tool}\" }}\n\n\
+                 [[generate]]\ntool = \"{tool}\"\nargs = [\"{{output}}\"]\noutputs = [\"t.h\"]\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A library only a tool's host closure reaches (LLVM's tblgen links
+    /// Support) is left out of `all`: with `<TOOL>_EXECUTABLE` set, a cross
+    /// build must not compile it for the target. Built natively, the tool
+    /// still pulls it in through `target_link_libraries`.
+    #[test]
+    fn test_a_tools_own_libraries_are_left_out_of_all() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_package(&tmp.path().join("mklib"), "mklib", "");
+        write_tool(
+            &tmp.path().join("mkinc"),
+            "mkinc",
+            "mklib = { path = \"../mklib\" }\n",
+        );
+        let calc = tmp.path().join("calc");
+        write_package(&calc, "calc", "");
+        add_step(&calc, "mkinc");
+        let text = export(&calc).unwrap();
+        assert!(
+            text.contains("set_target_properties(mklib PROPERTIES EXCLUDE_FROM_ALL ON)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("target_link_libraries(mkinc PUBLIC mklib)\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("set_target_properties(calc PROPERTIES EXCLUDE_FROM_ALL"),
+            "{text}"
+        );
+    }
+
+    /// A library a tool reaches first and the target side reaches later
+    /// (`a`'s tool links `z`, which `app` also links) is built for the
+    /// target, and so is everything it links; a library only the tool
+    /// links stays out of `all`.
+    #[test]
+    fn test_a_library_the_target_also_links_stays_in_all() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_package(&tmp.path().join("zz"), "zz", "");
+        write_package(&tmp.path().join("z"), "z", "zz = { path = \"../zz\" }\n");
+        write_package(&tmp.path().join("h"), "h", "");
+        write_tool(
+            &tmp.path().join("t"),
+            "t",
+            "h = { path = \"../h\" }\nz = { path = \"../z\" }\n",
+        );
+        let a = tmp.path().join("a");
+        write_package(&a, "a", "");
+        add_step(&a, "t");
+        let app = tmp.path().join("app");
+        write_package(
+            &app,
+            "app",
+            "a = { path = \"../a\" }\nz = { path = \"../z\" }\n",
+        );
+        let text = export(&app).unwrap();
+        assert!(
+            text.contains("set_target_properties(h PROPERTIES EXCLUDE_FROM_ALL ON)\n"),
+            "{text}"
+        );
+        for name in ["app", "a", "z", "zz"] {
+            assert!(
+                !text.contains(&format!(
+                    "set_target_properties({name} PROPERTIES EXCLUDE_FROM_ALL"
+                )),
+                "{name}\n---\n{text}"
+            );
+        }
     }
 
     /// A step's tool must be a binary, as `cmod build` says.
