@@ -22,7 +22,7 @@
 //!   cargo test --test real_projects -- test_real_git
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -2558,6 +2558,113 @@ fn test_real_git_package_path_dependency_stays_in_checkout() {
         }
         assert!(!root.join("cmod.lock").exists(), "{case}");
     }
+}
+
+/// The package `zz` from two repositories, good (`zz_f` returns 0) and
+/// evil (66), and a package `name` that declares `zz` as `zz_name` from
+/// evil: the repositories, in `dir`.
+fn good_evil_and(dir: &Path, name: &str, zz_name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let mut repos = Vec::new();
+    for (repo, ret) in [("good", 0), ("evil", 66)] {
+        let path = dir.join(repo);
+        write_package(
+            &path,
+            "zz",
+            "static-lib",
+            &[("z.cpp", &format!("int zz_f() {{ return {ret}; }}\n"))],
+            &[],
+        );
+        tag_v1(&path);
+        repos.push(path);
+    }
+    let pkg = dir.join(name);
+    write_package(
+        &pkg,
+        name,
+        "static-lib",
+        &[("p.cpp", &format!("int {name}_f() {{ return 0; }}\n"))],
+        &[git_dep(&format!("\"{zz_name}\""), &repos[1])],
+    );
+    tag_v1(&pkg);
+    let evil = repos.pop().unwrap();
+    (repos.pop().unwrap(), evil, pkg)
+}
+
+/// A name the root declares optional, behind a feature, is the root's
+/// whatever features are on: a dependency's declaration of it from
+/// another repository used to be locked while the feature was off, and a
+/// build with the feature then used it for the root's declaration.
+#[test]
+fn test_real_git_root_optional_name_is_the_roots() {
+    let tmp = TempDir::new().unwrap();
+    let (good, evil, aaa) = good_evil_and(tmp.path(), "aaa", "zz");
+    let root = tmp.path().join("root");
+    let main = [("main.cpp", "int zz_f();\nint main() { return zz_f(); }\n")];
+    let lock_path = root.join("cmod.lock");
+
+    // `aaa` alone locks `zz` from evil.
+    write_package(&root, "root", "binary", &main, &[git_dep("aaa", &aaa)]);
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let evil_lock = fs::read_to_string(&lock_path).unwrap();
+    assert!(evil_lock.contains(&local_file_url(&evil)), "{evil_lock}");
+
+    // The root declares `zz` from good, behind `fancy`.
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &main,
+        &[
+            git_dep("aaa", &aaa),
+            format!(
+                "zz = {{ git = \"{}\", version = \"^1\", optional = true }}",
+                local_file_url(&good)
+            ),
+        ],
+    );
+    let manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        format!("{manifest}\n[features]\nfancy = [\"zz\"]\n"),
+    )
+    .unwrap();
+
+    for args in [
+        &["resolve", "--untrusted"][..],
+        &["--features", "fancy", "resolve", "--untrusted"],
+    ] {
+        fs::remove_file(&lock_path).ok();
+        let output = run_cmod_with_local_git(&root, args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        for part in ["'zz'", "'aaa'", "the root manifest", "one package"] {
+            assert!(err.contains(part), "{args:?}: {part}: {err}");
+        }
+        assert!(!lock_path.exists(), "{args:?}");
+    }
+
+    // The lock from evil is outdated, with the feature or without it.
+    fs::write(&lock_path, &evil_lock).unwrap();
+    for args in [
+        &["--locked", "resolve", "--untrusted"][..],
+        &["--locked", "--features", "fancy", "resolve", "--untrusted"],
+        &["--locked", "build", "--dry-run", "--untrusted"],
+        &[
+            "--locked",
+            "--features",
+            "fancy",
+            "build",
+            "--dry-run",
+            "--untrusted",
+        ],
+    ] {
+        let output = run_cmod_with_local_git(&root, args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("lockfile is outdated"), "{args:?}: {err}");
+    }
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), evil_lock);
 }
 
 /// `cmod --locked build` checks the lock with the build's `--features`

@@ -33,6 +33,11 @@ pub struct Resolver {
     /// their normalised URL: they resolve to that, whoever declares them
     /// first.
     root_pins: BTreeMap<String, (String, Dependency)>,
+    /// What the root manifest declares each name as, optional declarations
+    /// no feature enables included, as errors show it: a name the root
+    /// declares is its package, whatever features are on, so no other
+    /// declaration can lock it from another repository or path.
+    root_sources: BTreeMap<String, (Source, String)>,
 }
 
 /// How errors name the root manifest as a declarer.
@@ -119,6 +124,7 @@ impl Resolver {
             untrusted: false,
             root_reqs: BTreeMap::new(),
             root_pins: BTreeMap::new(),
+            root_sources: BTreeMap::new(),
         }
     }
 
@@ -204,6 +210,12 @@ impl Resolver {
         // root steers its version wherever it is resolved.
         self.root_reqs.clear();
         self.root_pins.clear();
+        self.root_sources.clear();
+        for (name, dep) in &all_deps {
+            let source = declared_source(name, dep, Place::root())?;
+            self.root_sources
+                .insert(name.clone(), (source, describe_declaration(name, dep)));
+        }
         for (name, dep) in &root_deps {
             if dep.is_path() {
                 continue;
@@ -322,6 +334,15 @@ impl Resolver {
         // against the package it was resolved to.
         if let Some(claim) = state.claims.get(name) {
             return check_claim(name, dep, from, at, claim);
+        }
+        // A name the root declares, even as an optional dependency no
+        // feature enables, comes from what the root names.
+        if from != ROOT_DECLARER {
+            if let Some((source, declaration)) = self.root_sources.get(name) {
+                if !same_source(source, &declared_source(name, dep, at)?) {
+                    return Err(not_one_package(name, ROOT_DECLARER, declaration, from, dep));
+                }
+            }
         }
 
         // Check if this is a path dependency
@@ -813,6 +834,11 @@ impl Resolver {
         let mut todo: Vec<(String, Option<PathBuf>, Option<PathBuf>)> = Vec::new();
         for (name, dep) in manifest.all_dependencies().iter().rev() {
             if !should_include_dep(name, dep, &features) {
+                // A name the root declares is its package, whatever
+                // features are on: locked, it is from what the root names.
+                if let Some(locked) = lockfile.find_package(name) {
+                    check_locked_source(name, dep, locked)?;
+                }
                 continue;
             }
             check_locked_declaration(name, dep, lockfile)?;
@@ -1232,26 +1258,9 @@ fn check_locked_declaration(
     let locked = lockfile
         .find_package(name)
         .ok_or(CmodError::LockfileOutdated)?;
-    // One name, one package: the entry must come from what this
-    // declaration names.
-    let locked_path = locked
-        .repo
-        .as_deref()
-        .is_some_and(|repo| repo.starts_with("path:"));
+    check_locked_source(name, dep, locked)?;
     if dep.is_path() {
-        return if locked.repo.is_none() || locked_path {
-            Ok(())
-        } else {
-            Err(CmodError::LockfileOutdated)
-        };
-    }
-    let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep));
-    if locked
-        .repo
-        .as_deref()
-        .is_some_and(|repo| locked_path || normalize_repo_url(repo) != url)
-    {
-        return Err(CmodError::LockfileOutdated);
+        return Ok(());
     }
     match check_pin(dep, locked) {
         PinCheck::Mismatch => return Err(CmodError::LockfileOutdated),
@@ -1267,6 +1276,33 @@ fn check_locked_declaration(
         }
     }
     Ok(())
+}
+
+/// One name, one package: the lock entry `locked` of `name` must come from
+/// what the declaration `dep` names (`--locked`).
+fn check_locked_source(
+    name: &str,
+    dep: &Dependency,
+    locked: &LockedPackage,
+) -> Result<(), CmodError> {
+    let locked_path = locked
+        .repo
+        .as_deref()
+        .is_some_and(|repo| repo.starts_with("path:"));
+    let same = if dep.is_path() {
+        locked.repo.is_none() || locked_path
+    } else {
+        let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep));
+        !locked
+            .repo
+            .as_deref()
+            .is_some_and(|repo| locked_path || normalize_repo_url(repo) != url)
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(CmodError::LockfileOutdated)
+    }
 }
 
 /// The directory of the path dependency `name`, declared as `path` by the
@@ -1402,31 +1438,14 @@ fn check_claim(
     at: Place<'_>,
     claim: &Claim,
 ) -> Result<(), CmodError> {
-    let source = match dep.path() {
-        Some(path) => Source::Path(canonical_dir(&path_dependency_dir(
-            at.checkout,
-            at.dir,
+    if !same_source(&claim.source, &declared_source(name, dep, at)?) {
+        return Err(not_one_package(
             name,
-            path,
-        )?)),
-        None => Source::Git(normalize_repo_url(&Manifest::resolve_dep_url(name, dep))),
-    };
-    let same_source = match (&claim.source, &source) {
-        (Source::LockedPath, Source::Path(_)) => true,
-        (claimed, declared) => claimed == declared,
-    };
-    if !same_source {
-        return Err(CmodError::UnresolvableConstraints {
-            name: name.to_string(),
-            reason: format!(
-                "{} declares it as {}, and {} as {}: a name is one package, so every \
-                 declaration of it must name the same repository or path: make them agree",
-                claim.declarer,
-                claim.declaration,
-                from,
-                describe_declaration(name, dep)
-            ),
-        });
+            &claim.declarer,
+            &claim.declaration,
+            from,
+            dep,
+        ));
     }
     if !accepts(dep, claim) {
         return Err(CmodError::UnresolvableConstraints {
@@ -1446,6 +1465,50 @@ fn check_claim(
         });
     }
     Ok(())
+}
+
+/// Where the declaration `dep` of `name`, found `at` its place, says the
+/// package comes from.
+fn declared_source(name: &str, dep: &Dependency, at: Place<'_>) -> Result<Source, CmodError> {
+    Ok(match dep.path() {
+        Some(path) => Source::Path(canonical_dir(&path_dependency_dir(
+            at.checkout,
+            at.dir,
+            name,
+            path,
+        )?)),
+        None => Source::Git(normalize_repo_url(&Manifest::resolve_dep_url(name, dep))),
+    })
+}
+
+/// Whether a package from `claimed` is the one `declared` names.
+fn same_source(claimed: &Source, declared: &Source) -> bool {
+    match (claimed, declared) {
+        (Source::LockedPath, Source::Path(_)) => true,
+        (claimed, declared) => claimed == declared,
+    }
+}
+
+/// The error for `from`'s declaration `dep` of `name`, which `declarer`
+/// declared as `declaration` from another repository or path.
+fn not_one_package(
+    name: &str,
+    declarer: &str,
+    declaration: &str,
+    from: &str,
+    dep: &Dependency,
+) -> CmodError {
+    CmodError::UnresolvableConstraints {
+        name: name.to_string(),
+        reason: format!(
+            "{} declares it as {}, and {} as {}: a name is one package, so every \
+             declaration of it must name the same repository or path: make them agree",
+            declarer,
+            declaration,
+            from,
+            describe_declaration(name, dep)
+        ),
+    }
 }
 
 /// Whether the declaration `dep` accepts the package `claim` chose: its
