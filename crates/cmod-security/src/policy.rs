@@ -254,16 +254,22 @@ impl Default for SecurityPolicy {
 /// port) exactly, then each path segment. Supports:
 /// - `github.com/*` → matches any repo on github.com (not `github.com.evil.com`)
 /// - `github.com/myorg/*` → matches any repo under myorg (not `myorg2`)
-/// - `*` → matches every URL that parses
+/// - `*` → matches every URL that parses, and every path dependency
 /// - Exact URL match
 ///
 /// A `*` anywhere else (`github.com*`, `github.com/org*`) matches nothing,
 /// as does a URL or pattern that does not parse.
+///
+/// A path dependency's lock entry (`path:../sibling`) is no URL: nothing
+/// clones it, so it is not parsed as one, and only `*` matches it.
 fn source_matches_pattern(url: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim();
+    if url.starts_with("path:") {
+        return pattern == "*";
+    }
     let Ok(url) = normalize_repo_url(url) else {
         return false;
     };
-    let pattern = pattern.trim();
     if pattern == "*" {
         return true;
     }
@@ -453,6 +459,44 @@ mod tests {
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].package, "bad-dep");
         assert_eq!(violations[0].severity, ViolationSeverity::Error);
+    }
+
+    /// A path dependency's lock entry (`path:../x`) is no git URL, and
+    /// nothing clones it: `*` allows it, as it did before URLs were parsed,
+    /// while a narrower pattern still does not.
+    #[test]
+    fn test_enforce_star_allows_path_dependencies() {
+        let package = |repo: &str| LockedPackage {
+            name: "sibling".to_string(),
+            version: "0.1.0".to_string(),
+            source: Some("git".to_string()),
+            repo: Some(repo.to_string()),
+            commit: Some("local".to_string()),
+            hash: Some("local".to_string()),
+            toolchain: None,
+            targets: std::collections::BTreeMap::new(),
+            deps: vec![],
+            features: vec![],
+        };
+        let packages = vec![
+            package("path:../sibling"),
+            package("path:..\\sibling"),
+            package("path:C:\\src\\sibling"),
+            package("path:libs/local"),
+        ];
+        let star = SecurityPolicy {
+            allowed_sources: vec!["*".to_string()],
+            ..SecurityPolicy::default()
+        };
+        let violations = star.enforce(&packages, std::path::Path::new("/tmp"), None);
+        assert!(violations.is_empty(), "{violations:?}");
+
+        let narrow = SecurityPolicy {
+            allowed_sources: vec!["github.com/*".to_string()],
+            ..SecurityPolicy::default()
+        };
+        let violations = narrow.enforce(&packages, std::path::Path::new("/tmp"), None);
+        assert_eq!(violations.len(), packages.len(), "{violations:?}");
     }
 
     #[test]
