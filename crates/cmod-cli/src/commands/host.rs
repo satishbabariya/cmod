@@ -1589,6 +1589,11 @@ pub fn build_tool_changes(
 /// ([`build_tool_changes`]) unless `allow` (`--allow-build-tools`), listing
 /// the changes; with `allow`, name them. Without an old lock nothing is
 /// checked: the root's `build_tools` line is consent for the first lock.
+///
+/// The resolver has checked out what it resolved in `build/deps/` by then
+/// (it reads the manifests of the commits it resolves). A refusal puts
+/// those checkouts back at `old`'s commits ([`restore_locked_checkouts`]),
+/// so the refused commits are left neither in the lock nor on disk.
 pub fn check_build_tool_changes(
     config: &Config,
     old: Option<&Lockfile>,
@@ -1609,12 +1614,13 @@ pub fn check_build_tool_changes(
         }
         return Ok(());
     }
+    restore_locked_checkouts(&config.deps_dir(), old, shell);
     Err(CmodError::SecurityViolation {
         reason: format!(
             "this resolution changes code that runs at build time (ADR 0006), which needs new \
              consent:\n{}\n\
              review the changes, then run again with --allow-build-tools; cmod.lock is \
-             unchanged",
+             unchanged, and its packages' checkouts in build/deps/ are back at its commits",
             changes
                 .iter()
                 .map(|c| format!("  {}", c))
@@ -1622,6 +1628,56 @@ pub fn check_build_tool_changes(
                 .join("\n")
         ),
     })
+}
+
+/// Put each git package of `lock` whose checkout in `deps_dir` is at
+/// another commit back at its locked commit, from the objects the checkout
+/// has; one that does not have it is removed, for the next build to fetch
+/// the locked commit again. A checkout that is not there, or not a git
+/// repository, is left alone: a build never reads one at another commit
+/// ([`super::common::ensure_dep_on_disk`]), nor does consent pass one
+/// ([`consent`]).
+pub fn restore_locked_checkouts(deps_dir: &Path, lock: &Lockfile, shell: &Shell) {
+    for pkg in &lock.packages {
+        let Some(commit) = pkg
+            .commit
+            .as_deref()
+            .filter(|_| super::common::is_fetched(pkg))
+        else {
+            continue;
+        };
+        if cmod_core::types::check_dependency_name(&pkg.name).is_err() {
+            continue;
+        }
+        let dir = deps_dir.join(sanitize_package_name_for_path(&pkg.name));
+        let Ok(repo) = git2::Repository::open(&dir) else {
+            continue;
+        };
+        let head = repo
+            .head()
+            .and_then(|h| h.peel_to_commit())
+            .map(|c| c.id().to_string());
+        if head.as_deref().ok() == Some(commit) {
+            continue;
+        }
+        let restored = git2::Oid::from_str(commit)
+            .map_err(|e| CmodError::GitError {
+                reason: e.to_string(),
+            })
+            .and_then(|oid| cmod_resolver::git::checkout_commit(&repo, oid));
+        if restored.is_err() {
+            drop(repo);
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                shell.warn(format!(
+                    "{} in {} is not at the commit cmod.lock locks and could not be removed: \
+                     {}",
+                    pkg.name,
+                    dir.display(),
+                    e
+                ));
+            }
+        }
+    }
 }
 
 /// The packages that run at build time in a build of `config` with

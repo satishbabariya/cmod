@@ -4242,6 +4242,8 @@ fn test_real_consent_update_of_a_tool_needs_allow_build_tools() {
             "{err}"
         );
         assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+        // Nor is the refused commit left checked out.
+        assert_eq!(git_head(&app.join("build/deps/mkinc")), old);
     }
 
     let output = run_cmod_with_local_git(&app, &["--untrusted", "update", "--allow-build-tools"]);
@@ -4353,4 +4355,87 @@ fn test_real_consent_compile_commands_runs_no_unlisted_step() {
     );
     assert!(!table.exists());
     assert!(!app.join("build/host").exists());
+}
+
+/// ADR 0006 section 9: a refused change of build-time code leaves nothing
+/// to run. After a consented build, a new `calc` commit whose step has the
+/// (already built) `mkinc` write outside the project is refused by `cmod
+/// update`, which leaves both the lock and `calc`'s checkout at the locked
+/// commit. Nor does `cmod compile-commands` run a step from a checkout
+/// moved to that commit by hand: consent is for the locked commit only.
+#[test]
+fn test_real_consent_a_refused_update_runs_no_new_step() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::Git);
+    let (calc, mkinc) = (top.join("calc"), top.join("mkinc"));
+    set_build_tools(&app, &[entry_for(&calc), entry_for(&mkinc)]);
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock_path = app.join("cmod.lock");
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let checkout = app.join("build/deps/calc");
+    let old = git_head(&calc);
+    assert_eq!(git_head(&checkout), old);
+
+    // calc v1.0.1: the same tool, now told to write outside the project.
+    let outside = top.join("OUTSIDE.txt");
+    let manifest = fs::read_to_string(calc.join("cmod.toml")).unwrap().replace(
+        "args = [\"{input}\", \"{output}\"]",
+        &format!(
+            "args = [\"{{input}}\", \"{}\"]",
+            outside.display().to_string().replace('\\', "/")
+        ),
+    );
+    fs::write(calc.join("cmod.toml"), manifest).unwrap();
+    for args in [
+        &["add", "."][..],
+        &["commit", "-qm", "v1.0.1"],
+        &["tag", "v1.0.1"],
+    ] {
+        git_in(&calc, args);
+    }
+    let new = git_head(&calc);
+    assert_ne!(old, new);
+
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "update"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(&format!("{} -> {}", &old[..12], &new[..12])),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+    assert_eq!(
+        git_head(&checkout),
+        old,
+        "the refused commit stayed checked out"
+    );
+
+    // The checkout at the refused commit all the same.
+    git_in(&checkout, &["checkout", "-q", &new]);
+    assert_eq!(git_head(&checkout), new);
+    let output = cmod_untrusted(&app, &["compile-commands"]);
+    assert!(!outside.exists(), "{}", stderr(&output));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("calc in ")
+            && stderr(&output).contains("is not the commit cmod.lock locks, and is not read"),
+        "{}",
+        stderr(&output)
+    );
+    let output = cmod_untrusted(&app, &["build", "--dry-run"]);
+    assert!(!outside.exists(), "{}", stderr(&output));
+    assert_eq!(git_head(&checkout), new, "a dry run changed the checkout");
+
+    // A build fetches the locked commit again, and runs its step.
+    let output = cmod_untrusted(&app, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(git_head(&checkout), old);
+    assert!(!outside.exists());
+    assert_eq!(run_app(&app), "mul=2");
 }
