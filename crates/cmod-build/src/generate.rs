@@ -729,7 +729,9 @@ impl Markers {
         path.to_string_lossy().into_owned()
     }
 
-    /// The path a [`Markers::mark`]ed string names now.
+    /// The path a [`Markers::mark`]ed string names now. Joined one
+    /// component at a time: under a Windows verbatim base (`\\?\C:\...`,
+    /// what canonicalising gives), `/` is not a separator.
     fn resolve(&self, marked: &str) -> PathBuf {
         for (marker, base) in &self.bases {
             if marked == marker {
@@ -739,7 +741,10 @@ impl Markers {
                 .strip_prefix(marker.as_str())
                 .and_then(|r| r.strip_prefix('/'))
             {
-                return base.join(rest);
+                return rest
+                    .split('/')
+                    .filter(|c| !c.is_empty())
+                    .fold(base.clone(), |path, c| path.join(c));
             }
         }
         PathBuf::from(marked)
@@ -1870,6 +1875,35 @@ mod tests {
         let err = run_as(&q, PackageOrigin::Local, &BTreeMap::new(), true).unwrap_err();
         assert!(err.to_string().contains("remove the link"), "{err}");
         assert!(std::fs::read_dir(other.path()).unwrap().next().is_none());
+    }
+
+    /// A depfile input recorded under a marker resolves to a path that
+    /// opens, on every platform: on Windows the bases are verbatim paths,
+    /// where `/` does not separate components.
+    #[test]
+    fn a_marked_path_resolves_to_the_same_file() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("calc");
+        std::fs::create_dir_all(root.join("include/sub")).unwrap();
+        std::fs::write(root.join("include/sub/x.td"), "x").unwrap();
+        let markers = Markers {
+            bases: vec![
+                (
+                    "{gen}".to_string(),
+                    canonical(&root.join("build/debug/gen/.steps/1")),
+                ),
+                ("{root}".to_string(), canonical(&root)),
+            ],
+        };
+        let marked = markers.mark(&root.join("include").join("sub").join("x.td"));
+        assert_eq!(marked, "{root}/include/sub/x.td");
+        let resolved = markers.resolve(&marked);
+        assert!(resolved.is_file(), "{}", resolved.display());
+        assert_eq!(markers.resolve("{root}"), canonical(&root));
+        assert_eq!(
+            markers.resolve("/elsewhere/y"),
+            PathBuf::from("/elsewhere/y")
+        );
     }
 
     /// An output renamed only in case is the same file on a case-insensitive
