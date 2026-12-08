@@ -69,6 +69,7 @@ parallel = true                     # Parallel compilation
 incremental = true                  # Incremental builds
 sources = ["src/"]                  # Source directories (default: ["src"])
 exclude = ["*_test.cc", "test/**"]  # Glob patterns to exclude from source discovery
+assembly = ["arch/*.S"]             # Assembly files to build (ADR 0005); never discovered
 
 # === Target-Specific Dependencies (ADR 0003) ===
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -93,6 +94,9 @@ exclude = ["*_posix.cpp"]           # More exclude patterns
 [target.'cfg(profile = "debug")'.build]
 extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
 include_dirs = ["debug/include"]    # More include directories
+
+[target.'cfg(all(target_arch = "x86_64", compiler = "msvc"))'.build]
+assembly = ["simd_x86-64_msvc.asm"] # More assembly files (ADR 0005)
 
 # === Generated Headers (ADR 0003) ===
 # Variables for [[generate]] templates: booleans, integers or strings.
@@ -306,7 +310,7 @@ or give one of the declarations another name.
 ## Target Build Blocks: `[target.*.build]`
 
 A `[target.*]` table may have a `build` block (ADR 0003, section 2). It may
-set only these four lists, each appended to the `[build]` list of the same
+set only these five lists, each appended to the `[build]` list of the same
 name when the key matches:
 
 | Key | Appended to |
@@ -315,6 +319,7 @@ name when the key matches:
 | `exclude` | `[build] exclude` |
 | `include_dirs` | `[build] include_dirs` |
 | `extra_flags` | `[build] extra_flags` |
+| `assembly` | `[build] assembly` (ADR 0005; see "Assembly sources") |
 
 Any other key (`type`, `optimization`, `lto`, `parallel`, `incremental`,
 `distributed`) is an error when the manifest is loaded, naming the block:
@@ -390,6 +395,73 @@ only another platform's files define gets a warning, since building for the
 host would not find it; a file only another platform builds may import any
 platform's modules. The LSP keeps the default context: it describes the
 build the editor's host would run.
+
+## Assembly Sources: `assembly`
+
+A package names the assembly files it builds in `[build] assembly` (ADR
+0005). Assembly is never discovered: a `.S`, `.s` or `.asm` file that no
+pattern lists is not built.
+
+```toml
+# LLVM's BLAKE3: one flavour per compiler, as its CMake picks them.
+[target.'cfg(all(target_arch = "x86_64", compiler = "msvc"))'.build]
+assembly = ["blake3_*_x86-64_windows_msvc.asm"]
+
+[target.'cfg(all(target_arch = "x86_64", not(compiler = "msvc"), any(windows, target_os = "cygwin")))'.build]
+assembly = ["blake3_*_x86-64_windows_gnu.S"]
+
+[target.'cfg(all(target_arch = "x86_64", not(any(compiler = "msvc", windows, target_os = "cygwin"))))'.build]
+assembly = ["blake3_*_x86-64_unix.S"]
+```
+
+- **Patterns** have `exclude`'s syntax and anchoring: each is matched
+  against a file's path relative to each source directory (with `/`
+  separators) and against its file name. `exclude` then removes files, as
+  it does for C and C++. A `[target.*.build]` block adds patterns when its
+  key matches. `tests/` is not covered, but test binaries link the
+  package's assembly objects.
+- **Languages.** `.S` (preprocessed) and `.s` go through the Clang or GCC
+  driver, which picks the language from the extension (Darwin also
+  preprocesses `.s`), with the flags a C unit gets less `-std=`,
+  `-stdlib=` and module options: include directories, the generated
+  include directory, dependencies' include directories, feature defines
+  and `extra_flags`. Under Clang a `.s` unit also gets
+  `-Wno-unused-command-line-argument`, since for Linux targets the driver
+  reports `-O` and `-D` as unused. `.asm` is MASM, assembled with the
+  `ml64.exe` next to `cl.exe` (there is no fallback to `PATH`) as
+  `ml64 /nologo /c [/Zi] /I<dir>... /D<def>... /Fo<obj> /Ta<src>`, given
+  the package's include directories and defines (`-I`, `/I`, `-D`, `/D`
+  entries); its other flags are cl options and are left out, which
+  `cmod build --verbose` names. x86 MASM, ARM64's `armasm64`, NASM and yasm
+  are not supported.
+- **Errors**, each naming the package, its manifest and the pattern or
+  file: a pattern, in `[build]` or in any block whether or not it matches
+  this build, that matches no file under the source directories of every
+  context; a matched file that is not `.S`, `.s` or `.asm`; a `.asm` file
+  under Clang or GCC; a `.S` or `.s` file under MSVC; and, under MSVC, no
+  `ml64.exe` next to `cl.exe`.
+- **Never cached.** No tool cmod drives lists every file an assembler reads,
+  so an assembly unit is never stored in or restored from the local or
+  remote cache, is assembled on every build, and is never sent to a
+  distributed worker. The link key reads objects by content, so a unit that
+  reassembles to the same bytes relinks nothing (an `ml64` object is hashed
+  with its COFF timestamp zeroed). `--dry-run` lists such units as
+  "assembly is reassembled on every build" and does not report the link
+  because of them.
+- **Not modules.** Assembly units are object nodes added after the module
+  graph: never classified or scanned, with no imports, and their file stems
+  never become module names. `cmod plan` gives them `"language": "asm"` or
+  `"masm"`; C and C++ nodes have no `language`.
+- **Who sees them:** `cmod build`, `plan`, `compile-commands`, `emit-cmake`
+  and `explain`. `fmt`, `lint`, `tidy`, `status`, `graph`, `migrate`, the
+  LSP and test discovery never do; `cmod check` and `cmod build --verbose`
+  name the assembly files no pattern lists, in `[build]` or in any block.
+- **Dependencies** are built from their own manifests: a dependency builds
+  the assembly it lists and nothing else, and its consumers cannot change
+  that.
+- `compile_commands.json` lists the command the build runs for every unit,
+  assembly included. `cmod emit-cmake` adds `C`, `ASM` and `ASM_MASM` to
+  `LANGUAGES` as the sources need them.
 
 ## Generated Headers: `[configure]`, `[target.*.configure]`, `[[generate]]`
 
@@ -484,7 +556,8 @@ export's context.
 4. **Compatibility constraints must be satisfiable**: Toolchain requirements must be compatible
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
-7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs` and `extra_flags`**: any other key is an error when the manifest is loaded, naming the block.
+7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs`, `extra_flags` and `assembly`**: any other key is an error when the manifest is loaded, naming the block.
+10. **`assembly` patterns name assembly files**: every pattern, in `[build]` or any `[target.*.build]` block, must match a file in the source directories of every context, and only `.S`, `.s` or `.asm` files; the files a build assembles must suit its compiler (`.asm` for MSVC, `.S` and `.s` for Clang and GCC). Checked on every build, naming the package, the manifest and the pattern or file.
 8. **Configure values are booleans, integers or strings**: any other value in `[configure]` or a `[target.*.configure]` block is an error when the manifest is loaded, naming the variable and the table.
 9. **`[[generate]]` paths stay inside the package**: a `template` or `output` that is empty, absolute, contains `..` or `\`, or names no file, and two entries with the same `output` (ignoring case), are errors when the manifest is loaded.
 
