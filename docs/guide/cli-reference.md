@@ -177,6 +177,7 @@ cmod add <DEP> [OPTIONS]
 | `--rev <HASH>` | Pin to an exact Git revision |
 | `--path <PATH>` | Add as a local path dependency |
 | `--features <LIST>` | Features to enable (comma-separated) |
+| `--allow-build-tools` | Write the lock even when adding changes code that runs at build time, as for `cmod resolve` |
 
 **Examples:**
 
@@ -213,23 +214,28 @@ cmod remove "github.com/fmtlib/fmt"
 Resolve dependencies and generate or update the lockfile (`cmod.lock`).
 
 ```
-cmod resolve
+cmod resolve [--allow-build-tools]
 ```
 
 Fetches dependency metadata from Git, solves version constraints, and writes `cmod.lock`.
+
+| Option | Description |
+|--------|-------------|
+| `--allow-build-tools` | Write the lock even when it changes code that runs at build time: a fetched package that runs a tool, is a tool or is in a tool's host closure moved to another commit, or a package new to a locked tool's host closure. Without it such a resolution fails (exit code 3) listing the changes, and `cmod.lock` is left as it was (see [Security](security.md#build-time-code)) |
 
 ### `cmod update`
 
 Update dependencies to newer versions within their constraints.
 
 ```
-cmod update [NAME] [--patch]
+cmod update [NAME] [--patch] [--allow-build-tools]
 ```
 
 | Argument/Option | Description |
 |-----------------|-------------|
 | `[NAME]` | Update only a specific dependency |
 | `--patch` | Only allow patch-level updates (e.g., `1.2.3` to `1.2.4`) |
+| `--allow-build-tools` | Write the lock even when the update changes code that runs at build time, as for `cmod resolve` |
 
 **Examples:**
 
@@ -532,6 +538,8 @@ Audit dependencies for security and quality issues.
 ```
 cmod audit
 ```
+
+It also lists each fetched package that runs code at build time (ADR 0006), with its role, URL, commit, steps and host closure, whether `[security] build_tools` lists it, and the entries of that list that match nothing; these are warnings.
 
 ---
 

@@ -1,6 +1,9 @@
 //! Host tools (ADR 0006): which packages run code at build time and where
-//! they come from, the checks a build makes on them before it builds
-//! anything, and host builds of the tools `[[generate]]` steps run.
+//! they come from, the consent a fetched one needs (`[security]
+//! build_tools`, [`consented`]) checked before a build builds anything and
+//! again where code runs, the same check on a new lock (`--allow-build-tools`)
+//! and in `cmod audit`, and host builds of the tools `[[generate]]` steps
+//! run.
 //!
 //! A build's [`HostBuilds`] is made with its root ([`PackageCfg::root`])
 //! and shared by every package of the build through its [`PackageCfg`].
@@ -707,7 +710,8 @@ pub struct HostTool {
     /// Its package's directory.
     pub root: PathBuf,
     /// The directory its host build writes to:
-    /// `<root>/build/host/<triple>-<compiler>/`.
+    /// `<root>/build/host/<triple>-<compiler>/`, or for a fetched tool
+    /// `<build root>/build/host/<triple>-<compiler>/<name>-<commit>/`.
     pub host_dir: PathBuf,
     /// The executable: `<host_dir>/<package>` (`.exe` on Windows).
     pub path: PathBuf,
@@ -1095,8 +1099,10 @@ impl HostBuilds {
     /// The tool's package is built in profile `release` with the root's
     /// compiler family, its own settings and the features the build's
     /// plan gives it on the host side, into
-    /// `<its root>/build/host/<triple>-<compiler>/`; its path dependencies
-    /// likewise, each into its own host directory. Nothing goes to
+    /// `<its root>/build/host/<triple>-<compiler>/` (a fetched one into
+    /// [`HostBuilds::fetched_host_dir`], outside its checkout); its path
+    /// dependencies and the git packages it links likewise, each into its
+    /// own host directory. Nothing goes to
     /// `build/debug` or `build/release`. The executable's hash is recorded
     /// when it is linked; one that is not what cmod linked is relinked,
     /// never reused. Host compiles use the artifact cache, whose keys hold
