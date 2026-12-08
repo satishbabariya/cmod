@@ -488,6 +488,7 @@ fn build_module(
     }
     note_masm_flags(&backend_cfg, &compiler_kind, &assembly, shell);
     let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
+    super::common::check_assembler(&config.root, &config.manifest, backend.as_ref(), &assembly)?;
     let build_dir = config.build_dir();
 
     // A compiler other than the one `[toolchain] version` asks for still
@@ -892,6 +893,12 @@ fn build_vendored_dependencies(
             }
         }
         let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
+        super::common::check_assembler(
+            &dep_config.root,
+            &dep_config.manifest,
+            backend.as_ref(),
+            &assembly,
+        )?;
         let bmi_ext = backend.bmi_extension();
         let build_dir = dep_config.build_dir();
 
@@ -1288,6 +1295,12 @@ fn build_workspace(
         }
 
         let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
+        super::common::check_assembler(
+            &member.path,
+            &member.manifest,
+            backend.as_ref(),
+            &assembly,
+        )?;
         let bmi_ext = backend.bmi_extension();
         let scan = SourceScan::for_backend(backend.as_ref(), &build_dir, dry_run.is_none());
         let graph = build_module_graph(&sources, &member.name, scan.as_ref())?;

@@ -1282,13 +1282,12 @@ impl MsvcBackend {
 
     /// The `ml64.exe` that assembles `.asm` sources (ADR 0005): the one
     /// next to `cl.exe`, with no fallback to `PATH`, so it always belongs to
-    /// the toolchain that compiles. Fails, naming the directory, when it is
-    /// not there, and for a target that is not x86-64: x86 MASM (`ml.exe`)
-    /// and ARM64 (`armasm64.exe`, another syntax) are not supported.
-    pub fn ml64_path(&self) -> Result<PathBuf, CmodError> {
-        let fail = |why: String| CmodError::BuildFailed {
-            reason: format!("cannot assemble MASM sources: {}", why),
-        };
+    /// the toolchain that compiles. Fails, saying why and naming the
+    /// directory, when it is not there, and for a target that is not
+    /// x86-64: x86 MASM (`ml.exe`) and ARM64 (`armasm64.exe`, another
+    /// syntax) are not supported.
+    pub fn ml64_path(&self) -> Result<PathBuf, String> {
+        let fail = |why: String| why;
         if let Some(target) = self.config.target.as_deref() {
             let arch = target.split('-').next().unwrap_or_default();
             if !matches!(arch, "x86_64" | "amd64" | "x64") {
@@ -1405,9 +1404,12 @@ impl CompilerBackend for MsvcBackend {
                 self.implementation_args(unit.source, unit.obj, unit.bmis),
             ),
             UnitKind::Assembly => match AsmLanguage::of(unit.source) {
-                Some(AsmLanguage::Masm) => {
-                    UnitCommand::new(&self.ml64_path()?, self.ml64_args(unit.source, unit.obj))
-                }
+                Some(AsmLanguage::Masm) => UnitCommand::new(
+                    &self
+                        .ml64_path()
+                        .map_err(|why| cannot_assemble(unit.source, "msvc", &why))?,
+                    self.ml64_args(unit.source, unit.obj),
+                ),
                 Some(AsmLanguage::Asm) => {
                     return Err(cannot_assemble(
                         unit.source,
@@ -2150,18 +2152,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("ml64.exe is not in") && err.contains(&tmp.path().display().to_string()),
+            err.contains("ml64.exe is not in")
+                && err.contains(&tmp.path().display().to_string())
+                && err.contains(&Path::new("src/f.asm").display().to_string()),
             "{err}"
         );
         touch(&tmp.path().join("ml.exe"));
-        let err = backend.ml64_path().unwrap_err().to_string();
+        let err = backend.ml64_path().unwrap_err();
         assert!(err.contains("x86 toolchain"), "{err}");
 
         let arm = MsvcBackend::from_config(&BackendConfig {
             target: Some("aarch64-pc-windows-msvc".to_string()),
             ..Default::default()
         });
-        let err = arm.ml64_path().unwrap_err().to_string();
+        let err = arm.ml64_path().unwrap_err();
         assert!(err.contains("x86-64 only"), "{err}");
     }
 

@@ -4954,7 +4954,7 @@ fn global_symbols(nm: &Path, archive: &Path) -> Vec<String> {
 }
 
 /// The assembly functions of LLVM's BLAKE3 (ADR 0005, acceptance 1).
-const BLAKE3_ASM_SYMBOLS: [&str; 7] = [
+const BLAKE3_ASM_SYMBOLS: [&str; 10] = [
     "llvm_blake3_hash_many_sse2",
     "llvm_blake3_hash_many_sse41",
     "llvm_blake3_hash_many_avx2",
@@ -4962,6 +4962,9 @@ const BLAKE3_ASM_SYMBOLS: [&str; 7] = [
     "llvm_blake3_compress_in_place_sse2",
     "llvm_blake3_compress_in_place_sse41",
     "llvm_blake3_compress_in_place_avx512",
+    "llvm_blake3_compress_xof_sse2",
+    "llvm_blake3_compress_xof_sse41",
+    "llvm_blake3_compress_xof_avx512",
 ];
 
 /// Acceptance 1 and 3: the driver prints the same hashes natively (no
@@ -5504,6 +5507,28 @@ fn test_e2e_compile_commands_ml64_entry_is_what_the_build_ran() {
         !ml64.iter().any(|a| a == "/W4" || a.starts_with("/std")),
         "{ml64:?}"
     );
+
+    // Acceptance 9: without ml64.exe next to cl, the build fails before
+    // anything runs, naming the package, its manifest, the file and the
+    // directory ml64 was looked for in.
+    fs::remove_file(bin.join("ml64.exe")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .args(["--target", "x86_64-pc-windows-msvc", "build"])
+        .current_dir(&pkg)
+        .env("CXX", bin.join("cl"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    for part in [
+        "package `masm`",
+        "cmod.toml",
+        "f.asm",
+        "ml64.exe is not in",
+        &bin.display().to_string(),
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
 }
 
 /// Acceptance 13: the CMakeLists.txt that `cmod emit-cmake` writes

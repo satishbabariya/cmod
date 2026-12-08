@@ -2494,6 +2494,38 @@ mod tests {
         assert_eq!(sources.len(), 2);
     }
 
+    /// ADR 0005: source discovery never returns assembly, listed or not, so
+    /// `fmt`, `lint`, `tidy`, `migrate` and test discovery, which reach
+    /// sources only through these functions, never see it; only
+    /// `discover_assembly` returns the files `assembly` lists.
+    #[test]
+    fn test_discovery_never_returns_assembly() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("x86")).unwrap();
+        for file in ["main.c", "a.S", "b.s", "c.asm", "x86/d.S"] {
+            fs::write(src.join(file), "").unwrap();
+        }
+        let manifest = cmod_core::manifest::Manifest::from_str(
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n\
+             [build]\nassembly = [\"*.S\", \"b.s\", \"c.asm\"]\nexclude = [\"d.S\"]\n",
+        )
+        .unwrap();
+        let build = manifest.build.clone().unwrap();
+        let only_main = |found: Vec<PathBuf>| {
+            assert_eq!(found, [src.join("main.c")]);
+        };
+        only_main(discover_sources(&src).unwrap());
+        only_main(discover_sources_multi(std::slice::from_ref(&src), &[]).unwrap());
+        only_main(discover_build_sources(root, &build).unwrap());
+        only_main(discover_all_sources(root, &manifest).unwrap());
+        assert_eq!(
+            discover_assembly(root, &build).unwrap(),
+            [src.join("a.S"), src.join("b.s"), src.join("c.asm")]
+        );
+    }
+
     #[test]
     fn test_classify_interface() {
         let tmp = TempDir::new().unwrap();

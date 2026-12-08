@@ -194,6 +194,41 @@ pub fn package_assembly(
     }
 }
 
+/// Check, before anything is built, that `backend` can assemble each of
+/// `assembly`, the files [`package_assembly`] listed for the package in
+/// `root`: under MSVC, that `ml64.exe` is next to `cl.exe` (ADR 0005). The
+/// error names the package, its manifest, the file and the reason.
+pub fn check_assembler(
+    root: &Path,
+    manifest: &Manifest,
+    backend: &dyn cmod_build::compiler::CompilerBackend,
+    assembly: &[PathBuf],
+) -> Result<(), CmodError> {
+    for file in assembly {
+        let unit = cmod_build::compiler::CompileUnit {
+            source: file,
+            kind: cmod_build::compiler::UnitKind::Assembly,
+            obj: Path::new("assembly.o"),
+            bmis: &[],
+        };
+        if let Err(e) = backend.unit_commands(&unit) {
+            let reason = match e {
+                CmodError::BuildFailed { reason } => reason,
+                other => other.to_string(),
+            };
+            return Err(CmodError::BuildFailed {
+                reason: format!(
+                    "{}: package `{}`: {}",
+                    root.join("cmod.toml").display(),
+                    manifest.package.name,
+                    reason
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The `.S`, `.s` and `.asm` files under the source directories of every
 /// context of the package in `root` that no `assembly` pattern names, in
 /// `[build]` or in any `[target.*.build]` block: cmod ignores them (ADR

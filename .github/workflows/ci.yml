@@ -187,7 +187,8 @@ jobs:
           CXX=g++-14 $CMOD build --verbose
           nm --defined-only build/debug/libblake3-asm.a | tee symbols.txt
           for f in hash_many_sse2 hash_many_sse41 hash_many_avx2 hash_many_avx512 \
-                   compress_in_place_sse2 compress_in_place_sse41 compress_in_place_avx512; do
+                   compress_in_place_sse2 compress_in_place_sse41 compress_in_place_avx512 \
+                   compress_xof_sse2 compress_xof_sse41 compress_xof_avx512; do
             grep -q " T llvm_blake3_$f\$" symbols.txt
           done
           mkdir -p /tmp/gccs/src && cd /tmp/gccs
@@ -295,10 +296,12 @@ jobs:
           test "$(grep -c 'Assembled.*_windows_msvc\.asm' build1.log)" -eq 4
           ./build/debug/llvm-blake3 | tr -d '\r' | tee out.txt
           grep '^hash ' out.txt | diff driver/expected-hashes.txt -
-          mkdir /c/b3-objs && cp build/debug/obj/*_asm.o /c/b3-objs/
+          # Objects may be in subdirectories of obj/ (Windows paths).
+          find build/debug/obj -name '*_asm.o' -exec sha256sum {} + | sort > asm1.sha
+          test "$(wc -l < asm1.sha)" -eq 4
           $CMOD build --verbose 2>&1 | tee build2.log
-          same=yes
-          for o in /c/b3-objs/*.o; do cmp -s "$o" "build/debug/obj/$(basename "$o")" || same=no; done
+          find build/debug/obj -name '*_asm.o' -exec sha256sum {} + | sort > asm2.sha
+          if cmp -s asm1.sha asm2.sha; then same=yes; else same=no; fi
           linked=$(grep -E '^ *Linked' build2.log || true)
           echo "| ml64 objects byte-identical across builds | $same |" >> "$GITHUB_STEP_SUMMARY"
           echo "| second build with no changes linked | ${linked:-nothing} |" >> "$GITHUB_STEP_SUMMARY"
