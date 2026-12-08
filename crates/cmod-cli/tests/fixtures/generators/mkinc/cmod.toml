@@ -1,0 +1,10 @@
+[package]
+name = "mkinc"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+cxx_standard = "20"
+
+[build]
+type = "binary"
