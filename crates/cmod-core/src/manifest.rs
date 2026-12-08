@@ -450,6 +450,44 @@ fn placeholders(arg: &str) -> Result<Vec<&str>, String> {
     Ok(names)
 }
 
+/// `arg`, a tool step's argument, with each placeholder replaced by what
+/// `value` gives for its name (`input`, `dep:llvm`) and `{{`, `}}` turned
+/// into braces: the grammar [`Manifest::check_generate`] checks when the
+/// manifest is loaded. `{inputs}` and `{outputs}`, which expand to several
+/// arguments, are the caller's to handle before this.
+pub fn expand_placeholders(
+    arg: &str,
+    mut value: impl FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(arg.len());
+    let mut rest = arg;
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        if rest[at..].starts_with("{{") || rest[at..].starts_with("}}") {
+            out.push_str(&rest[at..at + 1]);
+            rest = &after[1..];
+            continue;
+        }
+        if rest[at..].starts_with('}') {
+            return Err(format!(
+                "argument `{}` has a `}}` with no opening `{{`",
+                arg
+            ));
+        }
+        let Some(end) = after.find('}') else {
+            return Err(format!(
+                "argument `{}` has a `{{` with no closing `}}`",
+                arg
+            ));
+        };
+        out.push_str(&value(&after[..end])?);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 /// Who writes a `[[generate]]` output: a template, or a tool step by its
 /// [`ToolStep::label`].
 enum Writer {
@@ -4576,5 +4614,26 @@ mkinc = { git = "https://example.com/mkinc" }"#,
             generated_include_dir(root, Release),
             Path::new("/pkg/build/release/gen/include")
         );
+    }
+
+    #[test]
+    fn test_expand_placeholders() {
+        let value = |name: &str| match name {
+            "root" => Ok("/r".to_string()),
+            "dep:llvm" => Ok("/l".to_string()),
+            other => Err(format!("no {other}")),
+        };
+        assert_eq!(
+            expand_placeholders("-I{root}/inc", value).unwrap(),
+            "-I/r/inc"
+        );
+        assert_eq!(
+            expand_placeholders("{dep:llvm}{{x}}", value).unwrap(),
+            "/l{x}"
+        );
+        assert_eq!(expand_placeholders("plain", value).unwrap(), "plain");
+        assert_eq!(expand_placeholders("{gen}", value).unwrap_err(), "no gen");
+        assert!(expand_placeholders("{root", value).is_err());
+        assert!(expand_placeholders("a}b", value).is_err());
     }
 }

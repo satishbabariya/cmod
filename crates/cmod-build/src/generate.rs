@@ -1,5 +1,6 @@
 //! Generated headers: the `[[generate]]` step that runs before a package's
-//! sources are scanned (ADR 0003 sections 3 and 4).
+//! sources are scanned (ADR 0003 sections 3 and 4), and the tool steps that
+//! run a host tool to write headers (ADR 0006, [`run_tool_steps`]).
 //!
 //! Each `[[generate]]` entry's template is rendered in memory with the
 //! package's configure variables ([`cmod_core::configure::render`]) and
@@ -25,6 +26,13 @@
 //! generation never reaches outside the checkout. The user's own packages
 //! may have `build/` or `build/<profile>/` link elsewhere (a build
 //! directory on another disk); below that, in `gen/`, nothing may be a link.
+//!
+//! A tool step runs its tool in an empty staging directory,
+//! `build/<profile>/gen/.steps/<n>/`, and its outputs are installed in the
+//! same include directory, through the same write path, only when their
+//! content changed. The record keeps, per step, what it ran with (tool hash,
+//! arguments, environment, inputs and outputs), which decides whether it
+//! runs again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -34,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use cmod_cache::key::hash_bytes;
 use cmod_core::configure::{self, ConfigValue};
 use cmod_core::error::CmodError;
-use cmod_core::manifest::GenerateEntry;
+use cmod_core::manifest::{expand_placeholders, GenerateEntry, ToolStep};
 
 /// Where a package comes from, which decides how much of the path to its
 /// generated headers may be a symbolic link (see the module docs).
@@ -66,6 +74,10 @@ pub struct GenerateInput<'a> {
     /// The configure variables for this build
     /// ([`cmod_core::manifest::Manifest::effective_configure`]).
     pub vars: &'a BTreeMap<String, ConfigValue>,
+    /// The outputs (normalised) of the package's tool steps, which
+    /// [`run_tool_steps`] writes after the templates: never removed here
+    /// as no longer generated.
+    pub step_outputs: &'a [String],
 }
 
 /// Why a generated header is (or would be) written or removed.
@@ -138,11 +150,16 @@ pub struct HeaderStatus {
     pub reason: Option<GenerateReason>,
 }
 
-/// The record kept next to the include directory (see the module docs).
+/// The record kept next to the include directory (see the module docs):
+/// per template output, how it was rendered; per tool step, what it ran
+/// on (ADR 0006 section 7). A record without `steps` (ADR 0003's) reads as
+/// one without tool steps, and an older cmod ignores `steps`.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 struct GenerateState {
     #[serde(default)]
     outputs: BTreeMap<String, OutputRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steps: BTreeMap<String, StepRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -227,7 +244,11 @@ pub fn generate_headers(
     }
 
     let mut statuses = Vec::new();
-    let mut next = GenerateState::default();
+    // The tool steps' records are theirs (`run_tool_steps`).
+    let mut next = GenerateState {
+        steps: previous.steps.clone(),
+        ..GenerateState::default()
+    };
     let mut latest_write = None;
     for (output, text, record) in rendered {
         let path = input.gen_dir.join(&output);
@@ -262,8 +283,15 @@ pub fn generate_headers(
         next.outputs.insert(output, record);
     }
 
-    for output in previous.outputs.keys() {
-        if next.outputs.contains_key(output) || relative_problem(output) {
+    // What an earlier build generated: its templates' outputs, and its
+    // tool steps' (whose steps may be gone now).
+    let mut generated_before: BTreeSet<&String> = previous.outputs.keys().collect();
+    generated_before.extend(previous.steps.values().flat_map(|s| s.outputs.keys()));
+    for output in generated_before {
+        if next.outputs.contains_key(output)
+            || input.step_outputs.contains(output)
+            || relative_problem(output)
+        {
             continue;
         }
         let path = input.gen_dir.join(output);
@@ -342,20 +370,28 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The confining directory is the package root for a [`PackageOrigin::Fetched`]
 /// package, and the directory above `gen/` (`build/<profile>/`) for a local one.
 fn confine(input: &GenerateInput<'_>, path: &Path) -> Result<(), CmodError> {
-    let base = match input.origin {
-        PackageOrigin::Fetched => input.root,
+    confine_in(input.package, input.origin, input.root, input.gen_dir, path)
+}
+
+/// [`confine`] for the package `package` from `origin` in `root`, whose
+/// generated include directory is `gen_dir`.
+fn confine_in(
+    package: &str,
+    origin: PackageOrigin,
+    root: &Path,
+    gen_dir: &Path,
+    path: &Path,
+) -> Result<(), CmodError> {
+    let base = match origin {
+        PackageOrigin::Fetched => root,
         // gen_dir is build/<profile>/gen/include
-        PackageOrigin::Local => input
-            .gen_dir
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(input.gen_dir),
+        PackageOrigin::Local => gen_dir.parent().and_then(Path::parent).unwrap_or(gen_dir),
     };
     let Ok(below) = path.strip_prefix(base) else {
         return Err(CmodError::BuildFailed {
             reason: format!(
                 "{}: generated header {} is outside {}",
-                input.package,
+                package,
                 path.display(),
                 base.display()
             ),
@@ -373,9 +409,9 @@ fn confine(input: &GenerateInput<'_>, path: &Path) -> Result<(), CmodError> {
                     reason: format!(
                         "{}: refusing to write generated headers through the symbolic link \
                          {}: generated headers stay inside the package{}",
-                        input.package,
+                        package,
                         dir.display(),
-                        match input.origin {
+                        match origin {
                             PackageOrigin::Fetched => {
                                 " (a git dependency must not commit its build/ directory)"
                             }
@@ -484,6 +520,990 @@ fn wait_until_after(mtime: u64) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Tool steps (ADR 0006 sections 3, 4, 7 and 8)
+// ---------------------------------------------------------------------------
+
+/// The name of a step's depfile, in its staging directory.
+const STEP_DEPFILE: &str = ".cmod-depfile.d";
+
+/// A tool a step runs, built for the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepTool {
+    /// The executable.
+    pub path: PathBuf,
+    /// The SHA-256 of the executable cmod linked. A step never runs a tool
+    /// without one (one a dry run found); a dry run compares it.
+    pub hash: Option<String>,
+}
+
+/// The `CMOD_*` values a step's environment carries (ADR 0006 section 8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepEnv {
+    /// `CMOD_HOST`: the triple the tools are built for.
+    pub host: String,
+    /// `CMOD_TARGET`: the triple the outputs are for.
+    pub target: String,
+    /// `CMOD_PROFILE`: `debug` or `release`.
+    pub profile: String,
+    /// `CMOD_COMPILER`: the compiler family.
+    pub compiler: String,
+}
+
+/// What [`run_tool_steps`] works on: one package's tool steps.
+#[derive(Debug, Clone, Copy)]
+pub struct StepsInput<'a> {
+    /// The package name: messages, and `CMOD_PACKAGE`.
+    pub package: &'a str,
+    /// Where it comes from.
+    pub origin: PackageOrigin,
+    /// The package root: `{root}`, and inputs are relative to it.
+    pub root: &'a Path,
+    /// The generated include directory outputs are installed in; steps
+    /// stage in `<its parent>/.steps/<n>/`.
+    pub gen_dir: &'a Path,
+    /// The steps, as `(index among the [[generate]] entries, step)`.
+    pub steps: &'a [(usize, ToolStep)],
+    /// The tools, by `[build-dependencies]` key.
+    pub tools: &'a BTreeMap<String, StepTool>,
+    /// The roots `{dep:<name>}` names, by name.
+    pub deps: &'a BTreeMap<String, PathBuf>,
+    /// The `CMOD_*` values.
+    pub env: &'a StepEnv,
+    /// Run every step (`--force`).
+    pub force: bool,
+    /// At most this many steps at once; 0 for one per CPU.
+    pub jobs: usize,
+}
+
+/// Why a tool step runs (or would).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepReason {
+    /// `--force`.
+    Forced,
+    /// An output is not installed.
+    OutputsMissing,
+    /// No earlier run of the step is recorded.
+    NewStep,
+    /// An installed output is not what the step last wrote.
+    OutputEdited(String),
+    /// The tool's executable is not the one the step last ran.
+    ToolChanged,
+    /// The arguments changed.
+    ArgsChanged,
+    /// The environment (but `PATH`) changed.
+    EnvironmentChanged,
+    /// An input changed, or one its depfile named is gone.
+    InputChanged(String),
+}
+
+impl std::fmt::Display for StepReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StepReason::Forced => write!(f, "forced"),
+            StepReason::OutputsMissing => write!(f, "outputs missing"),
+            StepReason::NewStep => write!(f, "new step"),
+            StepReason::OutputEdited(o) => write!(f, "output edited: {}", o),
+            StepReason::ToolChanged => write!(f, "tool changed"),
+            StepReason::ArgsChanged => write!(f, "args changed"),
+            StepReason::EnvironmentChanged => write!(f, "environment changed"),
+            StepReason::InputChanged(p) => write!(f, "input changed: {}", p),
+        }
+    }
+}
+
+/// One tool step after [`run_tool_steps`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepStatus {
+    /// The package whose step it is.
+    pub package: String,
+    /// How messages name it ([`ToolStep::label`]).
+    pub label: String,
+    /// The `[build-dependencies]` key of its tool.
+    pub tool: String,
+    /// Where its outputs are installed.
+    pub outputs: Vec<PathBuf>,
+    /// Why it ran (or would); `None` when it is up to date.
+    pub reason: Option<StepReason>,
+    /// The outputs it wrote, normalised: those whose content changed.
+    pub written: Vec<String>,
+    /// What it printed, stdout then stderr, when it ran.
+    pub log: String,
+}
+
+/// One file in a step's record: its SHA-256 and mtime (epoch ms), so an
+/// unchanged mtime spares hashing it (ADR 0004).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct FileRecord {
+    /// Empty for a file a depfile named that did not exist.
+    hash: String,
+    #[serde(default)]
+    mtime: Option<u64>,
+}
+
+/// What a tool step last ran with (ADR 0006 section 7). Paths under a
+/// package root, a `{dep:<name>}` root, the staging directory or the
+/// generated directory are kept as `{root}/...`, `{dep:<name>}/...`,
+/// `{gen}/...` and `{build}/...`, so a moved checkout keeps its record.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+struct StepRecord {
+    tool_hash: String,
+    args: Vec<String>,
+    /// The environment but `PATH`.
+    env: BTreeMap<String, String>,
+    /// Declared inputs, as the manifest writes them.
+    #[serde(default)]
+    inputs: BTreeMap<String, FileRecord>,
+    /// The files its depfile named.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    depfile_inputs: BTreeMap<String, FileRecord>,
+    /// Its outputs, normalised.
+    outputs: BTreeMap<String, FileRecord>,
+}
+
+/// The record key of `step`: its outputs, normalised, which no other
+/// entry writes.
+fn step_key(step: &ToolStep) -> String {
+    let mut outputs: Vec<String> = step.outputs.iter().map(|o| normalize(o)).collect();
+    outputs.sort();
+    outputs.join("\n")
+}
+
+fn normalize(path: &str) -> String {
+    path.split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The staging directory of the step at `index`: `<gen>/.steps/<n>/`,
+/// next to the generated include directory `gen_dir`.
+pub fn step_staging_dir(gen_dir: &Path, index: usize) -> PathBuf {
+    gen_dir
+        .parent()
+        .unwrap_or(gen_dir)
+        .join(".steps")
+        .join((index + 1).to_string())
+}
+
+/// How paths are written in a record: each base directory and its marker,
+/// longest base first.
+struct Markers {
+    bases: Vec<(String, PathBuf)>,
+}
+
+impl Markers {
+    fn new(input: &StepsInput<'_>, staging: &Path) -> Self {
+        let mut bases = vec![
+            ("{gen}".to_string(), canonical(staging)),
+            (
+                "{build}".to_string(),
+                canonical(input.gen_dir.parent().unwrap_or(input.gen_dir)),
+            ),
+            ("{root}".to_string(), canonical(input.root)),
+        ];
+        for (name, dir) in input.deps {
+            bases.push((format!("{{dep:{}}}", name), canonical(dir)));
+        }
+        bases.sort_by_key(|(_, base)| std::cmp::Reverse(base.components().count()));
+        Markers { bases }
+    }
+
+    /// `path` with the longest base it is under replaced by its marker,
+    /// separated by `/`.
+    fn mark(&self, path: &Path) -> String {
+        let path = canonical(path);
+        for (marker, base) in &self.bases {
+            if let Ok(rest) = path.strip_prefix(base) {
+                let rest: Vec<String> = rest
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                return if rest.is_empty() {
+                    marker.clone()
+                } else {
+                    format!("{}/{}", marker, rest.join("/"))
+                };
+            }
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The path a [`Markers::mark`]ed string names now.
+    fn resolve(&self, marked: &str) -> PathBuf {
+        for (marker, base) in &self.bases {
+            if marked == marker {
+                return base.clone();
+            }
+            if let Some(rest) = marked
+                .strip_prefix(marker.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+            {
+                return base.join(rest);
+            }
+        }
+        PathBuf::from(marked)
+    }
+}
+
+/// `path` canonical when it exists, else lexically without `.` and `..`.
+fn canonical(path: &Path) -> PathBuf {
+    if let Ok(c) = path.canonicalize() {
+        return c;
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The SHA-256 and mtime of the file at `path`; `None` when there is none.
+fn file_record(path: &Path) -> Option<FileRecord> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(FileRecord {
+        hash: hash_bytes(&bytes),
+        mtime: crate::incremental::file_mtime(path),
+    })
+}
+
+/// Whether the file at `path` is still what `recorded` says: the same
+/// mtime, or else the same content (ADR 0004). A missing file matches a
+/// record of a missing one (an empty hash).
+fn unchanged(path: &Path, recorded: &FileRecord) -> bool {
+    let mtime = crate::incremental::file_mtime(path);
+    if mtime.is_some() && mtime == recorded.mtime {
+        return true;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => hash_bytes(&bytes) == recorded.hash,
+        Err(_) => recorded.hash.is_empty(),
+    }
+}
+
+/// The file the declared input `input` (as the manifest writes it) names.
+fn input_path(
+    input: &str,
+    root: &Path,
+    deps: &BTreeMap<String, PathBuf>,
+) -> Result<PathBuf, String> {
+    match input.strip_prefix("{dep:").and_then(|r| r.split_once('}')) {
+        Some((name, rel)) => {
+            let dir = deps
+                .get(name)
+                .ok_or_else(|| format!("`{{dep:{}}}` is not on disk", name))?;
+            Ok(dir.join(rel.trim_start_matches('/')))
+        }
+        None => Ok(root.join(input)),
+    }
+}
+
+/// A step's arguments, expanded: as the tool gets them, and as the record
+/// keeps them (with markers).
+fn expand_args(
+    step: &ToolStep,
+    root: &Path,
+    deps: &BTreeMap<String, PathBuf>,
+    staging: &Path,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let inputs: Vec<PathBuf> = step
+        .inputs
+        .iter()
+        .map(|i| input_path(i, root, deps))
+        .collect::<Result<_, _>>()?;
+    let marked_input = |i: &str| {
+        if i.starts_with("{dep:") {
+            i.to_string()
+        } else {
+            format!("{{root}}/{}", normalize(i))
+        }
+    };
+    let outputs: Vec<PathBuf> = step
+        .outputs
+        .iter()
+        .map(|o| staging.join(normalize(o)))
+        .collect();
+    let show = |p: &Path| p.to_string_lossy().into_owned();
+    let mut real = Vec::new();
+    let mut marked = Vec::new();
+    for arg in &step.args {
+        match arg.as_str() {
+            "{inputs}" => {
+                real.extend(inputs.iter().map(|p| show(p)));
+                marked.extend(step.inputs.iter().map(|i| marked_input(i)));
+                continue;
+            }
+            "{outputs}" => {
+                real.extend(outputs.iter().map(|p| show(p)));
+                marked.extend(
+                    step.outputs
+                        .iter()
+                        .map(|o| format!("{{gen}}/{}", normalize(o))),
+                );
+                continue;
+            }
+            _ => {}
+        }
+        real.push(expand_placeholders(arg, |name| {
+            Ok(match name {
+                "input" => show(inputs.first().ok_or("`{input}` with no input")?),
+                "output" => show(outputs.first().ok_or("`{output}` with no output")?),
+                "depfile" => show(&staging.join(STEP_DEPFILE)),
+                "root" => show(root),
+                "gen" => show(staging),
+                _ => match name.strip_prefix("dep:") {
+                    Some(dep) => show(
+                        deps.get(dep)
+                            .ok_or_else(|| format!("`{{dep:{}}}` is not on disk", dep))?,
+                    ),
+                    None => return Err(format!("unknown placeholder `{{{}}}`", name)),
+                },
+            })
+        })?);
+        marked.push(expand_placeholders(arg, |name| {
+            Ok(match name {
+                "input" => marked_input(step.inputs.first().map(String::as_str).unwrap_or("")),
+                "output" => format!(
+                    "{{gen}}/{}",
+                    normalize(step.outputs.first().map(String::as_str).unwrap_or(""))
+                ),
+                "depfile" => format!("{{gen}}/{}", STEP_DEPFILE),
+                other => format!("{{{}}}", other),
+            })
+        })?);
+    }
+    Ok((real, marked))
+}
+
+/// The environment a step runs in (ADR 0006 section 8), from `parent`
+/// (how cmod's own environment answers for a name): `PATH` inherited; on
+/// Windows `SystemRoot`, `windir`, `PATHEXT` and `COMSPEC`; `TMPDIR`,
+/// `TMP` and `TEMP` at `tmp`; `LC_ALL=C`, `SOURCE_DATE_EPOCH=0` and the
+/// `CMOD_*` values. Nothing else.
+pub fn step_environment(
+    parent: impl Fn(&str) -> Option<std::ffi::OsString>,
+    windows: bool,
+    tmp: &Path,
+    env: &StepEnv,
+    package: &str,
+) -> Vec<(String, std::ffi::OsString)> {
+    let mut vars: Vec<(String, std::ffi::OsString)> = Vec::new();
+    let mut inherit = vec!["PATH"];
+    if windows {
+        inherit.extend(["SystemRoot", "windir", "PATHEXT", "COMSPEC"]);
+    }
+    for name in inherit {
+        if let Some(value) = parent(name) {
+            vars.push((name.to_string(), value));
+        }
+    }
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        vars.push((name.to_string(), tmp.as_os_str().to_owned()));
+    }
+    for (name, value) in [
+        ("LC_ALL", "C"),
+        ("SOURCE_DATE_EPOCH", "0"),
+        ("CMOD_HOST", env.host.as_str()),
+        ("CMOD_TARGET", env.target.as_str()),
+        ("CMOD_PROFILE", env.profile.as_str()),
+        ("CMOD_COMPILER", env.compiler.as_str()),
+        ("CMOD_PACKAGE", package),
+    ] {
+        vars.push((name.to_string(), value.into()));
+    }
+    vars
+}
+
+/// The record's form of a step's environment: all but `PATH`, with the
+/// temporary directory as `{gen}/tmp`.
+fn recorded_env(vars: &[(String, std::ffi::OsString)]) -> BTreeMap<String, String> {
+    vars.iter()
+        .filter(|(name, _)| name != "PATH")
+        .map(|(name, value)| {
+            let value = if ["TMPDIR", "TMP", "TEMP"].contains(&name.as_str()) {
+                "{gen}/tmp".to_string()
+            } else {
+                value.to_string_lossy().into_owned()
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
+/// One step as [`run_tool_steps`] prepares it.
+struct Prepared<'s> {
+    step: &'s ToolStep,
+    label: String,
+    key: String,
+    tool: StepTool,
+    staging: PathBuf,
+    args: Vec<String>,
+    marked_args: Vec<String>,
+    vars: Vec<(String, std::ffi::OsString)>,
+    env: BTreeMap<String, String>,
+    markers: Markers,
+    reason: Option<StepReason>,
+    /// The record to keep when it does not run: the previous one, with the
+    /// mtimes of files whose content did not change brought up to date.
+    refreshed: Option<StepRecord>,
+}
+
+/// What one run of a step left, before anything is installed.
+struct Ran {
+    /// Normalised output and its content.
+    outputs: Vec<(String, Vec<u8>)>,
+    record: StepRecord,
+    log: String,
+}
+
+/// Run the `[[generate]]` tool steps of `input` that need it, and install
+/// their outputs (ADR 0006).
+///
+/// A step runs when an output is missing or edited, its tool's hash, its
+/// arguments or its environment changed, an input (declared, or named by
+/// its depfile) changed, it is new, or `force` is set; `touch` alone does
+/// not count (mtime, then hash). It runs `<tool> <args...>` with no shell,
+/// in an empty `<gen>/.steps/<n>/` with `tmp/` inside, stdin from the null
+/// device, output captured, the environment cleared to
+/// [`step_environment`]. Steps run in parallel, up to `jobs`.
+///
+/// Afterwards: a non-zero exit, a declared output that is missing (or a
+/// link, or not a file), any other file left in staging but the depfile
+/// and what is under `tmp/`, and a depfile `depfile = true` asked for and
+/// the tool did not write each fail the build, naming the step; nothing of
+/// that run is installed and its record is kept. Each output is compared
+/// with the installed one and written only when it differs, through the
+/// same link-refusing path as templates, so an unchanged one keeps its
+/// mtime. The record is updated for each step that ran and installed.
+///
+/// Without `write` (a dry run) nothing runs or is written: each step says
+/// whether and why it would run.
+pub fn run_tool_steps(input: &StepsInput<'_>, write: bool) -> Result<Vec<StepStatus>, CmodError> {
+    let fail = |reason: String| CmodError::BuildFailed {
+        reason: format!("{}: {}", input.package, reason),
+    };
+    let previous = load_state(input.gen_dir);
+
+    let mut prepared = Vec::with_capacity(input.steps.len());
+    for (index, step) in input.steps {
+        let label = step.label(*index);
+        let tool = input.tools.get(&step.tool).cloned().ok_or_else(|| {
+            fail(format!(
+                "{}: the tool `{}` was not built for this step",
+                label, step.tool
+            ))
+        })?;
+        let staging = step_staging_dir(input.gen_dir, *index);
+        let (args, marked_args) = expand_args(step, input.root, input.deps, &staging)
+            .map_err(|e| fail(format!("{}: {}", label, e)))?;
+        for declared in &step.inputs {
+            let path = input_path(declared, input.root, input.deps)
+                .map_err(|e| fail(format!("{}: input `{}`: {}", label, declared, e)))?;
+            if !path.is_file() {
+                return Err(fail(format!(
+                    "{}: input `{}` does not exist ({})",
+                    label,
+                    declared,
+                    path.display()
+                )));
+            }
+        }
+        let vars = step_environment(
+            |name| std::env::var_os(name),
+            cfg!(windows),
+            &staging.join("tmp"),
+            input.env,
+            input.package,
+        );
+        let env = recorded_env(&vars);
+        let markers = Markers::new(input, &staging);
+        let key = step_key(step);
+        let mut p = Prepared {
+            step,
+            label,
+            key,
+            tool,
+            staging,
+            args,
+            marked_args,
+            vars,
+            env,
+            markers,
+            reason: None,
+            refreshed: None,
+        };
+        let (reason, refreshed) = step_reason(input, &p, previous.steps.get(&p.key));
+        p.reason = reason;
+        p.refreshed = refreshed;
+        prepared.push(p);
+    }
+
+    let mut statuses: Vec<StepStatus> = prepared
+        .iter()
+        .map(|p| StepStatus {
+            package: input.package.to_string(),
+            label: p.label.clone(),
+            tool: p.step.tool.clone(),
+            outputs: p
+                .step
+                .outputs
+                .iter()
+                .map(|o| input.gen_dir.join(normalize(o)))
+                .collect(),
+            reason: p.reason.clone(),
+            written: Vec::new(),
+            log: String::new(),
+        })
+        .collect();
+    if !write {
+        return Ok(statuses);
+    }
+
+    // Run what needs it, in parallel.
+    let to_run: Vec<usize> = (0..prepared.len())
+        .filter(|&i| prepared[i].reason.is_some())
+        .collect();
+    for &i in &to_run {
+        if prepared[i].tool.hash.is_none() {
+            return Err(fail(format!(
+                "{}: the tool {} has no recorded hash, so it is not run",
+                prepared[i].label,
+                prepared[i].tool.path.display()
+            )));
+        }
+    }
+    let results: std::sync::Mutex<Vec<(usize, Result<Ran, String>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let jobs = match input.jobs {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(to_run.len()) {
+            scope.spawn(|| loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(&i) = to_run.get(at) else {
+                    break;
+                };
+                let result = run_one(input, &prepared[i]);
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((i, result));
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    results.sort_by_key(|(i, _)| *i);
+
+    // Install, record, and report every failure together.
+    let mut next_state = GenerateState {
+        outputs: previous.outputs.clone(),
+        steps: BTreeMap::new(),
+    };
+    for p in &prepared {
+        if let Some(record) = p
+            .refreshed
+            .clone()
+            .or_else(|| previous.steps.get(&p.key).cloned())
+        {
+            next_state.steps.insert(p.key.clone(), record);
+        }
+    }
+    let mut errors = Vec::new();
+    let mut latest_write = None;
+    for (i, result) in results {
+        let p = &prepared[i];
+        let ran = match result {
+            Ok(ran) => ran,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        statuses[i].log = ran.log.clone();
+        match install(input, p, &ran) {
+            Ok((written, record, latest)) => {
+                statuses[i].written = written;
+                latest_write = latest_write.max(latest);
+                next_state.steps.insert(p.key.clone(), record);
+                let _ = std::fs::remove_dir_all(&p.staging);
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    if next_state != previous {
+        confine_in(
+            input.package,
+            input.origin,
+            input.root,
+            input.gen_dir,
+            &state_path(input.gen_dir),
+        )?;
+        save_state(input.gen_dir, &next_state).map_err(|e| {
+            fail(format!(
+                "cannot record tool steps in {}: {}",
+                state_path(input.gen_dir).display(),
+                e
+            ))
+        })?;
+    }
+    if let Some(mtime) = latest_write {
+        wait_until_after(mtime);
+    }
+    if !errors.is_empty() {
+        return Err(fail(errors.join("\n")));
+    }
+    Ok(statuses)
+}
+
+/// Whether and why the step `p` runs, given its last record; and, when it
+/// does not, its record with the mtimes of unchanged files updated.
+fn step_reason(
+    input: &StepsInput<'_>,
+    p: &Prepared<'_>,
+    previous: Option<&StepRecord>,
+) -> (Option<StepReason>, Option<StepRecord>) {
+    if input.force {
+        return (Some(StepReason::Forced), None);
+    }
+    let installed: Vec<(String, PathBuf)> = p
+        .step
+        .outputs
+        .iter()
+        .map(|o| (normalize(o), input.gen_dir.join(normalize(o))))
+        .collect();
+    if installed
+        .iter()
+        .any(|(_, path)| !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()))
+    {
+        return (Some(StepReason::OutputsMissing), None);
+    }
+    let Some(previous) = previous else {
+        return (Some(StepReason::NewStep), None);
+    };
+    let mut refreshed = previous.clone();
+    for (output, path) in &installed {
+        match previous.outputs.get(output) {
+            Some(recorded) if unchanged(path, recorded) => {
+                refreshed
+                    .outputs
+                    .insert(output.clone(), refresh(path, recorded));
+            }
+            _ => return (Some(StepReason::OutputEdited(output.clone())), None),
+        }
+    }
+    if p.tool.hash.as_deref() != Some(previous.tool_hash.as_str()) {
+        return (Some(StepReason::ToolChanged), None);
+    }
+    if p.marked_args != previous.args {
+        return (Some(StepReason::ArgsChanged), None);
+    }
+    if p.env != previous.env {
+        return (Some(StepReason::EnvironmentChanged), None);
+    }
+    let declared: BTreeSet<&String> = p.step.inputs.iter().collect();
+    if declared != previous.inputs.keys().collect() {
+        let changed = declared
+            .symmetric_difference(&previous.inputs.keys().collect())
+            .next()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        return (Some(StepReason::InputChanged(changed)), None);
+    }
+    for (declared, recorded) in &previous.inputs {
+        let Ok(path) = input_path(declared, input.root, input.deps) else {
+            return (Some(StepReason::InputChanged(declared.clone())), None);
+        };
+        if !unchanged(&path, recorded) {
+            return (Some(StepReason::InputChanged(declared.clone())), None);
+        }
+        refreshed
+            .inputs
+            .insert(declared.clone(), refresh(&path, recorded));
+    }
+    for (marked, recorded) in &previous.depfile_inputs {
+        let path = p.markers.resolve(marked);
+        if !unchanged(&path, recorded) {
+            return (
+                Some(StepReason::InputChanged(path.display().to_string())),
+                None,
+            );
+        }
+        refreshed
+            .depfile_inputs
+            .insert(marked.clone(), refresh(&path, recorded));
+    }
+    (None, Some(refreshed))
+}
+
+/// `recorded` with the current mtime of `path`, whose content it matches.
+fn refresh(path: &Path, recorded: &FileRecord) -> FileRecord {
+    FileRecord {
+        hash: recorded.hash.clone(),
+        mtime: crate::incremental::file_mtime(path).or(recorded.mtime),
+    }
+}
+
+/// Run the step `p` in its staging directory and check what it left (see
+/// [`run_tool_steps`]). The error names the package's step.
+fn run_one(input: &StepsInput<'_>, p: &Prepared<'_>) -> Result<Ran, String> {
+    let label = &p.label;
+    confine_in(
+        input.package,
+        input.origin,
+        input.root,
+        input.gen_dir,
+        &p.staging.join("tmp"),
+    )
+    .map_err(|e| e.to_string())?;
+    let io = |what: &str, path: &Path, e: std::io::Error| {
+        format!("{}: cannot {} {}: {}", label, what, path.display(), e)
+    };
+    if std::fs::symlink_metadata(&p.staging).is_ok() {
+        std::fs::remove_dir_all(&p.staging).map_err(|e| io("empty", &p.staging, e))?;
+    }
+    let tmp = p.staging.join("tmp");
+    std::fs::create_dir_all(&tmp).map_err(|e| io("create", &tmp, e))?;
+    let outputs: Vec<String> = p.step.outputs.iter().map(|o| normalize(o)).collect();
+    for output in &outputs {
+        if let Some(parent) = p.staging.join(output).parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io("create", parent, e))?;
+        }
+    }
+
+    // Declared inputs are hashed before the run: one changed while it ran
+    // reruns it next time.
+    let mut inputs = BTreeMap::new();
+    for declared in &p.step.inputs {
+        let path = input_path(declared, input.root, input.deps).map_err(|e| e.to_string())?;
+        let record = file_record(&path)
+            .ok_or_else(|| format!("{}: input `{}` cannot be read", label, declared))?;
+        inputs.insert(declared.clone(), record);
+    }
+
+    let command_line = || {
+        std::iter::once(p.tool.path.display().to_string())
+            .chain(p.args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let output = std::process::Command::new(&p.tool.path)
+        .args(&p.args)
+        .current_dir(&p.staging)
+        .env_clear()
+        .envs(p.vars.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: cannot run `{}`: {}", label, command_line(), e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let log = format!("{}{}", stdout, stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "{} failed ({}): `{}`{}",
+            label,
+            output.status,
+            command_line(),
+            if log.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", log.trim_end())
+            }
+        ));
+    }
+
+    // What it left: each declared output, as a file; nothing else but the
+    // depfile and tmp/.
+    let declared: BTreeSet<&str> = outputs.iter().map(String::as_str).collect();
+    let mut undeclared = Vec::new();
+    let mut links = Vec::new();
+    walk_staging(
+        &p.staging,
+        &p.staging,
+        &declared,
+        &mut undeclared,
+        &mut links,
+    )
+    .map_err(|e| io("read", &p.staging, e))?;
+    if let Some(link) = links.first() {
+        return Err(format!(
+            "{}: output `{}` is a symbolic link or not a regular file; a step writes its \
+             outputs as files",
+            label, link
+        ));
+    }
+    if !undeclared.is_empty() {
+        return Err(format!(
+            "{} wrote {}, which {} not among its outputs ({}); declare {} in `outputs`, or \
+             write scratch files under its tmp/ directory",
+            label,
+            undeclared
+                .iter()
+                .map(|u| format!("`{}`", u))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if undeclared.len() == 1 { "is" } else { "are" },
+            outputs
+                .iter()
+                .map(|o| format!("`{}`", o))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if undeclared.len() == 1 { "it" } else { "them" },
+        ));
+    }
+    let mut contents = Vec::new();
+    for output in &outputs {
+        let path = p.staging.join(output);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            _ => {
+                return Err(format!(
+                    "{} did not write its output `{}` (at {})",
+                    label,
+                    output,
+                    path.display()
+                ))
+            }
+        }
+        let bytes = std::fs::read(&path).map_err(|e| io("read", &path, e))?;
+        contents.push((output.clone(), bytes));
+    }
+
+    let mut depfile_inputs = BTreeMap::new();
+    if p.step.depfile {
+        let depfile = p.staging.join(STEP_DEPFILE);
+        let text = std::fs::read_to_string(&depfile).map_err(|_| {
+            format!(
+                "{} sets `depfile = true`, and the tool wrote no depfile at {}",
+                label,
+                depfile.display()
+            )
+        })?;
+        let staging = canonical(&p.staging);
+        for named in crate::depfile::parse_make_depfile(&text) {
+            let path = if named.is_absolute() {
+                named
+            } else {
+                p.staging.join(named)
+            };
+            if canonical(&path).starts_with(&staging) {
+                continue;
+            }
+            let record = file_record(&path).unwrap_or(FileRecord {
+                hash: String::new(),
+                mtime: None,
+            });
+            depfile_inputs.insert(p.markers.mark(&path), record);
+        }
+    }
+
+    Ok(Ran {
+        outputs: contents,
+        record: StepRecord {
+            tool_hash: p.tool.hash.clone().unwrap_or_default(),
+            args: p.marked_args.clone(),
+            env: p.env.clone(),
+            inputs,
+            depfile_inputs,
+            outputs: BTreeMap::new(),
+        },
+        log,
+    })
+}
+
+/// Collect, under `dir` in `staging`, the files that are not declared
+/// outputs (`undeclared`) and the declared outputs that are links or not
+/// regular files (`links`), as paths relative to `staging` with `/`. The
+/// depfile and `tmp/` are skipped; links are never followed.
+fn walk_staging(
+    staging: &Path,
+    dir: &Path,
+    declared: &BTreeSet<&str>,
+    undeclared: &mut Vec<String>,
+    links: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(staging)
+            .unwrap_or(&path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel == "tmp" || rel == STEP_DEPFILE {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            walk_staging(staging, &path, declared, undeclared, links)?;
+        } else if declared.contains(rel.as_str()) {
+            if !meta.is_file() {
+                links.push(rel);
+            }
+        } else {
+            undeclared.push(rel);
+        }
+    }
+    Ok(())
+}
+
+/// Install what `ran` left for the step `p`: each output written only when
+/// it differs from the installed one. Returns the outputs written, the
+/// step's new record and the latest mtime written.
+fn install(
+    input: &StepsInput<'_>,
+    p: &Prepared<'_>,
+    ran: &Ran,
+) -> Result<(Vec<String>, StepRecord, Option<u64>), String> {
+    let mut record = ran.record.clone();
+    let mut written = Vec::new();
+    let mut latest = None;
+    for (output, content) in &ran.outputs {
+        let path = input.gen_dir.join(output);
+        confine_in(
+            input.package,
+            input.origin,
+            input.root,
+            input.gen_dir,
+            &path,
+        )
+        .map_err(|e| e.to_string())?;
+        let same = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && std::fs::read(&path).is_ok_and(|on_disk| on_disk == *content);
+        if !same {
+            write_atomically(&path, content).map_err(|e| {
+                format!(
+                    "{}: cannot install its output {}: {}",
+                    p.label,
+                    path.display(),
+                    e
+                )
+            })?;
+            written.push(output.clone());
+            latest = latest.max(crate::incremental::file_mtime(&path));
+        }
+        record.outputs.insert(
+            output.clone(),
+            FileRecord {
+                hash: hash_bytes(content),
+                mtime: crate::incremental::file_mtime(&path),
+            },
+        );
+    }
+    Ok((written, record, latest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +1566,7 @@ mod tests {
                 gen_dir: &p.gen_dir,
                 entries: &p.entries,
                 vars,
+                step_outputs: &[],
             },
             write,
         )
@@ -874,5 +1895,619 @@ mod tests {
             );
             assert!(!p.gen_dir.join("cfg/Config.h").exists());
         }
+    }
+}
+
+/// Tool steps (ADR 0006), with `/bin/sh` scripts as tools: no compiler.
+#[cfg(all(test, unix))]
+mod step_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+    use tempfile::TempDir;
+
+    struct Pkg {
+        _tmp: TempDir,
+        top: PathBuf,
+        root: PathBuf,
+        gen_dir: PathBuf,
+        tools: BTreeMap<String, StepTool>,
+        deps: BTreeMap<String, PathBuf>,
+    }
+
+    /// `<top>/calc` with `ops.def`, a dependency `<top>/defs` with
+    /// `extra.td`, and the tool `gen` (a script running `body`).
+    fn pkg(body: &str) -> Pkg {
+        let tmp = TempDir::new().unwrap();
+        let top = tmp.path().to_path_buf();
+        let root = top.join("calc");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ops.def"), "add\nsub\nmul\n").unwrap();
+        std::fs::create_dir_all(top.join("defs")).unwrap();
+        std::fs::write(top.join("defs/extra.td"), "one\n").unwrap();
+        let mut p = Pkg {
+            gen_dir: root.join("build/debug/gen/include"),
+            root,
+            tools: BTreeMap::new(),
+            deps: BTreeMap::from([("defs".to_string(), top.join("defs"))]),
+            top,
+            _tmp: tmp,
+        };
+        set_tool(&mut p, body, "h1");
+        p
+    }
+
+    /// Make the tool `gen` a script running `body`, with the hash `hash`.
+    fn set_tool(p: &mut Pkg, body: &str, hash: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = p.top.join("tools");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A new file each time: an executable being written cannot be run.
+        let path = dir.join(format!("gen-{}", hash));
+        std::fs::write(&path, format!("#!/bin/sh\n{}\n", body)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.tools.insert(
+            "gen".to_string(),
+            StepTool {
+                path,
+                hash: Some(hash.to_string()),
+            },
+        );
+    }
+
+    fn step(args: &[&str], inputs: &[&str], outputs: &[&str], depfile: bool) -> ToolStep {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        ToolStep {
+            tool: "gen".to_string(),
+            args: strings(args),
+            inputs: strings(inputs),
+            outputs: strings(outputs),
+            depfile,
+        }
+    }
+
+    /// The fixture's step: upper-case `ops.def` into `calc/ops.inc`.
+    fn upcase() -> Vec<(usize, ToolStep)> {
+        vec![(
+            0,
+            step(
+                &["{input}", "{output}"],
+                &["ops.def"],
+                &["calc/ops.inc"],
+                false,
+            ),
+        )]
+    }
+
+    const UPCASE: &str = "tr a-z A-Z < \"$1\" > \"$2\"";
+
+    fn env() -> StepEnv {
+        StepEnv {
+            host: "aarch64-apple-darwin".into(),
+            target: "aarch64-apple-darwin".into(),
+            profile: "debug".into(),
+            compiler: "clang".into(),
+        }
+    }
+
+    fn run_with(
+        p: &Pkg,
+        steps: &[(usize, ToolStep)],
+        force: bool,
+        write: bool,
+    ) -> Result<Vec<StepStatus>, CmodError> {
+        let env = env();
+        let input = StepsInput {
+            package: "calc",
+            origin: PackageOrigin::Local,
+            root: &p.root,
+            gen_dir: &p.gen_dir,
+            steps,
+            tools: &p.tools,
+            deps: &p.deps,
+            env: &env,
+            force,
+            jobs: 2,
+        };
+        // A script just written can be busy for a moment on Linux, while
+        // another test's fork still holds it open.
+        for _ in 0..20 {
+            match run_tool_steps(&input, write) {
+                Err(e) if e.to_string().contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                other => return other,
+            }
+        }
+        run_tool_steps(&input, write)
+    }
+
+    fn run(p: &Pkg, steps: &[(usize, ToolStep)]) -> Vec<Option<StepReason>> {
+        run_with(p, steps, false, true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.reason)
+            .collect()
+    }
+
+    fn mtime(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// Set `path`'s mtime a minute ahead: an edit the mtime alone shows,
+    /// whatever the filesystem's granularity.
+    fn bump(path: &Path) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+    }
+
+    fn edit(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+        bump(path);
+    }
+
+    /// ADR 0006 sections 4 and 7, acceptance 3 without a compiler: a step
+    /// runs once, keeps an unchanged output's mtime, and reruns exactly when
+    /// an input's content, the tool, the arguments or the outputs change, or
+    /// with --force; `touch` and a tool relinked to the same bytes do not.
+    #[test]
+    fn a_step_reruns_only_when_something_it_depends_on_changed() {
+        let mut p = pkg(UPCASE);
+        let steps = upcase();
+        let out = p.gen_dir.join("calc/ops.inc");
+
+        assert_eq!(run(&p, &steps), [Some(StepReason::OutputsMissing)]);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "ADD\nSUB\nMUL\n");
+        assert!(
+            !step_staging_dir(&p.gen_dir, 0).exists(),
+            "staging is removed after a run"
+        );
+        let first = mtime(&out);
+
+        assert_eq!(run(&p, &steps), [None]);
+        bump(&p.root.join("ops.def"));
+        assert_eq!(run(&p, &steps), [None], "touch reruns nothing");
+        assert_eq!(mtime(&out), first);
+
+        // Another content: rerun, rewrite.
+        edit(&p.root.join("ops.def"), "add\nsub\nmul\ndiv\n");
+        assert_eq!(
+            run(&p, &steps),
+            [Some(StepReason::InputChanged("ops.def".into()))]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "ADD\nSUB\nMUL\nDIV\n"
+        );
+        let second = mtime(&out);
+
+        // Content that gives the same table: rerun, nothing written.
+        edit(&p.root.join("ops.def"), "ADD\nSUB\nMUL\nDIV\n");
+        let statuses = run_with(&p, &steps, false, true).unwrap();
+        assert_eq!(
+            statuses[0].reason,
+            Some(StepReason::InputChanged("ops.def".into()))
+        );
+        assert!(statuses[0].written.is_empty());
+        assert_eq!(mtime(&out), second);
+
+        // Another tool writing the same table: rerun, nothing written.
+        set_tool(&mut p, &format!("# v2\n{}", UPCASE), "h2");
+        assert_eq!(run(&p, &steps), [Some(StepReason::ToolChanged)]);
+        assert_eq!(mtime(&out), second);
+        assert_eq!(run(&p, &steps), [None]);
+
+        // --force, arguments, an edited and a missing output.
+        assert_eq!(
+            run_with(&p, &steps, true, true).unwrap()[0].reason,
+            Some(StepReason::Forced)
+        );
+        let mut changed = upcase();
+        changed[0].1.args.push("--unused".into());
+        assert_eq!(run(&p, &changed), [Some(StepReason::ArgsChanged)]);
+        assert_eq!(run(&p, &changed), [None]);
+        assert_eq!(run(&p, &steps), [Some(StepReason::ArgsChanged)]);
+        edit(&out, "edited\n");
+        assert_eq!(
+            run(&p, &steps),
+            [Some(StepReason::OutputEdited("calc/ops.inc".into()))]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "ADD\nSUB\nMUL\nDIV\n"
+        );
+        std::fs::remove_file(&out).unwrap();
+        assert_eq!(run(&p, &steps), [Some(StepReason::OutputsMissing)]);
+        assert!(out.is_file());
+    }
+
+    /// Acceptance 4 without a compiler: a dry run reports the step and why,
+    /// and runs, stages and writes nothing.
+    #[test]
+    fn a_dry_run_runs_nothing() {
+        let p = pkg("touch \"$CMOD_PACKAGE.ran\"; tr a-z A-Z < \"$1\" > \"$2\"");
+        let statuses = run_with(&p, &upcase(), false, false).unwrap();
+        assert_eq!(statuses[0].reason, Some(StepReason::OutputsMissing));
+        assert_eq!(
+            statuses[0].reason.as_ref().unwrap().to_string(),
+            "outputs missing"
+        );
+        assert_eq!(statuses[0].outputs, [p.gen_dir.join("calc/ops.inc")]);
+        assert!(!p.root.join("build").exists());
+        // A tool from a dry run (no hash) is never run.
+        let mut q = pkg(UPCASE);
+        q.tools.get_mut("gen").unwrap().hash = None;
+        let err = run_with(&q, &upcase(), false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has no recorded hash"), "{err}");
+        assert!(!q.gen_dir.join("calc/ops.inc").exists());
+    }
+
+    /// Acceptance 5: an undeclared output fails the build naming it, while
+    /// a file under tmp/ is fine; a missing output; a link as an output; a
+    /// non-zero exit shows stderr and keeps the previous output; a missing
+    /// depfile.
+    #[test]
+    fn a_step_that_leaves_the_wrong_files_fails_naming_them() {
+        let steps = upcase();
+        let check = |body: &str, expect: &[&str]| {
+            let p = pkg(body);
+            let err = run_with(&p, &steps, false, true).unwrap_err();
+            assert_eq!(err.exit_code(), cmod_core::error::EXIT_BUILD_FAILURE);
+            let err = err.to_string();
+            assert!(
+                err.contains("calc: [[generate]] step 1 (`calc/ops.inc`)"),
+                "{err}"
+            );
+            for part in expect {
+                assert!(err.contains(part), "{part} not in: {err}");
+            }
+            assert!(!p.gen_dir.join("calc/ops.inc").exists(), "installed: {err}");
+            assert!(
+                !p.gen_dir.join("calc/extra.inc").exists(),
+                "installed: {err}"
+            );
+        };
+        check(
+            &format!("{}; echo x > calc/extra.inc; echo y > stray.txt", UPCASE),
+            &[
+                "wrote `calc/extra.inc`, `stray.txt`",
+                "not among its outputs (`calc/ops.inc`)",
+            ],
+        );
+        check("echo nothing", &["did not write its output `calc/ops.inc`"]);
+        check(
+            "echo x > /dev/null; ln -s \"$1\" \"$2\"",
+            &["output `calc/ops.inc` is a symbolic link"],
+        );
+
+        // Scratch files under tmp/ (and TMPDIR) are not outputs.
+        let p = pkg(&format!(
+            "echo s > tmp/scratch; mkdir -p tmp/d; echo t > \"$TMPDIR/t\"; {}",
+            UPCASE
+        ));
+        assert_eq!(run(&p, &steps), [Some(StepReason::OutputsMissing)]);
+
+        // A failing run: stderr and the command shown, the previous output
+        // kept, the record not updated (so the next build runs it again).
+        let mut p = pkg(UPCASE);
+        run(&p, &steps);
+        let out = p.gen_dir.join("calc/ops.inc");
+        edit(&p.root.join("ops.def"), "div\n");
+        set_tool(
+            &mut p,
+            "echo 'mkinc: bad table' >&2; echo partial > \"$2\"; exit 3",
+            "h1",
+        );
+        let err = run_with(&p, &steps, false, true).unwrap_err().to_string();
+        assert!(err.contains("mkinc: bad table"), "{err}");
+        assert!(err.contains("failed (exit status: 3)"), "{err}");
+        assert!(
+            err.contains(&format!("{} ", p.tools["gen"].path.display())),
+            "{err}"
+        );
+        assert!(err.contains("ops.def"), "{err}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "ADD\nSUB\nMUL\n");
+        set_tool(&mut p, UPCASE, "h1");
+        assert_eq!(
+            run(&p, &steps),
+            [Some(StepReason::InputChanged("ops.def".into()))]
+        );
+
+        // depfile = true and no depfile.
+        let p = pkg(UPCASE);
+        let with_depfile = vec![(
+            0,
+            step(
+                &["{input}", "{output}", "{depfile}"],
+                &["ops.def"],
+                &["calc/ops.inc"],
+                true,
+            ),
+        )];
+        let err = run_with(&p, &with_depfile, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sets `depfile = true`, and the tool wrote no depfile"),
+            "{err}"
+        );
+        assert!(!p.gen_dir.join("calc/ops.inc").exists());
+    }
+
+    /// Acceptance 3: a `depfile = true` step reruns when a file only its
+    /// depfile names changes, under the package root or under
+    /// `{dep:<name>}`; and a moved tree keeps its record.
+    #[test]
+    fn files_a_depfile_names_are_inputs() {
+        let p = pkg(
+            "tr a-z A-Z < \"$1\" > \"$2\"; \
+             printf '%s: %s \\\\\\n  %s %s\\n' \"$2\" \"$1\" \"$4/extra.td\" \"$5/inc.td\" > \"$3\"",
+        );
+        std::fs::write(p.root.join("inc.td"), "inc\n").unwrap();
+        let steps = vec![(
+            2,
+            step(
+                &["{input}", "{output}", "{depfile}", "{dep:defs}", "{root}"],
+                &["ops.def"],
+                &["calc/ops.inc"],
+                true,
+            ),
+        )];
+        assert_eq!(run(&p, &steps), [Some(StepReason::OutputsMissing)]);
+        assert_eq!(run(&p, &steps), [None]);
+        bump(&p.top.join("defs/extra.td"));
+        assert_eq!(run(&p, &steps), [None], "touch reruns nothing");
+
+        edit(&p.top.join("defs/extra.td"), "two\n");
+        match &run(&p, &steps)[0] {
+            Some(StepReason::InputChanged(path)) => assert!(path.ends_with("extra.td"), "{path}"),
+            other => panic!("{other:?}"),
+        }
+        edit(&p.root.join("inc.td"), "inc2\n");
+        match &run(&p, &steps)[0] {
+            Some(StepReason::InputChanged(path)) => assert!(path.ends_with("inc.td"), "{path}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(run(&p, &steps), [None]);
+
+        // The record keeps paths under the roots as markers.
+        let record = std::fs::read_to_string(state_path(&p.gen_dir)).unwrap();
+        assert!(record.contains("{dep:defs}/extra.td"), "{record}");
+        assert!(record.contains("{root}/inc.td"), "{record}");
+        assert!(record.contains("\"{gen}/tmp\""), "{record}");
+        assert!(!record.contains(&p.top.display().to_string()), "{record}");
+
+        // Move the whole tree: nothing reruns.
+        let moved = TempDir::new().unwrap();
+        let to = moved.path().join("elsewhere");
+        std::fs::rename(&p.top, &to).unwrap();
+        let q = Pkg {
+            gen_dir: to.join("calc/build/debug/gen/include"),
+            root: to.join("calc"),
+            tools: BTreeMap::from([(
+                "gen".to_string(),
+                StepTool {
+                    path: to.join("tools/gen-h1"),
+                    hash: Some("h1".into()),
+                },
+            )]),
+            deps: BTreeMap::from([("defs".to_string(), to.join("defs"))]),
+            top: to.clone(),
+            _tmp: moved,
+        };
+        assert_eq!(run(&q, &steps), [None]);
+    }
+
+    /// ADR 0006 section 8: the tool sees PATH, the temporary directory, the
+    /// fixed values and the CMOD_* values, and nothing else of cmod's
+    /// environment.
+    #[test]
+    fn a_step_runs_in_a_cleared_environment() {
+        let p = pkg("env > \"$1\"");
+        let steps = vec![(0, step(&["{output}"], &[], &["env.txt"], false))];
+        run(&p, &steps);
+        let dump = std::fs::read_to_string(p.gen_dir.join("env.txt")).unwrap();
+        let names: BTreeSet<&str> = dump
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+            .collect();
+        let tmp = step_staging_dir(&p.gen_dir, 0).join("tmp");
+        let mut expected: BTreeSet<&str> = [
+            "PATH",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "LC_ALL",
+            "SOURCE_DATE_EPOCH",
+            "CMOD_HOST",
+            "CMOD_TARGET",
+            "CMOD_PROFILE",
+            "CMOD_COMPILER",
+            "CMOD_PACKAGE",
+        ]
+        .into();
+        // What the shell itself adds.
+        for shell_var in ["PWD", "SHLVL", "_", "OLDPWD"] {
+            if names.contains(shell_var) {
+                expected.insert(shell_var);
+            }
+        }
+        assert_eq!(names, expected, "{dump}");
+        for line in [
+            "LC_ALL=C".to_string(),
+            "SOURCE_DATE_EPOCH=0".to_string(),
+            "CMOD_HOST=aarch64-apple-darwin".to_string(),
+            "CMOD_TARGET=aarch64-apple-darwin".to_string(),
+            "CMOD_PROFILE=debug".to_string(),
+            "CMOD_COMPILER=clang".to_string(),
+            "CMOD_PACKAGE=calc".to_string(),
+            format!("TMPDIR={}", tmp.display()),
+        ] {
+            assert!(dump.lines().any(|l| l == line), "{line} not in {dump}");
+        }
+        assert!(
+            dump.lines()
+                .any(|l| l.starts_with("PWD=") && l.ends_with(".steps/1")),
+            "{dump}"
+        );
+    }
+
+    /// The environment is built from cmod's: PATH is inherited, a secret is
+    /// not; the Windows variables only on Windows.
+    #[test]
+    fn the_step_environment_keeps_only_what_it_lists() {
+        let parent = |name: &str| -> Option<std::ffi::OsString> {
+            match name {
+                "PATH" => Some("/bin".into()),
+                "SECRET" => Some("hunter2".into()),
+                "SystemRoot" => Some("C:\\Windows".into()),
+                _ => None,
+            }
+        };
+        let vars = step_environment(parent, false, Path::new("/s/tmp"), &env(), "calc");
+        let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "PATH",
+                "TMPDIR",
+                "TMP",
+                "TEMP",
+                "LC_ALL",
+                "SOURCE_DATE_EPOCH",
+                "CMOD_HOST",
+                "CMOD_TARGET",
+                "CMOD_PROFILE",
+                "CMOD_COMPILER",
+                "CMOD_PACKAGE"
+            ]
+        );
+        let windows = step_environment(parent, true, Path::new("/s/tmp"), &env(), "calc");
+        assert!(windows
+            .iter()
+            .any(|(k, v)| k == "SystemRoot" && v == "C:\\Windows"));
+        assert!(!windows.iter().any(|(k, _)| k == "SECRET" || k == "windir"));
+        let recorded = recorded_env(&windows);
+        assert!(!recorded.contains_key("PATH"));
+        assert_eq!(recorded["TMP"], "{gen}/tmp");
+        assert_eq!(recorded["CMOD_TARGET"], "aarch64-apple-darwin");
+        // Another target is another environment: the step reruns.
+        let mut cross = env();
+        cross.target = "x86_64-apple-darwin".into();
+        let p = pkg(UPCASE);
+        run(&p, &upcase());
+        let input = StepsInput {
+            package: "calc",
+            origin: PackageOrigin::Local,
+            root: &p.root,
+            gen_dir: &p.gen_dir,
+            steps: &upcase(),
+            tools: &p.tools,
+            deps: &p.deps,
+            env: &cross,
+            force: false,
+            jobs: 1,
+        };
+        assert_eq!(
+            run_tool_steps(&input, false).unwrap()[0].reason,
+            Some(StepReason::EnvironmentChanged)
+        );
+    }
+
+    /// Steps of one package run in parallel, each in its own staging
+    /// directory, and every failure is reported together while the steps
+    /// that succeeded are installed and recorded.
+    #[test]
+    fn steps_run_in_parallel_and_failures_are_reported_together() {
+        let p = pkg(
+            "case \"$2\" in *bad*) echo \"no $2\" >&2; exit 1;; esac; tr a-z A-Z < \"$1\" > \"$2\"",
+        );
+        let steps: Vec<(usize, ToolStep)> = ["a.inc", "b.inc", "bad1.inc", "bad2.inc"]
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (i, step(&["{input}", "{output}"], &["ops.def"], &[o], false)))
+            .collect();
+        let err = run_with(&p, &steps, false, true).unwrap_err().to_string();
+        assert!(
+            err.contains("step 3 (`bad1.inc`)") && err.contains("step 4 (`bad2.inc`)"),
+            "{err}"
+        );
+        assert!(p.gen_dir.join("a.inc").is_file() && p.gen_dir.join("b.inc").is_file());
+        let statuses = run_with(&p, &steps[..2], false, true).unwrap();
+        assert_eq!(statuses[0].reason, None);
+        assert_eq!(statuses[1].reason, None);
+    }
+
+    /// The template pass and the step pass share the record: neither
+    /// removes the other's outputs, a removed step's output is removed as
+    /// no longer generated, and ADR 0003's records still read.
+    #[test]
+    fn templates_and_steps_share_the_record() {
+        let p = pkg(UPCASE);
+        std::fs::write(p.root.join("cfg.h.in"), "#define X 1\n").unwrap();
+        let templates = vec![GenerateEntry {
+            template: "cfg.h.in".into(),
+            output: "cfg.h".into(),
+        }];
+        let vars = BTreeMap::new();
+        let templates_pass = |step_outputs: &[String]| {
+            generate_headers(
+                &GenerateInput {
+                    package: "calc",
+                    origin: PackageOrigin::Local,
+                    root: &p.root,
+                    gen_dir: &p.gen_dir,
+                    entries: &templates,
+                    vars: &vars,
+                    step_outputs,
+                },
+                true,
+            )
+            .unwrap()
+        };
+        // An ADR 0003 record reads.
+        std::fs::create_dir_all(&p.gen_dir).unwrap();
+        std::fs::write(
+            state_path(&p.gen_dir),
+            r#"{"outputs":{"cfg.h":{"template":"cfg.h.in","template_hash":"x","values":{}}}}"#,
+        )
+        .unwrap();
+        let ops = vec!["calc/ops.inc".to_string()];
+        templates_pass(&ops);
+        run(&p, &upcase());
+        assert_eq!(
+            templates_pass(&ops)
+                .iter()
+                .filter(|s| s.reason.is_some())
+                .count(),
+            0
+        );
+        assert_eq!(
+            run(&p, &upcase()),
+            [None],
+            "the template pass kept the step's record"
+        );
+        assert!(p.gen_dir.join("calc/ops.inc").is_file());
+
+        // The step is gone: its output is removed by the template pass.
+        let statuses = templates_pass(&[]);
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|s| s.reason == Some(GenerateReason::NoLongerGenerated))
+                .map(|s| s.output.as_str())
+                .collect::<Vec<_>>(),
+            ["calc/ops.inc"]
+        );
+        assert!(!p.gen_dir.join("calc/ops.inc").exists());
+        assert!(p.gen_dir.join("cfg.h").is_file());
+        let record = std::fs::read_to_string(state_path(&p.gen_dir)).unwrap();
+        assert!(record.contains("\"steps\""), "{record}");
+        let _ = run_with(&p, &[], false, true).unwrap();
+        let record = std::fs::read_to_string(state_path(&p.gen_dir)).unwrap();
+        assert!(!record.contains("\"steps\""), "{record}");
+        assert!(record.contains("cfg.h.in"), "{record}");
     }
 }

@@ -328,6 +328,7 @@ pub(crate) fn generate_package_headers(
             // anything is generated (`common::reject_tool_steps`).
             entries: &manifest.templates(),
             vars: &vars,
+            step_outputs: &[],
         },
         dry_run.is_none(),
     )?;
