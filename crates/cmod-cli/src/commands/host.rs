@@ -1348,8 +1348,26 @@ impl HostBuilds {
         // The comparisons above use canonical paths, which are verbatim
         // (`\\?\C:\...`) on Windows: compilers cannot open those, so the
         // directory the tool is built in is given in the ordinary form.
-        cmod_resolver::resolver::path_dependency_dir(checkout.as_deref(), &declarer_dir, key, path)
-            .map(|dir| Some(plain(&dir)))
+        let dir = cmod_resolver::resolver::path_dependency_dir(
+            checkout.as_deref(),
+            &declarer_dir,
+            key,
+            path,
+        )?;
+        let handed_on = plain(&dir);
+        // The ordinary form must name the directory that was checked.
+        if checkout.is_some() && canonical(&handed_on) != canonical(&dir) {
+            return Err(CmodError::SecurityViolation {
+                reason: format!(
+                    "{}: the build-dependency `{}` ({}) does not resolve to the directory \
+                     checked inside its checkout",
+                    declarer.package.name,
+                    key,
+                    path.display()
+                ),
+            });
+        }
+        Ok(Some(handed_on))
     }
 
     /// [`HostBuilds::build_tool`] for the package in `dir`.

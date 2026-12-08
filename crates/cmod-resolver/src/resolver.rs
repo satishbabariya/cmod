@@ -1569,6 +1569,16 @@ pub fn path_dependency_dir(
     if path.has_root() || path.components().any(|c| matches!(c, Component::Prefix(_))) {
         return Err(outside("is absolute"));
     }
+    // Windows drops a trailing dot or space from a name outside verbatim
+    // paths (`.. ` opens `..`), so a part that ends in one could resolve
+    // elsewhere than the form checked here. Such names are not portable
+    // anyway: refuse them everywhere.
+    if path.components().any(|c| {
+        matches!(c, Component::Normal(part)
+            if part.to_string_lossy().ends_with(['.', ' ']))
+    }) {
+        return Err(outside("has a part ending in a dot or a space"));
+    }
     let within = declarer_dir
         .strip_prefix(checkout)
         .map_err(|_| outside("is declared outside the checkout"))?;
@@ -3890,6 +3900,10 @@ mod tests {
             (&checkout, "sub/../../b", "leaves the checkout"),
             (&inner, "../../..", "leaves the checkout"),
             (&checkout, "/etc", "is absolute"),
+            // Outside verbatim paths Windows reads `.. ` as `..`.
+            (&checkout, ".. /x", "ending in a dot or a space"),
+            (&checkout, "sub/inner.", "ending in a dot or a space"),
+            (&checkout, "sub. ", "ending in a dot or a space"),
         ] {
             let err = dir(declarer, path).unwrap_err();
             assert!(
