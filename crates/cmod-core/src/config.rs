@@ -44,6 +44,12 @@ pub struct Config {
 
     /// Skip build cache lookups.
     pub no_cache: bool,
+
+    /// Set when the package is built as a host tool (ADR 0006): the
+    /// `<triple>-<compiler>` directory under `build/host/` the build writes
+    /// to ([`Config::build_dir`]), whatever the profile. `None` for a build
+    /// for the target.
+    pub host: Option<String>,
 }
 
 impl Config {
@@ -94,16 +100,28 @@ impl Config {
             enabled_features: Vec::new(),
             no_default_features: false,
             no_cache: false,
+            host: None,
         })
     }
 
-    /// Build output directory.
+    /// Build output directory: `build/<profile>`, or for a host build
+    /// (ADR 0006) `build/host/<triple>-<compiler>` (see [`Config::host`]).
     pub fn build_dir(&self) -> PathBuf {
+        if let Some(host) = &self.host {
+            return self.root.join("build").join("host").join(host);
+        }
         let profile_name = match self.profile {
             Profile::Debug => "debug",
             Profile::Release => "release",
         };
         self.root.join("build").join(profile_name)
+    }
+
+    /// The directory this build writes the package's `[[generate]]`
+    /// outputs to: `gen/include` under [`Config::build_dir`]. For a build
+    /// for the target that is [`crate::manifest::generated_include_dir`].
+    pub fn generated_include_dir(&self) -> PathBuf {
+        self.build_dir().join("gen").join("include")
     }
 
     /// Local cache directory.
@@ -277,6 +295,19 @@ version = "0.1.0"
 
         config.profile = Profile::Release;
         assert_eq!(config.build_dir(), tmp.path().join("build/release"));
+        assert_eq!(
+            config.generated_include_dir(),
+            crate::manifest::generated_include_dir(tmp.path(), Profile::Release)
+        );
+
+        // A host build (ADR 0006) writes under build/host/, whatever the
+        // profile, and so do its generated headers.
+        config.host = Some("aarch64-apple-darwin-clang".into());
+        let host = tmp.path().join("build/host/aarch64-apple-darwin-clang");
+        assert_eq!(config.build_dir(), host);
+        config.profile = Profile::Debug;
+        assert_eq!(config.build_dir(), host);
+        assert_eq!(config.generated_include_dir(), host.join("gen/include"));
     }
 
     #[test]

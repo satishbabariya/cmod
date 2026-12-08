@@ -64,6 +64,16 @@ pub trait CompilerBackend: Send + Sync {
     /// The configured target triple, if any.
     fn target(&self) -> Option<&str>;
 
+    /// The triple this compiler builds for when it is given none: the
+    /// host's, for a native toolchain (ADR 0006). Clang's
+    /// `-print-target-triple` and GCC's `-dumpmachine`, without the
+    /// configured target; for MSVC, the `Host<arch>` directory `cl.exe` is
+    /// in ([`crate::host::msvc_cl_arches`]). `None` when the compiler
+    /// cannot be asked or does not say.
+    fn default_triple(&self) -> Option<String> {
+        None
+    }
+
     /// Flags common to all compilations (compile_commands.json, diagnostics).
     fn common_flags(&self) -> Vec<String>;
 
@@ -698,6 +708,10 @@ impl CompilerBackend for ClangBackend {
         self.target.as_deref()
     }
 
+    fn default_triple(&self) -> Option<String> {
+        crate::host::first_line_of(Command::new(&self.clang_path).arg("-print-target-triple"))
+    }
+
     fn common_flags(&self) -> Vec<String> {
         ClangBackend::common_flags(self)
     }
@@ -1200,6 +1214,10 @@ impl CompilerBackend for GccBackend {
         self.config.target.as_deref()
     }
 
+    fn default_triple(&self) -> Option<String> {
+        crate::host::first_line_of(Command::new(&self.gxx_path).arg("-dumpmachine"))
+    }
+
     fn common_flags(&self) -> Vec<String> {
         self.config_flags()
     }
@@ -1643,6 +1661,11 @@ impl CompilerBackend for MsvcBackend {
 
     fn target(&self) -> Option<&str> {
         self.config.target.as_deref()
+    }
+
+    fn default_triple(&self) -> Option<String> {
+        let (host, _) = crate::host::msvc_cl_arches(&self.cl_path)?;
+        crate::host::msvc_arch_triple(&host).map(str::to_string)
     }
 
     fn common_flags(&self) -> Vec<String> {
