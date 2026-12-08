@@ -647,6 +647,7 @@ max_memory_mb = 256
             signature_policy: Some("warn".to_string()),
             oidc_issuer: None,
             certificate_identity: None,
+            build_tools: vec![],
         };
 
         // verify_plugin_signature should report unsigned
@@ -682,6 +683,7 @@ max_memory_mb = 256
             signature_policy: Some("require".to_string()),
             oidc_issuer: None,
             certificate_identity: None,
+            build_tools: vec![],
         };
 
         // verify_plugin_signature should report unsigned

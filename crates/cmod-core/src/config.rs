@@ -54,12 +54,26 @@ pub struct Config {
 
 impl Config {
     /// Load configuration from the current working directory (or a specified path).
+    ///
+    /// This is the root of whatever command runs: its `[security]
+    /// build_tools` entries are checked here, and only here, since only the
+    /// root's count (ADR 0006 section 9); a dependency's, loaded with
+    /// [`Config::load_package`], is never read.
     pub fn load(start_dir: &Path) -> Result<Self, CmodError> {
         let manifest_path =
             Manifest::find(start_dir).ok_or_else(|| CmodError::ManifestNotFound {
                 path: start_dir.join("cmod.toml").display().to_string(),
             })?;
-        Self::from_manifest_path(manifest_path)
+        let config = Self::from_manifest_path(manifest_path)?;
+        if let Some(security) = &config.manifest.security {
+            security.check_build_tools().map_err(|e| match e {
+                CmodError::InvalidManifest { reason } => CmodError::InvalidManifest {
+                    reason: format!("{}: {}", config.manifest_path.display(), reason),
+                },
+                other => other,
+            })?;
+        }
+        Ok(config)
     }
 
     /// Load the configuration of the package in `dir`, a dependency's
@@ -504,5 +518,53 @@ exclude = ["third_party/**"]
         let tmp = setup_project();
         let config = Config::load(tmp.path()).unwrap();
         assert!(config.lint_exclude().is_empty());
+    }
+
+    /// ADR 0006 section 9: the root's `[security] build_tools` entries are
+    /// checked when it is loaded, the error naming the entry; a
+    /// dependency's are never read, so a bad one does not break its
+    /// consumers.
+    #[test]
+    fn build_tools_entries_are_checked_for_the_root_only() {
+        let tmp = TempDir::new().unwrap();
+        let manifest = |entry: &str| {
+            format!(
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n\
+                 [security]\nbuild_tools = [\"{entry}\"]\n"
+            )
+        };
+        for entry in [
+            "github.com/org/repo",
+            "https://GitHub.com/org/repo.git",
+            "git@github.com:org/repo",
+            "file:///srv/repos/mkinc",
+        ] {
+            std::fs::write(tmp.path().join("cmod.toml"), manifest(entry)).unwrap();
+            let config = Config::load(tmp.path()).unwrap();
+            assert_eq!(config.manifest.security.unwrap().build_tools, [entry]);
+        }
+        for (entry, why) in [
+            ("github.com/*", "is a pattern"),
+            ("github.com/org/*", "is a pattern"),
+            (
+                "https://github.com/org/../evil/x",
+                "is not a repository URL",
+            ),
+            ("ftp://github.com/org/repo", "is not a repository URL"),
+            ("", "is empty"),
+        ] {
+            std::fs::write(tmp.path().join("cmod.toml"), manifest(entry)).unwrap();
+            let err = match Config::load(tmp.path()) {
+                Ok(_) => panic!("{entry}: loaded"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(&format!("build_tools entry '{entry}' {why}"))
+                    && err.contains("cmod.toml"),
+                "{entry}: {err}"
+            );
+            // As a dependency, loaded as a package: not read.
+            assert!(Config::load_package(tmp.path()).is_ok(), "{entry}");
+        }
     }
 }

@@ -245,6 +245,90 @@ impl Default for SecurityPolicy {
     }
 }
 
+/// Consent for fetched packages to run code at build time (ADR 0006
+/// section 9): the root manifest's `[security] build_tools`.
+///
+/// Each entry names one repository. A package is covered only when the
+/// URL it was resolved from (its lock entry's `repo`), normalised
+/// ([`normalize_repo_url`]), is exactly an entry's normalised URL: never by
+/// its name, by a prefix or by a pattern. A path sub-package is covered by
+/// the entry of the repository whose checkout holds it. The list is
+/// independent of `trusted_sources`, which says where packages may come
+/// from, not which may run code.
+///
+/// Only the root's `[security]` is ever turned into one: a dependency's
+/// list consents to nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildToolsPolicy {
+    /// Each entry as written, with its normalised URL.
+    entries: Vec<(String, String)>,
+}
+
+impl BuildToolsPolicy {
+    /// The consent the root manifest's `[security]` gives. An entry that is
+    /// not one repository URL is an error naming it
+    /// ([`Security::check_build_tools`]).
+    pub fn from_manifest(security: Option<&Security>) -> Result<Self, CmodError> {
+        let Some(security) = security else {
+            return Ok(BuildToolsPolicy::default());
+        };
+        security.check_build_tools()?;
+        let entries = security
+            .build_tools
+            .iter()
+            .map(|entry| Ok((entry.clone(), normalize_repo_url(entry)?)))
+            .collect::<Result<_, CmodError>>()?;
+        Ok(BuildToolsPolicy { entries })
+    }
+
+    /// Whether a package resolved from the repository `locked_repo` (its
+    /// lock entry's URL, or for a path sub-package that of the repository
+    /// holding it) may run code at build time. `checkout_origin` is the URL
+    /// its checkout on disk was cloned from, when it is a git checkout:
+    /// that must name the same repository, so a checkout of another
+    /// repository is never run under this one's consent. A path URL
+    /// (`path:...`) or one that does not parse is never covered.
+    pub fn covers(&self, locked_repo: &str, checkout_origin: Option<&str>) -> bool {
+        if locked_repo.starts_with("path:") {
+            return false;
+        }
+        let Ok(repo) = normalize_repo_url(locked_repo) else {
+            return false;
+        };
+        if let Some(origin) = checkout_origin {
+            if normalize_repo_url(origin).ok().as_deref() != Some(repo.as_str()) {
+                return false;
+            }
+        }
+        self.entries.iter().any(|(_, entry)| *entry == repo)
+    }
+
+    /// The entries (as written) that name none of `repos` (lock URLs):
+    /// consent given to nothing this build uses, which `cmod audit` flags.
+    pub fn unmatched<'a>(&'a self, repos: &[&str]) -> Vec<&'a str> {
+        let used: Vec<String> = repos
+            .iter()
+            .filter_map(|r| normalize_repo_url(r).ok())
+            .collect();
+        self.entries
+            .iter()
+            .filter(|(_, entry)| !used.contains(entry))
+            .map(|(written, _)| written.as_str())
+            .collect()
+    }
+
+    /// Whether there are no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// The `build_tools` entry that consents to the repository `repo` (a lock
+/// URL): its normalised URL, or `repo` itself when it does not parse.
+pub fn build_tools_entry(repo: &str) -> String {
+    normalize_repo_url(repo).unwrap_or_else(|_| repo.to_string())
+}
+
 /// Match a URL against a glob-like source pattern.
 ///
 /// Both are parsed strictly and compared as the resolver compares
@@ -413,6 +497,7 @@ mod tests {
             signature_policy: Some("require".to_string()),
             oidc_issuer: None,
             certificate_identity: None,
+            build_tools: vec![],
         };
         let policy = SecurityPolicy::from_manifest(Some(&sec));
         assert!(policy.is_active());
@@ -561,5 +646,126 @@ mod tests {
         }];
         let err = SecurityPolicy::to_error(&with_error);
         assert!(err.is_err());
+    }
+
+    fn consent(entries: &[&str]) -> BuildToolsPolicy {
+        let sec = Security {
+            signing_key: None,
+            signing_backend: None,
+            verify_checksums: None,
+            trusted_sources: vec![],
+            signature_policy: None,
+            oidc_issuer: None,
+            certificate_identity: None,
+            build_tools: entries.iter().map(|e| e.to_string()).collect(),
+        };
+        BuildToolsPolicy::from_manifest(Some(&sec)).unwrap()
+    }
+
+    /// ADR 0006 section 9: an entry covers exactly the repository it
+    /// names, whatever way either URL is written: scheme, user, the host's
+    /// case, a trailing `/` or `.git`, `git@host:path`.
+    #[test]
+    fn build_tools_match_the_normalised_url_exactly() {
+        let policy = consent(&["github.com/acme/mkinc"]);
+        for repo in [
+            "https://github.com/acme/mkinc",
+            "https://GitHub.COM/acme/mkinc.git",
+            "http://github.com/acme/mkinc/",
+            "ssh://git@github.com/acme/mkinc.git",
+            "git@github.com:acme/mkinc.git",
+            "github.com/acme/mkinc",
+        ] {
+            assert!(policy.covers(repo, None), "{repo}");
+            assert!(policy.covers(repo, Some(repo)), "{repo}");
+        }
+        // Written any other way, the entry is the same consent.
+        for entry in [
+            "https://GitHub.com/acme/mkinc.git",
+            "git@github.com:acme/mkinc",
+        ] {
+            assert!(
+                consent(&[entry]).covers("https://github.com/acme/mkinc", None),
+                "{entry}"
+            );
+        }
+        // A local repository keeps its path.
+        let local = consent(&["file:///srv/repos/mkinc"]);
+        assert!(local.covers("file:///srv/repos/mkinc.git", None));
+        assert!(local.covers("/srv/repos/mkinc", None));
+        assert!(!local.covers("file:///srv/repos/Mkinc", None));
+    }
+
+    /// No prefix, no pattern, no other repository: the path's case counts,
+    /// a repository below or beside the entry is not it, and another host
+    /// is another repository.
+    #[test]
+    fn build_tools_never_match_by_prefix_or_name() {
+        let policy = consent(&["github.com/acme/mkinc"]);
+        for repo in [
+            "https://github.com/acme/mkinc2",
+            "https://github.com/acme/mkinc/sub",
+            "https://github.com/acme",
+            "https://github.com/Acme/mkinc",
+            "https://github.com.evil.com/acme/mkinc",
+            "https://gitlab.com/acme/mkinc",
+            // Another repository whose package is also called mkinc.
+            "https://github.com/evil/mkinc",
+            "https://evil.com?@github.com/acme/mkinc",
+            "path:../mkinc",
+            "mkinc",
+        ] {
+            assert!(!policy.covers(repo, None), "{repo}");
+        }
+        assert!(!BuildToolsPolicy::default().covers("https://github.com/acme/mkinc", None));
+    }
+
+    /// A checkout cloned from another repository than the lock names is
+    /// not covered by the lock's consent.
+    #[test]
+    fn build_tools_check_the_checkout_origin_too() {
+        let policy = consent(&["github.com/acme/mkinc"]);
+        assert!(policy.covers(
+            "https://github.com/acme/mkinc",
+            Some("git@github.com:acme/mkinc.git")
+        ));
+        assert!(!policy.covers(
+            "https://github.com/acme/mkinc",
+            Some("https://github.com/evil/mkinc")
+        ));
+        assert!(!policy.covers("https://github.com/acme/mkinc", Some("not a url")));
+    }
+
+    /// Only the root's `[security]` becomes consent: no `[security]` (as a
+    /// dependency's never is) consents to nothing; a bad entry is an error
+    /// naming it; entries that match nothing are listed.
+    #[test]
+    fn build_tools_policy_from_the_manifest() {
+        assert!(BuildToolsPolicy::from_manifest(None).unwrap().is_empty());
+        let sec = |entry: &str| Security {
+            signing_key: None,
+            signing_backend: None,
+            verify_checksums: None,
+            trusted_sources: vec![],
+            signature_policy: None,
+            oidc_issuer: None,
+            certificate_identity: None,
+            build_tools: vec![entry.to_string()],
+        };
+        let err = BuildToolsPolicy::from_manifest(Some(&sec("github.com/*")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'github.com/*' is a pattern"), "{err}");
+
+        let policy = consent(&["github.com/acme/mkinc", "github.com/acme/unused"]);
+        assert_eq!(
+            policy.unmatched(&["https://github.com/acme/mkinc.git", "path:x"]),
+            ["github.com/acme/unused"]
+        );
+        assert_eq!(
+            build_tools_entry("git@GitHub.com:acme/mkinc.git"),
+            "github.com/acme/mkinc"
+        );
+        assert_eq!(build_tools_entry("file:///srv/mkinc/"), "/srv/mkinc");
     }
 }
