@@ -577,7 +577,7 @@ fn step_tools(
 /// The roots `{dep:<name>}` names in `steps` of `manifest` (the package in
 /// `root`): a path dependency or build-dependency's directory, or a git
 /// dependency's checkout as the build's walk found it.
-fn step_dep_roots(
+pub(crate) fn step_dep_roots(
     manifest: &cmod_core::manifest::Manifest,
     root: &std::path::Path,
     steps: &[(usize, ToolStep)],

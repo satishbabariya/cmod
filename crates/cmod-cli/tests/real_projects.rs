@@ -4449,6 +4449,50 @@ fn test_real_consent_compile_commands_runs_no_unlisted_step() {
     assert!(!app.join("build/host").exists());
 }
 
+/// ADR 0006 sections 9 and 10: `cmod emit-cmake` exports a fetched
+/// package's steps and tools only where the build would run them. Without
+/// the root's `build_tools` lines it fails with the build's consent error
+/// and writes nothing; with them, `calc`'s step is a custom command and
+/// `mkinc`, which `calc` does not link, an executable with its cache
+/// variable. Nothing is built.
+#[test]
+fn test_real_consent_emit_cmake_exports_only_consented_tools() {
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::Git);
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = cmod_untrusted(&app, &["emit-cmake"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("runs [[generate]] step 1 (`calc/ops.inc`)")
+            && err.contains("build_tools = ["),
+        "{err}"
+    );
+    assert!(!app.join("CMakeLists.txt").exists());
+
+    set_build_tools(
+        &app,
+        &[entry_for(&top.join("calc")), entry_for(&top.join("mkinc"))],
+    );
+    let output = cmod_untrusted(&app, &["emit-cmake"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = fs::read_to_string(app.join("CMakeLists.txt")).unwrap();
+    for line in [
+        "add_executable(mkinc)\n",
+        "set(MKINC_EXECUTABLE \"\" CACHE FILEPATH ",
+        "add_library(calc STATIC)\n",
+        "  COMMAND \"${_CMOD_MKINC_COMMAND}\" ",
+        "add_dependencies(calc cmod_steps_calc)\n",
+        "target_link_libraries(app PUBLIC calc)\n",
+    ] {
+        assert!(text.contains(line), "{line}\nnot in:\n{text}");
+    }
+    assert!(!text.contains("target_link_libraries(calc"), "{text}");
+    assert!(!app.join("build/host").exists());
+}
 /// ADR 0006 section 9: a refused change of build-time code leaves nothing
 /// to run. After a consented build, a new `calc` commit whose step has the
 /// (already built) `mkinc` write outside the project is refused by `cmod

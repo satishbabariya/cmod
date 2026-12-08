@@ -1299,7 +1299,7 @@ impl HostBuilds {
     /// `declarer_dir`): a path one's, which in a fetched package must stay
     /// inside its checkout, or a git one's checkout as the build found it,
     /// `None` when it is not on disk.
-    fn tool_dir(
+    pub(crate) fn tool_dir(
         &self,
         declarer: &Manifest,
         declarer_dir: &Path,

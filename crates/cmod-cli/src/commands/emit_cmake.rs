@@ -10,9 +10,17 @@
 //! Git dependencies get targets only as the native build admits them: named
 //! in the lockfile and checked out at the locked commit, under the same
 //! `[security] signature_policy`.
+//!
+//! `[[generate]]` tool steps (ADR 0006 section 10) become
+//! `add_custom_command`s, and the tools they run executables, with LLVM's
+//! `LLVM_TABLEGEN` pattern: a `<TOOL>_EXECUTABLE` cache variable names a
+//! tool built for the host, which a cross build needs. A fetched package's
+//! tools and steps are exported only with the root's consent, as the build
+//! runs them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cmod_build::runner;
 use cmod_core::cfg::CfgContext;
@@ -20,12 +28,13 @@ use cmod_core::config::Config;
 use cmod_core::configure::ConfigValue;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
-use cmod_core::manifest::Manifest;
+use cmod_core::manifest::{Manifest, ToolStep};
 use cmod_core::shell::Shell;
 use cmod_core::types::{BuildType, ModuleUnitKind};
 use cmod_workspace::WorkspaceManager;
 
 use super::common::{detect_include_dirs, locked_checkout_on_disk, BuildPackages, FeaturePlan};
+use super::host::HostBuilds;
 
 /// Run `cmod emit-cmake`.
 pub fn run(shell: &Shell) -> Result<(), CmodError> {
@@ -53,7 +62,7 @@ pub fn run(shell: &Shell) -> Result<(), CmodError> {
 
     let mut graph = PackageGraph::new(&config, lockfile.as_ref())?;
     for root in &roots {
-        graph.add(root, true, shell)?;
+        graph.add(root, Reach::Top, shell)?;
     }
 
     let content = graph.render(&config);
@@ -83,6 +92,47 @@ struct Package {
     deps: Vec<PathBuf>,
     /// Its `[[generate]]` headers, for CMake's `configure_file`.
     generated: Vec<GeneratedHeader>,
+    /// Its `[[generate]]` tool steps, for `add_custom_command`.
+    steps: Vec<CmakeStep>,
+    /// Whether it is a `type = "binary"` package.
+    binary: bool,
+    /// Whether a step runs it: an executable, whatever reaches it, with a
+    /// `<TOOL>_EXECUTABLE` cache variable.
+    tool: bool,
+}
+
+/// One `[[generate]]` tool step (ADR 0006) as CMake runs it.
+struct CmakeStep {
+    /// Its place among the package's `[[generate]]` entries, from 0.
+    index: usize,
+    step: ToolStep,
+    /// Its outputs, normalised, under the generated include directory.
+    outputs: Vec<String>,
+    /// The directory of the tool's package.
+    tool_dir: PathBuf,
+    /// The roots `{dep:<name>}` names.
+    deps: BTreeMap<String, PathBuf>,
+}
+
+/// How the export reaches a package.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// A package or workspace member being exported: it keeps its own
+    /// build type.
+    Top,
+    /// A `[dependencies]` edge: linked in, so a library. `host` when a
+    /// tool's host closure reaches it.
+    Dependency { host: bool },
+    /// A build-dependency a step runs (ADR 0006): an executable.
+    Tool,
+}
+
+impl Reach {
+    /// Whether the package runs at build time: a tool, or in a tool's host
+    /// closure.
+    fn on_host(self) -> bool {
+        matches!(self, Reach::Tool | Reach::Dependency { host: true })
+    }
 }
 
 /// One `[[generate]]` entry as CMake configures it: the template, the
@@ -119,32 +169,58 @@ struct PackageGraph<'a> {
     /// defaults.
     features: FeaturePlan,
     lockfile: Option<&'a Lockfile>,
+    /// The packages the build runs at build time, and the root's consent
+    /// to the fetched ones (ADR 0006 section 9): a step or tool is
+    /// exported only where the build would run it.
+    host: Arc<HostBuilds>,
     packages: Vec<Package>,
     index: HashMap<PathBuf, usize>,
     taken: HashMap<String, usize>,
 }
 
 impl<'a> PackageGraph<'a> {
+    /// The export of `root`. Its git dependencies are read only at their
+    /// locked commits, as the targets are made from them; when a fetched
+    /// package would run code at build time without the root's consent,
+    /// this fails with the build's consent error.
     fn new(root: &'a Config, lockfile: Option<&'a Lockfile>) -> Result<Self, CmodError> {
         let cfg = super::build::build_cfg_context(root, &[], false);
-        let packages = BuildPackages::on_disk(root, &cfg, lockfile)?;
+        let (vendor_dir, deps_dir) = (root.root.join("vendor"), root.deps_dir());
+        let mut checkout =
+            |pkg: &cmod_core::lockfile::LockedPackage| -> Result<Option<PathBuf>, CmodError> {
+                Ok(locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir))
+            };
+        let mut packages = BuildPackages::new(root, &cfg, lockfile, &mut checkout)?;
+        let found = super::host::find_build_time(root, &cfg, &packages, lockfile)?;
+        let policy = cmod_security::policy::BuildToolsPolicy::from_manifest(
+            root.manifest.security.as_ref(),
+        )?;
+        super::host::check_consent(&found, &policy, lockfile)?;
+        packages.add_checkouts(
+            super::host::checkouts_to_find(&found, lockfile),
+            &mut checkout,
+        )?;
+        let packages = Arc::new(packages);
+        let host = HostBuilds::new(root, &cfg, packages.clone(), lockfile)?;
+        host.check_consent()?;
         let features = FeaturePlan::new(root, &cfg, &packages)?;
         Ok(PackageGraph {
             root,
             cfg,
             features,
             lockfile,
+            host: Arc::new(host),
             packages: Vec::new(),
             index: HashMap::new(),
             taken: HashMap::new(),
         })
     }
 
-    /// Add the package in `dir` and, first, everything it depends on.
-    /// `top` marks the package or workspace member being exported, which
-    /// keeps its own build type; dependencies are linked in, so they are
-    /// libraries.
-    fn add(&mut self, dir: &Path, top: bool, shell: &Shell) -> Result<(), CmodError> {
+    /// Add the package in `dir` and, first, everything it depends on, and
+    /// the tools its steps run. `reach` says how the export reaches it: a
+    /// package being exported keeps its own build type; dependencies are
+    /// linked in, so they are libraries; tools are executables.
+    fn add(&mut self, dir: &Path, reach: Reach, shell: &Shell) -> Result<(), CmodError> {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         match self.index.get(&dir) {
             Some(&usize::MAX) => {
@@ -152,7 +228,18 @@ impl<'a> PackageGraph<'a> {
                     cycle: format!("{} (path dependencies)", dir.display()),
                 })
             }
-            Some(_) => return Ok(()),
+            Some(&slot) => {
+                if reach.on_host() {
+                    if let Ok(config) = Config::load_package(&dir) {
+                        self.host
+                            .check_may_run(&config.manifest.package.name, &dir, true)?;
+                    }
+                }
+                if reach == Reach::Tool {
+                    self.make_tool(slot)?;
+                }
+                return Ok(());
+            }
             None => {}
         }
         // Reserve the slot so a dependency cycle stops here.
@@ -166,11 +253,17 @@ impl<'a> PackageGraph<'a> {
             None
         };
 
-        // A tool step cannot be exported yet (ADR 0006): turning the tool
-        // into a library, or dropping the step, would export a tree that
-        // does not build.
+        // Code that runs at build time is exported only where the build
+        // would run it: a local package, or a fetched one the root
+        // consents to (ADR 0006 section 9).
         if let Some(ref config) = config {
-            reject_tool_steps(&config.manifest)?;
+            let name = &config.manifest.package.name;
+            if reach.on_host() {
+                self.host.check_may_run(name, &dir, true)?;
+            }
+            if config.manifest.tool_steps().next().is_some() {
+                self.host.check_may_run(name, &dir, false)?;
+            }
         }
 
         let mut deps = Vec::new();
@@ -184,11 +277,16 @@ impl<'a> PackageGraph<'a> {
                     None => self.admitted_checkout(name, shell),
                 };
                 if let Some(dep_dir) = dep_dir {
-                    self.add(&dep_dir, false, shell)?;
+                    let host = reach.on_host();
+                    self.add(&dep_dir, Reach::Dependency { host }, shell)?;
                     deps.push(dep_dir.canonicalize().unwrap_or(dep_dir));
                 }
             }
         }
+        let steps = match config.as_ref() {
+            Some(config) => self.tool_steps(config, &dir, shell)?,
+            None => Vec::new(),
+        };
 
         if let Some(config) = config
             .as_ref()
@@ -213,11 +311,75 @@ impl<'a> PackageGraph<'a> {
                 self.cfg.triple()
             ));
         }
-        let package = self.describe(&dir, config.as_ref(), top, deps)?;
+        let package = self.describe(&dir, config.as_ref(), reach, deps, steps)?;
         let slot = self.packages.len();
         self.packages.push(package);
         self.index.insert(dir, slot);
         Ok(())
+    }
+
+    /// The package in `slot`, already added, is also a tool: an executable,
+    /// which it must be able to be.
+    fn make_tool(&mut self, slot: usize) -> Result<(), CmodError> {
+        let package = &mut self.packages[slot];
+        if !package.binary {
+            return Err(not_a_binary(&package.dir));
+        }
+        if package.kind == TargetKind::Static {
+            package.kind = TargetKind::Executable;
+        }
+        package.tool = true;
+        Ok(())
+    }
+
+    /// The `[[generate]]` tool steps of the package `config` (in `dir`),
+    /// with the tools they run added to the export as executables
+    /// (ADR 0006 section 10). A git build-dependency must be checked out at
+    /// its locked commit, as the build would leave it.
+    fn tool_steps(
+        &mut self,
+        config: &Config,
+        dir: &Path,
+        shell: &Shell,
+    ) -> Result<Vec<CmakeStep>, CmodError> {
+        let manifest = &config.manifest;
+        let steps: Vec<(usize, ToolStep)> =
+            manifest.tool_steps().map(|(i, s)| (i, s.clone())).collect();
+        if steps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tools: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for (_, step) in &steps {
+            if tools.contains_key(&step.tool) {
+                continue;
+            }
+            let tool_dir = self
+                .host
+                .tool_dir(manifest, dir, &step.tool)?
+                .ok_or_else(|| {
+                    CmodError::Other(format!(
+                        "{}: the build-dependency `{}` is not checked out at the locked \
+                         commit; run `cmod build` first",
+                        manifest.package.name, step.tool
+                    ))
+                })?;
+            self.add(&tool_dir, Reach::Tool, shell)?;
+            tools.insert(
+                step.tool.clone(),
+                tool_dir.canonicalize().unwrap_or(tool_dir),
+            );
+        }
+        let deps = super::build::step_dep_roots(manifest, dir, &steps, &self.host)?;
+        Ok(steps
+            .into_iter()
+            .map(|(index, step)| CmakeStep {
+                index,
+                outputs: manifest.generate[index].normalized_outputs(),
+                tool_dir: tools[&step.tool].clone(),
+                step,
+                deps: deps.clone(),
+            })
+            .collect())
     }
 
     /// The checkout of git dependency `name`, as the native build admits
@@ -253,8 +415,9 @@ impl<'a> PackageGraph<'a> {
         &mut self,
         dir: &Path,
         config: Option<&Config>,
-        top: bool,
+        reach: Reach,
         deps: Vec<PathBuf>,
+        steps: Vec<CmakeStep>,
     ) -> Result<Package, CmodError> {
         let name = config
             .map(|c| c.manifest.package.name.clone())
@@ -264,8 +427,12 @@ impl<'a> PackageGraph<'a> {
                     .unwrap_or_else(|| "dep".to_string())
             });
         let target = self.unique_target(&name);
+        let tool = reach == Reach::Tool;
 
         let Some(config) = config else {
+            if tool {
+                return Err(not_a_binary(dir));
+            }
             let include_dirs = ["include", "inc"]
                 .iter()
                 .map(|d| dir.join(d))
@@ -282,6 +449,9 @@ impl<'a> PackageGraph<'a> {
                 extra_flags: Vec::new(),
                 deps,
                 generated: Vec::new(),
+                steps,
+                binary: false,
+                tool: false,
             });
         };
 
@@ -315,12 +485,16 @@ impl<'a> PackageGraph<'a> {
             super::common::package_assembly(&config.root, &config.manifest, &build, &compiler)?;
 
         let build_type = build.build_type.unwrap_or_default();
+        let binary = build_type == BuildType::Binary;
+        if tool && !binary {
+            return Err(not_a_binary(dir));
+        }
         let kind = if module_units.is_empty() && sources.is_empty() && assembly.is_empty() {
             TargetKind::Interface
         } else {
             match build_type {
                 BuildType::SharedLib => TargetKind::Shared,
-                BuildType::Binary if top => TargetKind::Executable,
+                BuildType::Binary if reach == Reach::Top || tool => TargetKind::Executable,
                 _ => TargetKind::Static,
             }
         };
@@ -336,6 +510,9 @@ impl<'a> PackageGraph<'a> {
             extra_flags: build.extra_flags.clone(),
             deps,
             generated: generated_headers(config, &cfg)?,
+            steps,
+            binary,
+            tool,
         })
     }
 
@@ -425,6 +602,23 @@ impl<'a> PackageGraph<'a> {
             .iter()
             .map(|p| (p.dir.as_path(), p.target.as_str()))
             .collect();
+        // Each tool's cache variable, `<STEM>_EXECUTABLE`, by its directory.
+        let mut stems: BTreeMap<&Path, String> = BTreeMap::new();
+        let mut taken = BTreeSet::new();
+        for p in self.packages.iter().filter(|p| p.tool) {
+            let base = cmake_variable_stem(&p.target);
+            let mut stem = base.clone();
+            let mut n = 1;
+            while !taken.insert(stem.clone()) {
+                n += 1;
+                stem = format!("{}_{}", base, n);
+            }
+            stems.insert(p.dir.as_path(), stem);
+        }
+        let targets = Targets {
+            names: targets,
+            stems,
+        };
         for package in &self.packages {
             out.push('\n');
             self.render_package(&mut out, package, &targets);
@@ -432,7 +626,7 @@ impl<'a> PackageGraph<'a> {
         out
     }
 
-    fn render_package(&self, out: &mut String, p: &Package, targets: &BTreeMap<&Path, &str>) {
+    fn render_package(&self, out: &mut String, p: &Package, targets: &Targets<'_>) {
         let rel = |path: &Path| cmake_path(path, &self.root.root);
         out.push_str(&format!("# {}\n", comment_text(&rel(&p.dir))));
         let (decl, visibility) = match p.kind {
@@ -470,6 +664,10 @@ impl<'a> PackageGraph<'a> {
             }
             out.push_str("endblock()\n");
         }
+        // Tool steps: custom commands into the same directory.
+        if !p.steps.is_empty() {
+            self.render_steps(out, p, &gen_dir, targets);
+        }
 
         if !p.module_units.is_empty() || !p.sources.is_empty() || !p.assembly.is_empty() {
             out.push_str(&format!("target_sources({}\n", p.target));
@@ -493,7 +691,7 @@ impl<'a> PackageGraph<'a> {
         }
 
         // The generated headers' directory first, as in `cmod build`.
-        let dirs: Vec<String> = (!p.generated.is_empty())
+        let dirs: Vec<String> = (!p.generated.is_empty() || !p.steps.is_empty())
             .then(|| format!("\"{}\"", gen_dir))
             .into_iter()
             .chain(p.include_dirs.iter().map(|d| rel(d)))
@@ -527,10 +725,12 @@ impl<'a> PackageGraph<'a> {
                     .join(" ")
             ));
         }
+        // A tool is run, never linked.
         let deps: Vec<&str> = p
             .deps
             .iter()
-            .filter_map(|d| targets.get(d.as_path()).copied())
+            .filter(|d| !targets.stems.contains_key(d.as_path()))
+            .filter_map(|d| targets.names.get(d.as_path()).copied())
             .collect();
         if !deps.is_empty() {
             let link = if p.kind == TargetKind::Interface {
@@ -545,7 +745,222 @@ impl<'a> PackageGraph<'a> {
                 deps.join(" ")
             ));
         }
+        if let Some(stem) = targets.stems.get(p.dir.as_path()) {
+            render_tool(out, &p.target, stem);
+        }
     }
+
+    /// The `add_custom_command` of each tool step of `p`, whose generated
+    /// include directory is `gen_dir`, and a target that makes `p` (and so
+    /// whatever links it) build after the outputs exist (ADR 0006 section
+    /// 10). A step runs its tool with no shell (`VERBATIM`), every path
+    /// absolute, as `cmod build` runs it: `{root}` and inputs under the
+    /// source tree are `${CMAKE_CURRENT_SOURCE_DIR}`-relative, outputs and
+    /// `{gen}` are in the generated include directory, and a
+    /// `depfile = true` step's `{depfile}` is CMake's `DEPFILE`.
+    fn render_steps(&self, out: &mut String, p: &Package, gen_dir: &str, targets: &Targets<'_>) {
+        let quoted = |text: &str| format!("\"{}\"", text);
+        let steps_dir = format!("${{CMAKE_CURRENT_BINARY_DIR}}/cmod-gen/{}/steps", p.target);
+        let mut all_outputs = Vec::new();
+        for s in &p.steps {
+            let stem = targets
+                .stems
+                .get(s.tool_dir.as_path())
+                .map(String::as_str)
+                .unwrap_or_default();
+            let outputs: Vec<String> = s
+                .outputs
+                .iter()
+                .map(|o| format!("{}/{}", gen_dir, cmake_escape(o)))
+                .collect();
+            let inputs: Vec<String> = s
+                .step
+                .inputs
+                .iter()
+                .map(|i| self.cmake_abs(&step_input(i, &p.dir, &s.deps)))
+                .collect();
+            let depfile = format!("{}/{}.d", steps_dir, s.index + 1);
+            let mut dirs = BTreeSet::new();
+            for o in &s.outputs {
+                let parent = o.rsplit_once('/').map(|(d, _)| d);
+                dirs.insert(match parent {
+                    Some(d) => format!("{}/{}", gen_dir, cmake_escape(d)),
+                    None => gen_dir.to_string(),
+                });
+            }
+            if s.step.depfile {
+                dirs.insert(steps_dir.clone());
+            }
+            let mut args = Vec::new();
+            for arg in &s.step.args {
+                match arg.as_str() {
+                    "{inputs}" => args.extend(inputs.iter().map(|i| quoted(i))),
+                    "{outputs}" => args.extend(outputs.iter().map(|o| quoted(o))),
+                    _ => {
+                        // The literal text escaped; each placeholder a CMake
+                        // path, whose variable references stay live.
+                        let expanded =
+                            cmod_core::manifest::expand_placeholders(&cmake_escape(arg), |name| {
+                                Ok(match name {
+                                    "input" => inputs.first().cloned().unwrap_or_default(),
+                                    "output" => outputs.first().cloned().unwrap_or_default(),
+                                    "depfile" => depfile.clone(),
+                                    "root" => self.cmake_abs(&p.dir),
+                                    "gen" => gen_dir.to_string(),
+                                    other => {
+                                        match other.strip_prefix("dep:").and_then(|d| s.deps.get(d))
+                                        {
+                                            Some(dir) => self.cmake_abs(dir),
+                                            None => format!("{{{}}}", other),
+                                        }
+                                    }
+                                })
+                            })
+                            .unwrap_or_else(|_| cmake_escape(arg));
+                        args.push(quoted(&expanded));
+                    }
+                }
+            }
+
+            out.push_str("add_custom_command(\n");
+            out.push_str(&format!(
+                "  OUTPUT {}\n",
+                outputs
+                    .iter()
+                    .map(|o| quoted(o))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+            out.push_str(&format!(
+                "  COMMAND \"${{CMAKE_COMMAND}}\" -E make_directory {}\n",
+                dirs.iter().map(|d| quoted(d)).collect::<Vec<_>>().join(" ")
+            ));
+            let mut command = vec![format!("\"${{_CMOD_{}_COMMAND}}\"", stem)];
+            command.extend(args);
+            out.push_str(&format!("  COMMAND {}\n", command.join(" ")));
+            let mut depends: Vec<String> = inputs.iter().map(|i| quoted(i)).collect();
+            depends.push(format!("\"${{_CMOD_{}_DEPENDS}}\"", stem));
+            out.push_str(&format!("  DEPENDS {}\n", depends.join(" ")));
+            if s.step.depfile {
+                out.push_str(&format!("  DEPFILE {}\n", quoted(&depfile)));
+            }
+            out.push_str(&format!(
+                "  COMMENT \"{}\"\n",
+                cmake_escape(&format!(
+                    "{}: {} with {}",
+                    p.target,
+                    s.step.label(s.index),
+                    s.step.tool
+                ))
+            ));
+            out.push_str("  VERBATIM)\n");
+            all_outputs.extend(outputs);
+        }
+        let steps_target = format!("cmod_steps_{}", p.target);
+        out.push_str(&format!(
+            "add_custom_target({} DEPENDS {})\n",
+            steps_target,
+            all_outputs
+                .iter()
+                .map(|o| quoted(o))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+        out.push_str(&format!(
+            "add_dependencies({} {})\n",
+            p.target, steps_target
+        ));
+    }
+
+    /// `path` for the inside of a CMake quoted argument, absolute: under
+    /// the exported root, `${CMAKE_CURRENT_SOURCE_DIR}`-relative, so the
+    /// tree can move; elsewhere as it is, with forward slashes.
+    fn cmake_abs(&self, path: &Path) -> String {
+        let root = self
+            .root
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.root.clone());
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let slashes = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        match path.strip_prefix(&root) {
+            Ok(rest) if rest.as_os_str().is_empty() => "${CMAKE_CURRENT_SOURCE_DIR}".to_string(),
+            Ok(rest) => format!(
+                "${{CMAKE_CURRENT_SOURCE_DIR}}/{}",
+                cmake_escape(&slashes(rest))
+            ),
+            Err(_) => cmake_escape(&slashes(&path)),
+        }
+    }
+}
+
+/// The target names of an export, by package directory, and the
+/// `<STEM>_EXECUTABLE` stem of each tool.
+struct Targets<'p> {
+    names: BTreeMap<&'p Path, &'p str>,
+    stems: BTreeMap<&'p Path, String>,
+}
+
+/// The file the declared input `input` of a step of the package in `root`
+/// names: relative to `root`, or under `{dep:<name>}`.
+fn step_input(input: &str, root: &Path, deps: &BTreeMap<String, PathBuf>) -> PathBuf {
+    match input
+        .strip_prefix("{dep:")
+        .and_then(|r| r.split_once('}'))
+        .and_then(|(name, rel)| Some((deps.get(name)?, rel)))
+    {
+        Some((dir, rel)) => dir.join(rel.trim_start_matches('/')),
+        None => root.join(input),
+    }
+}
+
+/// The stem of a tool target's cache variable: upper-cased, each
+/// character that cannot be in an identifier `_` (`mkinc` is
+/// `MKINC_EXECUTABLE`, `llvm-tblgen` is `LLVM_TBLGEN_EXECUTABLE`).
+fn cmake_variable_stem(target: &str) -> String {
+    target
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// LLVM's `LLVM_TABLEGEN` pattern for the tool `target` (ADR 0006 section
+/// 10): the cache variable `<stem>_EXECUTABLE` names a tool built for the
+/// host. When it is set, steps run it and the tool's own target is left
+/// out of `all`; when it is empty in a cross build, configuring fails
+/// naming it; otherwise steps run the target's executable and depend on it.
+fn render_tool(out: &mut String, target: &str, stem: &str) {
+    let var = format!("{}_EXECUTABLE", stem);
+    let (command, depends) = (
+        format!("_CMOD_{}_COMMAND", stem),
+        format!("_CMOD_{}_DEPENDS", stem),
+    );
+    let name = cmake_escape(target);
+    out.push_str(&format!(
+        "set({var} \"\" CACHE FILEPATH \"{name} built for the host, for the [[generate]] steps \
+         that run it; empty builds the {name} target\")\n"
+    ));
+    out.push_str(&format!("if({var})\n"));
+    out.push_str(&format!("  set({command} \"${{{var}}}\")\n"));
+    out.push_str(&format!("  set({depends} \"${{{var}}}\")\n"));
+    out.push_str(&format!(
+        "  set_target_properties({target} PROPERTIES EXCLUDE_FROM_ALL ON)\n"
+    ));
+    out.push_str("elseif(CMAKE_CROSSCOMPILING)\n");
+    out.push_str(&format!(
+        "  message(FATAL_ERROR \"{name} runs at build time, and this build is \
+         cross-compiling: set {var} to a {name} built for the host\")\n"
+    ));
+    out.push_str("else()\n");
+    out.push_str(&format!("  set({command} \"$<TARGET_FILE:{target}>\")\n"));
+    out.push_str(&format!("  set({depends} {target})\n"));
+    out.push_str("endif()\n");
 }
 
 /// The languages the exported packages need besides C++.
@@ -725,19 +1140,15 @@ fn cmake_version(version: &str) -> String {
     }
 }
 
-/// The error for the first `[[generate]]` step of `manifest` that runs a
-/// tool, if it has one: `cmod build` runs them (ADR 0006), and this version
-/// cannot export them to CMake yet.
-fn reject_tool_steps(manifest: &cmod_core::manifest::Manifest) -> Result<(), CmodError> {
-    match manifest.tool_steps().next() {
-        None => Ok(()),
-        Some((index, step)) => Err(CmodError::Other(format!(
-            "{}: {} runs the tool `{}`: `cmod emit-cmake` cannot export [[generate]] steps \
-             with `tool` yet (ADR 0006); `cmod build` runs them",
-            manifest.package.name,
-            step.label(index),
-            step.tool
-        ))),
+/// The error for a build-dependency in `dir` that a step runs and that is
+/// not a `type = "binary"` package, as `cmod build` says it.
+fn not_a_binary(dir: &Path) -> CmodError {
+    CmodError::BuildFailed {
+        reason: format!(
+            "{}: a [[generate]] step runs this package as a tool, and only a `type = \
+             \"binary\"` package can be a tool (ADR 0006)",
+            dir.join("cmod.toml").display()
+        ),
     }
 }
 
@@ -778,7 +1189,7 @@ mod tests {
         let config = Config::load(&tmp.path().join("a")).unwrap();
         let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
         let mut graph = PackageGraph::new(&config, None).unwrap();
-        let result = graph.add(&tmp.path().join("a"), true, &shell);
+        let result = graph.add(&tmp.path().join("a"), Reach::Top, &shell);
         assert!(
             matches!(result, Err(CmodError::CircularDependency { .. })),
             "{:?}",
@@ -796,7 +1207,7 @@ mod tests {
         let config = Config::load(&root).unwrap();
         let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
         let mut graph = PackageGraph::new(&config, None).unwrap();
-        graph.add(&root, true, &shell).unwrap();
+        graph.add(&root, Reach::Top, &shell).unwrap();
         assert_eq!(graph.packages.len(), 1);
         assert!(!graph.render(&config).contains("add_library(y"));
     }
@@ -828,7 +1239,7 @@ mod tests {
         let config = Config::load(&root).unwrap();
         let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
         let mut graph = PackageGraph::new(&config, None).unwrap();
-        graph.add(&root, true, &shell).unwrap();
+        graph.add(&root, Reach::Top, &shell).unwrap();
         let text = graph.render(&config);
         let expected = concat!(
             "block(SCOPE_FOR VARIABLES)\n",
@@ -867,7 +1278,10 @@ mod tests {
         let config = Config::load(&root).unwrap();
         let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
         let mut graph = PackageGraph::new(&config, None).unwrap();
-        let err = graph.add(&root, true, &shell).unwrap_err().to_string();
+        let err = graph
+            .add(&root, Reach::Top, &shell)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("abi: cannot generate `t.h`")
                 && err.contains("template uses undefined variable: MISSING"),
@@ -891,7 +1305,7 @@ mod tests {
         let config = Config::load(&root).unwrap();
         let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
         let mut graph = PackageGraph::new(&config, None).unwrap();
-        graph.add(&root, true, &shell).unwrap();
+        graph.add(&root, Reach::Top, &shell).unwrap();
         graph.render(&config)
     }
 
@@ -959,5 +1373,217 @@ mod tests {
         assert_eq!(cmake_quote("-Wall"), "-Wall");
         assert_eq!(cmake_quote("-DNAME=a b"), "\"-DNAME=a b\"");
         assert_eq!(cmake_quote("$x"), "\"\\$x\"");
+    }
+
+    // --- ADR 0006: tool steps ---
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// The export of the package in `root`.
+    fn export(root: &Path) -> Result<String, CmodError> {
+        let config = Config::load(root).unwrap();
+        let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
+        let mut graph = PackageGraph::new(&config, None)?;
+        graph.add(root, Reach::Top, &shell)?;
+        Ok(graph.render(&config))
+    }
+
+    /// ADR 0006 section 10 and acceptance 8: the export of `calc` (the
+    /// fixture), whole. `mkinc`, which calc does not link, is an
+    /// executable with LLVM's `LLVM_TABLEGEN` pattern; the step is a
+    /// custom command into calc's generated include directory, which calc
+    /// gets, and calc builds after it.
+    #[test]
+    fn test_tool_step_export_of_calc() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators");
+        copy_dir(&fixtures.join("mkinc"), &tmp.path().join("mkinc"));
+        copy_dir(&fixtures.join("calc"), &tmp.path().join("calc"));
+        let mkinc = tmp.path().join("mkinc").canonicalize().unwrap();
+        let text = export(&tmp.path().join("calc"))
+            .unwrap()
+            .replace(&mkinc.to_string_lossy().replace('\\', "/"), "<MKINC>");
+        let expected = concat!(
+            "# Generated by cmod emit-cmake: do not edit manually.\n",
+            "# Needs CMake 3.28+ and a generator that supports C++20 modules (Ninja).\n",
+            "cmake_minimum_required(VERSION 3.28)\n",
+            "project(calc VERSION 0.1.0 LANGUAGES CXX)\n",
+            "\n",
+            "set(CMAKE_CXX_STANDARD 20)\n",
+            "set(CMAKE_CXX_STANDARD_REQUIRED ON)\n",
+            "\n",
+            "# Full BMIs, as `cmod build` makes.\n",
+            "if(CMAKE_CXX_COMPILER_ID MATCHES \"Clang\")\n",
+            "  include(CheckCXXCompilerFlag)\n",
+            "  check_cxx_compiler_flag(-fno-modules-reduced-bmi CMOD_FULL_BMI)\n",
+            "  if(CMOD_FULL_BMI)\n",
+            "    add_compile_options(-fno-modules-reduced-bmi)\n",
+            "  endif()\n",
+            "endif()\n",
+            "\n",
+            "# <MKINC>\n",
+            "add_executable(mkinc)\n",
+            "target_sources(mkinc\n",
+            "  PRIVATE\n",
+            "    <MKINC>/src/main.cpp\n",
+            ")\n",
+            "set(MKINC_EXECUTABLE \"\" CACHE FILEPATH \"mkinc built for the host, for the ",
+            "[[generate]] steps that run it; empty builds the mkinc target\")\n",
+            "if(MKINC_EXECUTABLE)\n",
+            "  set(_CMOD_MKINC_COMMAND \"${MKINC_EXECUTABLE}\")\n",
+            "  set(_CMOD_MKINC_DEPENDS \"${MKINC_EXECUTABLE}\")\n",
+            "  set_target_properties(mkinc PROPERTIES EXCLUDE_FROM_ALL ON)\n",
+            "elseif(CMAKE_CROSSCOMPILING)\n",
+            "  message(FATAL_ERROR \"mkinc runs at build time, and this build is ",
+            "cross-compiling: set MKINC_EXECUTABLE to a mkinc built for the host\")\n",
+            "else()\n",
+            "  set(_CMOD_MKINC_COMMAND \"$<TARGET_FILE:mkinc>\")\n",
+            "  set(_CMOD_MKINC_DEPENDS mkinc)\n",
+            "endif()\n",
+            "\n",
+            "# .\n",
+            "add_executable(calc)\n",
+            "add_custom_command(\n",
+            "  OUTPUT \"${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/calc/include/calc/ops.inc\"\n",
+            "  COMMAND \"${CMAKE_COMMAND}\" -E make_directory ",
+            "\"${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/calc/include/calc\"\n",
+            "  COMMAND \"${_CMOD_MKINC_COMMAND}\" \"${CMAKE_CURRENT_SOURCE_DIR}/ops.def\" ",
+            "\"${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/calc/include/calc/ops.inc\"\n",
+            "  DEPENDS \"${CMAKE_CURRENT_SOURCE_DIR}/ops.def\" \"${_CMOD_MKINC_DEPENDS}\"\n",
+            "  COMMENT \"calc: [[generate]] step 1 (`calc/ops.inc`) with mkinc\"\n",
+            "  VERBATIM)\n",
+            "add_custom_target(cmod_steps_calc DEPENDS ",
+            "\"${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/calc/include/calc/ops.inc\")\n",
+            "add_dependencies(calc cmod_steps_calc)\n",
+            "target_sources(calc\n",
+            "  PRIVATE\n",
+            "    src/main.cpp\n",
+            ")\n",
+            "target_include_directories(calc PRIVATE ",
+            "\"${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/calc/include\")\n",
+        );
+        assert_eq!(text, expected);
+    }
+
+    /// Every placeholder becomes a CMake path: `{root}` and inputs under
+    /// the source tree `${CMAKE_CURRENT_SOURCE_DIR}`-relative, `{dep:..}`
+    /// likewise, outputs and `{gen}` in the generated include directory,
+    /// `{depfile}` CMake's `DEPFILE`; `{inputs}` is one argument per
+    /// input, literal text is escaped and `{{`/`}}` are braces. A tool
+    /// named `llvm-tblgen` has `LLVM_TBLGEN_EXECUTABLE`, and a tool used by
+    /// two steps is one target.
+    #[test]
+    fn test_tool_step_placeholders_become_cmake_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("ir");
+        let td = root.join("third_party/td");
+        let tool = root.join("tools/tblgen");
+        std::fs::create_dir_all(root.join("include")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(td.join("include")).unwrap();
+        std::fs::create_dir_all(tool.join("src")).unwrap();
+        std::fs::write(root.join("include/a.td"), "").unwrap();
+        std::fs::write(td.join("x.td"), "").unwrap();
+        std::fs::write(root.join("src/ir.cpp"), "int ir() { return 0; }\n").unwrap();
+        std::fs::write(tool.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        std::fs::write(
+            tool.join("cmod.toml"),
+            "[package]\nname = \"llvm-tblgen\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"binary\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("cmod.toml"),
+            concat!(
+                "[package]\nname = \"ir\"\nversion = \"0.1.0\"\n\n",
+                "[build]\ntype = \"static-lib\"\n\n",
+                "[dependencies]\ntd = { path = \"third_party/td\" }\n\n",
+                "[build-dependencies]\nllvm-tblgen = { path = \"tools/tblgen\" }\n\n",
+                "[[generate]]\ntool = \"llvm-tblgen\"\n",
+                "args = [\"-I\", \"{root}/include\", \"-I{dep:td}/include\", \"{inputs}\", ",
+                "\"-o\", \"{output}\", \"-d\", \"{depfile}\", \"--gen={gen}\", \"{{lit}}\", ",
+                "\"a b$c\"]\n",
+                "inputs = [\"include/a.td\", \"{dep:td}/x.td\"]\n",
+                "outputs = [\"llvm/IR/a.inc\"]\ndepfile = true\n\n",
+                "[[generate]]\ntool = \"llvm-tblgen\"\nargs = [\"{outputs}\"]\n",
+                "outputs = [\"b.inc\", \"c.inc\"]\n",
+            ),
+        )
+        .unwrap();
+        let text = export(&root).unwrap();
+        let (src, gen) = (
+            "${CMAKE_CURRENT_SOURCE_DIR}",
+            "${CMAKE_CURRENT_BINARY_DIR}/cmod-gen/ir",
+        );
+        for line in [
+            "add_executable(llvm-tblgen)\n".to_string(),
+            "set(LLVM_TBLGEN_EXECUTABLE \"\" CACHE FILEPATH ".to_string(),
+            "  set(_CMOD_LLVM_TBLGEN_COMMAND \"$<TARGET_FILE:llvm-tblgen>\")\n".to_string(),
+            format!(
+                "  COMMAND \"${{CMAKE_COMMAND}}\" -E make_directory \
+                 \"{gen}/include/llvm/IR\" \"{gen}/steps\"\n"
+            ),
+            format!(
+                "  COMMAND \"${{_CMOD_LLVM_TBLGEN_COMMAND}}\" \"-I\" \"{src}/include\" \
+                 \"-I{src}/third_party/td/include\" \"{src}/include/a.td\" \
+                 \"{src}/third_party/td/x.td\" \"-o\" \"{gen}/include/llvm/IR/a.inc\" \
+                 \"-d\" \"{gen}/steps/1.d\" \"--gen={gen}/include\" \"{{lit}}\" \"a b\\$c\"\n"
+            ),
+            format!(
+                "  DEPENDS \"{src}/include/a.td\" \"{src}/third_party/td/x.td\" \
+                 \"${{_CMOD_LLVM_TBLGEN_DEPENDS}}\"\n"
+            ),
+            format!("  DEPFILE \"{gen}/steps/1.d\"\n"),
+            format!(
+                "  OUTPUT \"{gen}/include/b.inc\" \"{gen}/include/c.inc\"\n  COMMAND \
+                 \"${{CMAKE_COMMAND}}\" -E make_directory \"{gen}/include\"\n  COMMAND \
+                 \"${{_CMOD_LLVM_TBLGEN_COMMAND}}\" \"{gen}/include/b.inc\" \
+                 \"{gen}/include/c.inc\"\n  DEPENDS \"${{_CMOD_LLVM_TBLGEN_DEPENDS}}\"\n"
+            ),
+            format!(
+                "add_custom_target(cmod_steps_ir DEPENDS \"{gen}/include/llvm/IR/a.inc\" \
+                 \"{gen}/include/b.inc\" \"{gen}/include/c.inc\")\n"
+            ),
+            "add_dependencies(ir cmod_steps_ir)\n".to_string(),
+            format!("target_include_directories(ir PUBLIC \"{gen}/include\" include)\n"),
+        ] {
+            assert!(text.contains(&line), "{line}\n---\n{text}");
+        }
+        assert_eq!(text.matches("add_executable(llvm-tblgen)").count(), 1);
+        assert!(!text.contains("target_link_libraries(ir PUBLIC td llvm-tblgen"));
+    }
+
+    /// A step's tool must be a binary, as `cmod build` says.
+    #[test]
+    fn test_a_tool_that_is_not_a_binary_is_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_package(&tmp.path().join("mkinc"), "mkinc", "");
+        let calc = tmp.path().join("calc");
+        write_package(&calc, "calc", "");
+        let manifest = std::fs::read_to_string(calc.join("cmod.toml")).unwrap();
+        std::fs::write(
+            calc.join("cmod.toml"),
+            format!(
+                "{manifest}\n[build-dependencies]\nmkinc = {{ path = \"../mkinc\" }}\n\n\
+                 [[generate]]\ntool = \"mkinc\"\nargs = [\"{{output}}\"]\noutputs = [\"t.h\"]\n"
+            ),
+        )
+        .unwrap();
+        let err = export(&calc).unwrap_err().to_string();
+        assert!(
+            err.contains("only a `type = \"binary\"` package can be a tool"),
+            "{err}"
+        );
     }
 }
