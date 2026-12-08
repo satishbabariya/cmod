@@ -34,8 +34,10 @@ local_utils = { path = "./utils", version = "0.1.0" }
 [dev-dependencies]
 github.com/catchorg/Catch2 = "^3.4"
 
+# Host tools that [[generate]] steps run (ADR 0006): [dependencies]
+# syntax, each a `type = "binary"` package. See "Build Dependencies".
 [build-dependencies]
-github.com/llvm/llvm-tblgen = "17.0"
+llvm-tblgen = { git = "https://github.com/cmod-ecosystem/llvm-project", version = "^19.1" }
 
 # === Features ===
 [features]
@@ -113,6 +115,16 @@ MYLIB_ENABLE_ASSERTIONS = true
 [[generate]]
 template = "include/mylib/config.h.in"  # Relative to the package root
 output = "mylib/config.h"               # Relative to the generated include directory
+
+# Or a step that runs a [build-dependencies] tool (ADR 0006); see
+# "Tool steps". Parsed and locked by this version, not run yet.
+[[generate]]
+tool = "llvm-tblgen"
+args = ["-gen-intrinsic-enums", "-I", "{root}/include/llvm/IR", "-I", "{root}/include",
+        "{input}", "-o", "{output}", "-d", "{depfile}"]
+inputs = ["include/llvm/IR/Intrinsics.td"]
+outputs = ["llvm/IR/IntrinsicEnums.inc"]
+depfile = true
 
 # === Testing Configuration ===
 [test]
@@ -202,6 +214,7 @@ profiler = "perf"                   # Profiling plugin
 
 ### Common Optional Sections
 - `[dependencies]`: External dependencies (RFC-0006)
+- `[build-dependencies]`: Host tools for `[[generate]]` steps (ADR 0006)
 - `[toolchain]`: Compiler and build settings (RFC-0001, RFC-0008)
 - `[build]`: Build configuration (RFC-0004, RFC-0007)
 - `[compat]`: Compatibility constraints (RFC-0006)
@@ -548,6 +561,112 @@ missing variable is an error there too. When the package has
 `[target.*.configure]` blocks, it warns that the values are those of the
 export's context.
 
+## Build Dependencies: `[build-dependencies]`
+
+`[build-dependencies]` declares the host tools a package's `[[generate]]`
+steps run (ADR 0006, sections 1 and 6). An entry has exactly the syntax of
+a `[dependencies]` entry (`git` with `version`, `rev`, `tag` or `branch`,
+or `path`) and the same name rules.
+
+```toml
+[build-dependencies]
+mkinc = { path = "../mkinc" }
+llvm-tblgen = { git = "https://github.com/cmod-ecosystem/llvm-project", version = "^19.1" }
+```
+
+- **A tool, not a library.** It gives one executable to the declaring
+  package's steps, and nothing else: no include directories, BMIs, objects
+  or features, and it is never linked into the package.
+- **Binary.** It must resolve to a `type = "binary"` package; anything else
+  is an error naming the entry and its declarer, when the graph is
+  resolved.
+- **No shared libraries in a tool's host closure** (the tool, its
+  `[dependencies]` transitively and its own build-dependencies' closures):
+  tools link statically. An error names the package and how the tool
+  reaches it.
+- **No cycles over either kind of edge.** A package that needs itself as a
+  tool, directly or through the tool's dependencies, is an error naming the
+  cycle (`calc -[build]-> mkinc -> calc`). Cycles of `[dependencies]` alone
+  are unchanged.
+- **One name, one package**, across both kinds of edge. A name may be in
+  both `[dependencies]` (or a `[target.*.dependencies]` block) and
+  `[build-dependencies]` of one manifest only if both name the same
+  repository or path (a load error otherwise). Across the graph, every
+  declaration of a name must accept the commit the first one chose: a
+  normal dependency whose constraint does not accept the version a
+  build-dependency already chose fails resolution, naming both declarers.
+- **Not optional.** `optional = true` is an error: no feature selects a
+  tool. There is no `[target.*.build-dependencies]`.
+- **Locked.** `cmod resolve` locks build-dependencies transitively with
+  the rest of the graph, under the same rules and the same trust checks. A
+  package's lock entry lists them in `build_deps`, apart from `deps`:
+
+  ```toml
+  [[package]]
+  name = "calc"
+  # ...
+  deps = []
+  build_deps = ["mkinc"]
+  ```
+
+  `build_deps` is written, and enters the lock's integrity hash, only when
+  it is not empty, so a lock without build-dependencies is unchanged.
+  `--locked` fails with "lockfile is outdated" when a declared
+  build-dependency is not locked or a package's `build_deps` differs from
+  its manifest.
+- **Not built for the target.** A package only build edges reach is never
+  compiled for the build's target or linked into it; one also used as a
+  normal dependency is. `cmod sbom` gives such a package the CycloneDX
+  scope `excluded`, `cmod deps --tree` marks build edges `(build)`, and
+  `cmod audit` and `cmod vendor` include them.
+
+Host builds and running steps are the next stage of ADR 0006: this
+version locks build-dependencies and does not build them.
+
+## Tool Steps: `[[generate]]` with `tool`
+
+A `[[generate]]` entry has either `template` (above) or `tool` (ADR 0006,
+section 2), never both, and never the other form's keys:
+
+| Key | Meaning |
+|---|---|
+| `tool` | A key of the same manifest's `[build-dependencies]`. |
+| `args` | The argument vector. There is no shell, on any platform. |
+| `inputs` | Files the step reads: relative to the package root, or starting with `{dep:<name>}/`. No globs, absolute paths, `..`, `\`, or paths under `build/`. Existence is checked when the step runs. May be empty. |
+| `outputs` | The headers it writes, relative to the generated include directory, under the rules of template outputs. At least one. Template and step outputs share one namespace: no output may be written twice. |
+| `depfile` | `true` when the tool writes a Make-format depfile at `{depfile}`. Default `false`. |
+
+**Placeholders** in `args` expand to absolute paths when the step runs.
+`{{` and `}}` are literal braces; any other `{name}` is an error when the
+manifest is loaded.
+
+| Placeholder | Expands to | Load-time rule |
+|---|---|---|
+| `{input}` | the only declared input | exactly one input |
+| `{inputs}` | each input, as its own argument | a whole argument |
+| `{output}` | the only declared output, at its staging path | exactly one output |
+| `{outputs}` | each output, as its own argument | a whole argument |
+| `{depfile}` | where the tool writes its depfile | only with `depfile = true`, which needs it |
+| `{root}` | the package root | |
+| `{dep:<name>}` | the root of `<name>` | a key of this manifest's `[dependencies]` or `[build-dependencies]` |
+| `{gen}` | the staging output directory | |
+
+A dependency declared only in `[target.*.dependencies]` cannot be named by
+`{dep:<name>}`, in `args` or `inputs`: a step runs for every target, and
+such a package is not there for every target.
+
+Every error names the step by its place among the package's `[[generate]]`
+entries, counted from 1, and its first output, with the offending value:
+``[[generate]] step 2 (`calc/ops.inc`): tool `mkinc` is not a key of
+[build-dependencies]``.
+
+**This version parses and locks tool steps but does not run them.**
+`cmod build`, `test`, `run`, `plan`, `compile-commands`, `explain` and
+`build --dry-run` fail before building anything when a package of the
+build has one, naming the package and the step; `cmod emit-cmake` fails
+the same way. A package with `[build-dependencies]` and no tool step
+builds as before.
+
 ## Validation Rules
 
 1. **Module name must match `[module].name`**: The `export module` declaration must match the configured module name
@@ -560,6 +679,8 @@ export's context.
 10. **`assembly` patterns name assembly files**: every pattern, in `[build]` or any `[target.*.build]` block, must match a file in the source directories of every context, and only `.S`, `.s` or `.asm` files; the files a build assembles must suit its compiler (`.asm` for MSVC, `.S` and `.s` for Clang and GCC). Checked on every build, naming the package, the manifest and the pattern or file.
 8. **Configure values are booleans, integers or strings**: any other value in `[configure]` or a `[target.*.configure]` block is an error when the manifest is loaded, naming the variable and the table.
 9. **`[[generate]]` paths stay inside the package**: a `template` or `output` that is empty, absolute, contains `..` or `\`, or names no file, and two entries with the same `output` (ignoring case), are errors when the manifest is loaded.
+11. **`[[generate]]` tool steps are checked when the manifest is loaded** (ADR 0006): `tool` is a `[build-dependencies]` key; `args` use only the placeholders of "Tool steps", with their rules; `inputs` and `outputs` follow the rules there. Each error names the step and the value.
+12. **`[build-dependencies]` are binaries, without shared libraries or cycles** (ADR 0006): checked when the graph is resolved, naming the entry, the package or the cycle.
 
 ## Migration Path
 

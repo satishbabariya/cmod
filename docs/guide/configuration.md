@@ -102,12 +102,33 @@ Dependencies used only for testing. Same format as `[dependencies]`.
 
 ## `[build-dependencies]`
 
-Dependencies needed at build time (e.g., code generators). Same format as `[dependencies]`.
+Host tools a package's `[[generate]]` steps run, such as a code generator
+(ADR 0006). Same format and name rules as `[dependencies]`.
 
 ```toml
 [build-dependencies]
+mkinc = { path = "../mkinc" }
 "github.com/acme/codegen" = "^1.0"
 ```
+
+- Each must be a `type = "binary"` package. It is a tool, not a library: it
+  is never linked into your package and gives it no headers or modules.
+- No package a tool needs (its dependencies, transitively, and its own
+  tools) may be a `shared-lib`, and a package cannot need itself as a tool.
+- `cmod resolve` locks build-dependencies like the rest of the graph. A
+  package's lock entry lists its tools in `build_deps`, apart from `deps`;
+  `--locked` reports a lock without them as outdated. A name is one package
+  across both tables: declaring it in `[dependencies]` too must name the
+  same repository or path, and every declaration must accept the version
+  chosen.
+- `optional = true` is not allowed here, and there is no
+  `[target.*.build-dependencies]`.
+- A package only build-dependencies reach is never compiled for your
+  target or linked in. `cmod sbom` marks it `"scope": "excluded"`, and
+  `cmod deps --tree` marks the edge `(build)`.
+
+This version locks build-dependencies but does not build or run them yet;
+see [Generator steps](#generator-steps).
 
 ## `[features]`
 
@@ -611,7 +632,46 @@ Sources include it as `#include "llvm/Config/abi-breaking.h"`.
   values of a debug build for your target, and warns when
   `[target.*.configure]` blocks were evaluated to get them.
 
-Templates run no programs: generators such as LLVM's `llvm-tblgen` are not
-supported. See the
+Templates run no programs; generators are the other form of
+`[[generate]]` entry, below. See the
 [schema reference](../rfc/rfc_unified_cmod_schema.md#generated-headers-configure-targetconfigure-generate)
 for the full rules.
+
+### Generator steps
+
+A `[[generate]]` entry with `tool` instead of `template` runs a program
+from `[build-dependencies]` to write headers (ADR 0006), as LLVM runs
+`llvm-tblgen` on its `.td` files:
+
+```toml
+[build-dependencies]
+llvm-tblgen = { git = "https://github.com/cmod-ecosystem/llvm-project", version = "^19.1" }
+
+[[generate]]
+tool = "llvm-tblgen"
+args = ["-gen-intrinsic-enums", "-I", "{root}/include/llvm/IR", "-I", "{root}/include",
+        "{input}", "-o", "{output}", "-d", "{depfile}"]
+inputs = ["include/llvm/IR/Intrinsics.td"]
+outputs = ["llvm/IR/IntrinsicEnums.inc"]
+depfile = true
+```
+
+- `args` is the argument vector; there is no shell. Placeholders expand to
+  absolute paths: `{input}` and `{output}` (the only declared input or
+  output), `{inputs}` and `{outputs}` (each as its own argument, so they
+  must be a whole argument), `{depfile}` (only with `depfile = true`),
+  `{root}` (the package root), `{dep:<name>}` (the root of a
+  `[dependencies]` or `[build-dependencies]` entry) and `{gen}`. Write
+  `{{` and `}}` for literal braces; any other `{name}` is an error.
+- `inputs` are relative to the package root, or start with
+  `{dep:<name>}/`: no globs, no absolute paths, no `..`, nothing under
+  `build/`. `outputs` follow the rules of a template's `output`, and no
+  output may be written by two entries of either kind.
+- An entry has either `template` or `tool`, never both. Errors name the
+  step by its place among the `[[generate]]` entries and its first output.
+
+**Not run yet.** This version checks and locks generator steps, but cannot
+run them: `cmod build`, `test`, `run`, `plan`, `compile-commands` and
+`build --dry-run` fail before building anything, naming the package and
+the step, and `cmod emit-cmake` fails too. A package with
+`[build-dependencies]` and no generator step builds as before.
