@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use semver::Version;
 
@@ -244,19 +244,49 @@ impl Resolver {
             };
             if reuse {
                 if let Ok(locked_ver) = version::parse_version(&locked_pkg.version) {
-                    resolved.insert(
-                        name.to_string(),
-                        ResolvedDep {
-                            name: name.to_string(),
-                            version: locked_ver,
-                            repo_url: url,
-                            commit: locked_pkg.commit.clone().unwrap_or_default(),
-                            hash: locked_pkg.hash.clone().unwrap_or_default(),
-                            local_path: repo_dir,
-                            deps: locked_pkg.deps.clone(),
-                        },
-                    );
-                    return Ok(());
+                    let reused = |deps: Vec<String>| ResolvedDep {
+                        name: name.to_string(),
+                        version: locked_ver.clone(),
+                        repo_url: url.clone(),
+                        commit: locked_pkg.commit.clone().unwrap_or_default(),
+                        hash: locked_pkg.hash.clone().unwrap_or_default(),
+                        local_path: repo_dir.clone(),
+                        deps,
+                    };
+                    // A reused package is still followed: its own
+                    // dependencies are resolved from its manifest at the
+                    // locked commit, as without a lock.
+                    match locked_checkout(&url, &repo_dir, locked_pkg, offline)? {
+                        LockedCheckout::Ready => {
+                            let deps = self.resolve_manifest_deps(
+                                name,
+                                &repo_dir,
+                                _manifest,
+                                existing_lock,
+                                offline,
+                                resolved,
+                            )?;
+                            resolved.insert(name.to_string(), reused(deps));
+                            return Ok(());
+                        }
+                        // Offline without the locked commit on disk, the
+                        // lock is the only record of the package's
+                        // dependencies: they are carried over from it.
+                        LockedCheckout::Offline => {
+                            resolved.insert(name.to_string(), reused(locked_pkg.deps.clone()));
+                            carry_locked_deps(
+                                name,
+                                &locked_pkg.deps,
+                                existing_lock,
+                                &self.deps_dir,
+                                resolved,
+                            )?;
+                            return Ok(());
+                        }
+                        // The repository no longer has the locked commit:
+                        // resolve it again.
+                        LockedCheckout::Missing => {}
+                    }
                 }
             }
         }
@@ -405,29 +435,14 @@ impl Resolver {
         }
 
         // Check for transitive dependencies by reading the dep's cmod.toml
-        let dep_manifest_path = repo_dir.join("cmod.toml");
-        let mut transitive_deps = Vec::new();
-        // A manifest that exists but does not load is an error: skipping it
-        // would drop the dependency's own dependencies from the lockfile.
-        if dep_manifest_path.exists() {
-            let dep_manifest = Manifest::load(&dep_manifest_path)?;
-            // Check compat constraints of the dependency against our toolchain
-            check_dep_compat(name, &dep_manifest, _manifest)?;
-
-            // Every target's dependencies, as for the root.
-            for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
-                transitive_deps.push(trans_name.clone());
-                // Recursively resolve transitive dependencies
-                self.resolve_dep(
-                    trans_name,
-                    trans_dep,
-                    &dep_manifest,
-                    existing_lock,
-                    offline,
-                    resolved,
-                )?;
-            }
-        }
+        let transitive_deps = self.resolve_manifest_deps(
+            name,
+            &repo_dir,
+            _manifest,
+            existing_lock,
+            offline,
+            resolved,
+        )?;
 
         resolved.insert(
             name.to_string(),
@@ -443,6 +458,43 @@ impl Resolver {
         );
 
         Ok(())
+    }
+
+    /// Resolve the dependencies the git package `name`, checked out in
+    /// `dir`, declares, and return their names (the lock's `deps`).
+    ///
+    /// Every target's dependencies are followed, as for the root. A manifest
+    /// that exists but does not load is an error: skipping it would drop the
+    /// package's own dependencies from the lockfile. `declarer` is the
+    /// manifest that declared `name`, whose toolchain the package's
+    /// `[compat]` is checked against.
+    fn resolve_manifest_deps(
+        &mut self,
+        name: &str,
+        dir: &Path,
+        declarer: &Manifest,
+        existing_lock: Option<&Lockfile>,
+        offline: bool,
+        resolved: &mut BTreeMap<String, ResolvedDep>,
+    ) -> Result<Vec<String>, CmodError> {
+        let manifest_path = dir.join("cmod.toml");
+        let mut deps = Vec::new();
+        if manifest_path.exists() {
+            let dep_manifest = Manifest::load(&manifest_path)?;
+            check_dep_compat(name, &dep_manifest, declarer)?;
+            for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
+                deps.push(trans_name.clone());
+                self.resolve_dep(
+                    trans_name,
+                    trans_dep,
+                    &dep_manifest,
+                    existing_lock,
+                    offline,
+                    resolved,
+                )?;
+            }
+        }
+        Ok(deps)
     }
 
     /// Resolve a path dependency (local, no Git).
@@ -739,6 +791,116 @@ pub struct VersionConflict {
     pub requesters: Vec<String>,
     /// The version that was resolved.
     pub resolved_version: String,
+}
+
+/// Whether a reused lock entry's commit is checked out (see
+/// [`locked_checkout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockedCheckout {
+    /// The checkout is at the locked commit.
+    Ready,
+    /// Offline, and the locked commit is not on disk.
+    Offline,
+    /// The repository, fetched, does not have the locked commit.
+    Missing,
+}
+
+/// Check out the locked commit of `locked` in `repo_dir`: as it is when
+/// already there, from the objects on disk when they have it, or else
+/// fetched from `url` (except `offline`).
+fn locked_checkout(
+    url: &str,
+    repo_dir: &Path,
+    locked: &LockedPackage,
+    offline: bool,
+) -> Result<LockedCheckout, CmodError> {
+    let Some(oid) = locked
+        .commit
+        .as_deref()
+        .and_then(|c| git2::Oid::from_str(c).ok())
+    else {
+        return Ok(if offline {
+            LockedCheckout::Offline
+        } else {
+            LockedCheckout::Missing
+        });
+    };
+    let at_commit = |repo: &git2::Repository| -> Result<bool, CmodError> {
+        let head = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        if head.is_some_and(|c| c.id() == oid) {
+            return Ok(true);
+        }
+        if repo.find_commit(oid).is_err() {
+            return Ok(false);
+        }
+        git::checkout_commit(repo, oid)?;
+        Ok(true)
+    };
+    if let Ok(repo) = git2::Repository::open(repo_dir) {
+        if at_commit(&repo)? {
+            return Ok(LockedCheckout::Ready);
+        }
+    }
+    if offline {
+        return Ok(LockedCheckout::Offline);
+    }
+    let repo = git::fetch_repo(url, repo_dir)?;
+    Ok(if at_commit(&repo)? {
+        LockedCheckout::Ready
+    } else {
+        LockedCheckout::Missing
+    })
+}
+
+/// Carry the lock entries of `deps` (the locked dependencies of `name`),
+/// and theirs, over from `existing_lock` as they are: offline, when `name`
+/// is not on disk to read them from. A dependency the lock does not have
+/// cannot be resolved without fetching `name`, and is an error.
+fn carry_locked_deps(
+    name: &str,
+    deps: &[String],
+    existing_lock: Option<&Lockfile>,
+    deps_dir: &Path,
+    resolved: &mut BTreeMap<String, ResolvedDep>,
+) -> Result<(), CmodError> {
+    let mut todo: Vec<(String, String)> = deps
+        .iter()
+        .rev()
+        .map(|d| (name.to_string(), d.clone()))
+        .collect();
+    while let Some((parent, dep)) = todo.pop() {
+        if resolved.contains_key(&dep) {
+            continue;
+        }
+        let pkg = existing_lock
+            .and_then(|lock| lock.find_package(&dep))
+            .ok_or_else(|| CmodError::GitError {
+                reason: format!(
+                    "cannot resolve '{}', a dependency of '{}', in offline mode: \
+                     cmod.lock does not have it and '{}' is not checked out",
+                    dep, parent, parent
+                ),
+            })?;
+        let repo_url = pkg.repo.clone().unwrap_or_default();
+        let local_path = match repo_url.strip_prefix("path:") {
+            Some(path) => PathBuf::from(path),
+            None => deps_dir.join(cmod_core::types::sanitize_package_name_for_path(&dep)),
+        };
+        resolved.insert(
+            dep.clone(),
+            ResolvedDep {
+                name: dep.clone(),
+                version: version::parse_version(&pkg.version)?,
+                repo_url,
+                commit: pkg.commit.clone().unwrap_or_default(),
+                hash: pkg.hash.clone().unwrap_or_default(),
+                local_path,
+                deps: pkg.deps.clone(),
+            },
+        );
+        todo.extend(pkg.deps.iter().rev().map(|d| (dep.clone(), d.clone())));
+    }
+    Ok(())
 }
 
 /// How a locked package relates to a dependency's source pin.
@@ -2004,5 +2166,150 @@ mod tests {
 
         let result = resolver.resolve(&manifest, Some(&lock), true, false);
         assert!(matches!(result, Err(CmodError::LockfileOutdated)));
+    }
+
+    // ---- Transitive packages: git fixtures ----
+
+    const DEP_A: &str = "github.com/cmod-test/a";
+    const DEP_B: &str = "github.com/cmod-test/b";
+
+    /// Commit `files` (relative path, content) to the repository at `dir`,
+    /// created if needed, and tag the commit `tag`.
+    fn commit_tagged(dir: &Path, files: &[(&str, &str)], tag: &str) -> git2::Oid {
+        let repo = git2::Repository::open(dir)
+            .or_else(|_| git2::Repository::init(dir))
+            .unwrap();
+        for (path, content) in files {
+            let file = dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::new(
+            "cmod-test",
+            "test@cmod.invalid",
+            &git2::Time::new(1_773_300_000, 0),
+        )
+        .unwrap();
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let parents: Vec<&git2::Commit> = parent.iter().collect();
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, tag, &tree, &parents)
+            .unwrap();
+        repo.tag_lightweight(tag, &repo.find_object(oid, None).unwrap(), false)
+            .unwrap();
+        oid
+    }
+
+    /// The upstream repository of the git package `name`, with `files`
+    /// tagged `v1.0.0`, cloned into the resolver's checkout of it so
+    /// `fetch_repo` fetches from the upstream instead of the network.
+    fn upstream_package(
+        tmp: &Path,
+        resolver: &Resolver,
+        name: &str,
+        files: &[(&str, &str)],
+    ) -> PathBuf {
+        let upstream = tmp
+            .join("upstream")
+            .join(cmod_core::types::sanitize_package_name_for_path(name));
+        commit_tagged(&upstream, files, "v1.0.0");
+        git2::Repository::clone(upstream.to_str().unwrap(), resolver.dep_repo_dir(name)).unwrap();
+        upstream
+    }
+
+    /// A package manifest named `name` with `rest` appended.
+    fn package_toml(name: &str, rest: &str) -> String {
+        format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n{rest}")
+    }
+
+    /// A lockfile as `cmod resolve` writes it, integrity included.
+    fn lock_text(lock: &Lockfile) -> String {
+        let mut lock = lock.clone();
+        lock.compute_integrity();
+        toml::to_string(&lock).unwrap()
+    }
+
+    fn lock_names(lock: &Lockfile) -> Vec<&str> {
+        lock.packages.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// `root -> a -> b`, all git packages: a resolve with the lock it wrote
+    /// locks `b` too, and writes the same file as one without a lock,
+    /// online or offline, and when `b` has a newer version upstream.
+    #[test]
+    fn test_resolve_again_follows_reused_packages() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        let b_upstream = upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_B,
+            &[("cmod.toml", &package_toml("b", ""))],
+        );
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_A,
+            &[(
+                "cmod.toml",
+                &package_toml("a", &format!("[dependencies]\n\"{DEP_B}\" = \"^1\"\n")),
+            )],
+        );
+        let mut manifest = minimal_manifest();
+        manifest
+            .dependencies
+            .insert(DEP_A.to_string(), Dependency::Simple("^1".to_string()));
+
+        let fresh = resolver.resolve(&manifest, None, false, false).unwrap();
+        assert_eq!(lock_names(&fresh), [DEP_A, DEP_B]);
+        assert_eq!(fresh.find_package(DEP_A).unwrap().deps, [DEP_B]);
+
+        let again = resolver
+            .resolve(&manifest, Some(&fresh), false, false)
+            .unwrap();
+        assert_eq!(lock_text(&again), lock_text(&fresh));
+
+        // Offline with no checkout, the lock's own entries are carried over.
+        let offline = Resolver::new(tmp.path().join("no-checkouts"))
+            .resolve(&manifest, Some(&fresh), false, true)
+            .unwrap();
+        assert_eq!(lock_text(&offline), lock_text(&fresh));
+
+        // Offline, a lock that lacks `b` cannot be completed.
+        let mut without_b = fresh.clone();
+        without_b.remove_package(DEP_B);
+        let err = Resolver::new(tmp.path().join("no-checkouts"))
+            .resolve(&manifest, Some(&without_b), false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(DEP_B) && err.contains("offline"), "{err}");
+
+        // With the checkout, the lock is completed from `a`'s manifest.
+        let completed = resolver
+            .resolve(&manifest, Some(&without_b), false, false)
+            .unwrap();
+        assert_eq!(lock_text(&completed), lock_text(&fresh));
+
+        // A newer `b` upstream does not move the lock.
+        commit_tagged(
+            &b_upstream,
+            &[("cmod.toml", &package_toml("b", "# 1.1\n"))],
+            "v1.1.0",
+        );
+        let again = resolver
+            .resolve(&manifest, Some(&fresh), false, false)
+            .unwrap();
+        assert_eq!(lock_text(&again), lock_text(&fresh));
+        // A lock without `b` gets the newest `b`.
+        let completed = resolver
+            .resolve(&manifest, Some(&without_b), false, false)
+            .unwrap();
+        assert_eq!(completed.find_package(DEP_B).unwrap().version, "1.1.0");
     }
 }

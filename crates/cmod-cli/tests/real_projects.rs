@@ -2118,6 +2118,151 @@ fn test_real_git_update_resolves_new_tags() {
     );
 }
 
+// ─── Group G: Transitive Git Packages ────────────────────────────────────────
+//
+// The resolver reproductions of ADR 0006 (items 9-11): packages that git
+// packages depend on, as local repositories.
+
+/// Run cmod with local Git URLs allowed and LLVM Clang on PATH: a build of
+/// git dependencies needs both.
+fn run_cmod_with_local_git_and_llvm(dir: &Path, args: &[&str]) -> std::process::Output {
+    let mut full_args: Vec<&str> = args.to_vec();
+    full_args.push("--no-cache");
+    Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .args(&full_args)
+        .current_dir(dir)
+        .env("CMOD_ALLOW_LOCAL_GIT_URLS", "1")
+        .env(
+            "PATH",
+            format!(
+                "/opt/homebrew/opt/llvm/bin:{}",
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("failed to run cmod")
+}
+
+/// Write the package `name` of build type `kind` in `dir`: `sources` under
+/// `src/`, and `deps` as its `[dependencies]` lines.
+fn write_package(dir: &Path, name: &str, kind: &str, sources: &[(&str, &str)], deps: &[String]) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let mut manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"{kind}\"\n"
+    );
+    if !deps.is_empty() {
+        manifest.push_str("\n[dependencies]\n");
+        for dep in deps {
+            manifest.push_str(dep);
+            manifest.push('\n');
+        }
+    }
+    fs::write(dir.join("cmod.toml"), manifest).unwrap();
+    for (file, content) in sources {
+        fs::write(dir.join("src").join(file), content).unwrap();
+    }
+}
+
+/// A dependency `name` on the git repository in `repo`, `^1`.
+fn git_dep(name: &str, repo: &Path) -> String {
+    format!(
+        "{name} = {{ git = \"{}\", version = \"^1\" }}",
+        local_file_url(repo)
+    )
+}
+
+/// Commit everything in `dir` to a new repository and tag it `v1.0.0`.
+fn tag_v1(dir: &Path) {
+    create_local_git_repo(dir, &[], &[]);
+    let output = Command::new("git")
+        .args(["tag", "v1.0.0"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git tag: {}", stderr(&output));
+}
+
+/// `root -> a -> b`, git packages where `a` calls `b`: `root` and the
+/// directory holding the repositories.
+///
+/// `main` calls `b` too: the root's link lists dependency archives
+/// dependencies first (`libb.a liba.a`), which GNU ld, unlike Apple's
+/// linker, does not resolve when only `a` calls `b`.
+fn transitive_git_project() -> (TempDir, std::path::PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let b = tmp.path().join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[("b.cpp", "int b_f() { return 2; }\n")],
+        &[],
+    );
+    tag_v1(&b);
+    let a = tmp.path().join("a");
+    write_package(
+        &a,
+        "a",
+        "static-lib",
+        &[("a.cpp", "int b_f();\nint a_f() { return b_f() + 1; }\n")],
+        &[git_dep("b", &b)],
+    );
+    tag_v1(&a);
+    let root = tmp.path().join("root");
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[(
+            "main.cpp",
+            "int a_f();\nint b_f();\nint main() { return a_f() == 3 && b_f() == 2 ? 0 : 1; }\n",
+        )],
+        &[git_dep("a", &a)],
+    );
+    (tmp, root)
+}
+
+/// A second `cmod resolve` used to copy `a`'s lock entry without reading
+/// its manifest, so `b` left the lock and the build failed to link. It now
+/// writes what the first wrote, with or without the checkouts.
+#[test]
+fn test_real_git_resolve_again_keeps_transitive_packages() {
+    let (_tmp, root) = transitive_git_project();
+    let lock_path = root.join("cmod.lock");
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fs::read_to_string(&lock_path).unwrap();
+    for name in ["a", "b"] {
+        assert!(
+            first.contains(&format!("name = \"{name}\"")),
+            "{name} is not locked:\n{first}"
+        );
+    }
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+
+    fs::remove_dir_all(root.join("build/deps")).unwrap();
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+
+    if !has_llvm_clang() {
+        eprintln!("Skipping the build: LLVM Clang not found");
+        return;
+    }
+    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let status = Command::new(root.join("build/debug/root"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "root returned {status}");
+}
+
 // ─── Group F (Network): Real GitHub Repos ────────────────────────────────────
 
 #[test]
