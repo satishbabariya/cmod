@@ -641,7 +641,7 @@ fn build_path_dependencies(
 
         // Load the dependency's config and propagate the active profile so
         // release builds of the parent produce release path-dep artifacts.
-        let mut dep_config = Config::load(&dep_path)?;
+        let mut dep_config = Config::load_package(&dep_path)?;
         dep_config.profile = config.profile;
         dep_config.locked = config.locked;
         dep_config.offline = config.offline;
@@ -817,7 +817,7 @@ fn build_vendored_dependencies(
             format!("dependency: {} ({})", pkg.name, dep_dir.display()),
         );
 
-        let mut dep_config = Config::load(&dep_dir)?;
+        let mut dep_config = Config::load_package(&dep_dir)?;
         dep_config.profile = config.profile;
         // The root's triple, as for path dependencies.
         dep_config.target = Some(build_triple(config));
@@ -2386,7 +2386,7 @@ pub fn plan(
                 None => continue,
             };
 
-            let mut dep_config = Config::load(&dep_dir)?;
+            let mut dep_config = Config::load_package(&dep_dir)?;
             dep_config.profile = config.profile;
             let dep_cfg = super::common::dependency_cfg_context(
                 &root.cfg,

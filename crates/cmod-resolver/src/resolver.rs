@@ -1393,11 +1393,19 @@ pub fn path_dependency_dir(
             Component::RootDir | Component::Prefix(_) => return Err(outside("is absolute")),
         }
     }
-    let dir = parts
-        .iter()
-        .fold(checkout.to_path_buf(), |dir, p| dir.join(p));
-    if let (Ok(real), Ok(root)) = (dir.canonicalize(), checkout.canonicalize()) {
-        if !real.starts_with(&root) {
+    // Every part of the directory that exists must resolve inside the
+    // checkout, links followed: a missing directory under a link out of it
+    // would be read there once created, and a manifest above it found
+    // there. A link that leads nowhere is refused too.
+    let root = checkout
+        .canonicalize()
+        .map_err(|_| outside("cannot be checked, as the checkout is not on disk"))?;
+    let mut dir = checkout.to_path_buf();
+    let mut exists = true;
+    for part in parts {
+        dir.push(part);
+        exists = exists && std::fs::symlink_metadata(&dir).is_ok();
+        if exists && !dir.canonicalize().is_ok_and(|real| real.starts_with(&root)) {
             return Err(outside("leads out of it through a symbolic link"));
         }
     }
@@ -3505,6 +3513,31 @@ mod tests {
             std::os::unix::fs::symlink(tmp.path(), checkout.join("link")).unwrap();
             let err = dir(&checkout, "link").unwrap_err().to_string();
             assert!(err.contains("symbolic link"), "{err}");
+            // A directory that does not exist, under a link out of the
+            // checkout: the link is followed, as anything that reads the
+            // directory, or looks for a manifest above it, would.
+            for path in ["link/missing", "link/missing/deeper", "sub/../link/x"] {
+                let err = dir(&checkout, path).unwrap_err().to_string();
+                assert!(err.contains("symbolic link"), "{path}: {err}");
+            }
+            // A link that leads nowhere could lead out of the checkout
+            // once its target exists.
+            std::os::unix::fs::symlink(tmp.path().join("nowhere"), checkout.join("dangling"))
+                .unwrap();
+            for path in ["dangling", "dangling/x"] {
+                let err = dir(&checkout, path).unwrap_err().to_string();
+                assert!(err.contains("symbolic link"), "{path}: {err}");
+            }
+            // A link that stays inside is fine, as is a missing directory.
+            std::os::unix::fs::symlink(checkout.join("sub"), checkout.join("inside")).unwrap();
+            assert_eq!(
+                dir(&checkout, "inside/x").unwrap(),
+                checkout.join("inside/x")
+            );
+            assert_eq!(
+                dir(&checkout, "missing/x").unwrap(),
+                checkout.join("missing/x")
+            );
         }
     }
 }

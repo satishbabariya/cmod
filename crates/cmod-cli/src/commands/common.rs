@@ -907,10 +907,11 @@ struct DependencyWalk {
     /// directory: the [`FeaturePlan`] reads them from here.
     manifests: HashMap<PathBuf, Manifest>,
     /// The directory of each path dependency a fetched package declares
-    /// (in its checkout): the build builds it like a git dependency, as
-    /// nothing else does. The roots' own path dependencies are built with
-    /// them.
-    fetched_paths: HashMap<String, PathBuf>,
+    /// (in its checkout), `None` when it has no `cmod.toml` there: the
+    /// build builds it like a git dependency, as nothing else does, and
+    /// looks for it nowhere else. The roots' own path dependencies are
+    /// built with them.
+    fetched_paths: HashMap<String, Option<PathBuf>>,
 }
 
 /// A dependency the walk has yet to visit.
@@ -998,7 +999,8 @@ impl DependencyWalk {
             let (dir, fetched) = match (path_dir, pkg) {
                 (Some(dir), _) => {
                     if path_checkout.is_some() {
-                        walk.fetched_paths.insert(name.clone(), dir.clone());
+                        let built = dir.join("cmod.toml").is_file().then(|| dir.clone());
+                        walk.fetched_paths.insert(name.clone(), built);
                     }
                     (Some(dir), path_checkout)
                 }
@@ -1118,11 +1120,9 @@ impl BuildPackages {
             Ok(dir)
         })?;
         // A fetched package's path dependencies are built where the walk
-        // found them, in its checkout.
+        // found them, in its checkout, or not at all.
         for (name, dir) in &walk.fetched_paths {
-            checkouts
-                .entry(name.clone())
-                .or_insert_with(|| Some(dir.clone()));
+            checkouts.entry(name.clone()).or_insert_with(|| dir.clone());
         }
         Ok(BuildPackages {
             root: config.root.clone(),
@@ -1324,7 +1324,7 @@ pub fn collect_path_dep_artifacts(
             continue;
         }
 
-        let mut dep_config = Config::load(&dep_path)?;
+        let mut dep_config = Config::load_package(&dep_path)?;
         dep_config.profile = config.profile;
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
@@ -1402,7 +1402,7 @@ pub fn collect_dep_artifacts(
         };
 
         // Load dep config to determine build dir and include dirs
-        let mut dep_config = Config::load(&dep_dir)?;
+        let mut dep_config = Config::load_package(&dep_dir)?;
         dep_config.profile = config.profile;
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
@@ -2141,6 +2141,30 @@ mod tests {
         };
         assert_eq!(find("sub"), Some(checkout.join("sub")));
         assert_eq!(find("local"), None);
+
+        // A path dependency of the checkout without a manifest there is not
+        // built: not from its directory (where a manifest above it would be
+        // found instead), nor from anywhere else its name is found.
+        manifest(
+            &checkout,
+            "[dependencies]\nsub = { path = 'sub' }\ngone = { path = 'sub/gone' }\n",
+        );
+        let mut gone = locked("gone", &[]);
+        gone.name = "gone".into();
+        gone.repo = Some("path:sub/gone".into());
+        let mut lock = lock.clone();
+        lock.upsert_package(gone);
+        let mut g = lock.find_package("github.com/acme/g").unwrap().clone();
+        g.deps = vec!["gone".into(), "sub".into()];
+        lock.upsert_package(g);
+        let picked = walk(&lock).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        let found = picked
+            .checkout(&config, lock.find_package("gone").unwrap(), || {
+                Ok(Some(elsewhere.clone()))
+            })
+            .unwrap();
+        assert_eq!(found, None);
 
         manifest(
             &checkout,

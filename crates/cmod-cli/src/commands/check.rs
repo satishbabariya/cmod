@@ -320,7 +320,7 @@ fn validate_module_graph(
             if let Some(dep_value) = declared.get(dep_name) {
                 if let Some(path) = dep_value.path() {
                     let dep_dir = config.root.join(path);
-                    if let Ok(dep_config) = cmod_core::config::Config::load(&dep_dir) {
+                    if let Ok(dep_config) = cmod_core::config::Config::load_package(&dep_dir) {
                         if let Some(ref module) = dep_config.manifest.module {
                             if ext_import == &module.name
                                 || ext_import.starts_with(&format!("{}.", module.name))

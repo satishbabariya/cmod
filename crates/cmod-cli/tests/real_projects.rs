@@ -2527,6 +2527,10 @@ fn test_real_git_package_path_dependency_stays_in_checkout() {
     ];
     if cfg!(unix) {
         cases.push(("link", "'link'".to_string(), "symbolic link"));
+        // A directory that does not exist under the link: its manifest
+        // used to be looked for above it, through the link, so the
+        // package outside was built, and wrote its output there.
+        cases.push(("missing", "'link/x'".to_string(), "symbolic link"));
     }
     for (case, path, why) in cases {
         let esc = tmp.path().join(format!("esc-{case}"));
@@ -2538,7 +2542,7 @@ fn test_real_git_package_path_dependency_stays_in_checkout() {
             &[format!("outside = {{ path = {path} }}")],
         );
         #[cfg(unix)]
-        if case == "link" {
+        if case == "link" || case == "missing" {
             std::os::unix::fs::symlink(&outside, esc.join("link")).unwrap();
         }
         tag_v1(&esc);
@@ -2557,7 +2561,10 @@ fn test_real_git_package_path_dependency_stays_in_checkout() {
             assert!(err.contains(part), "{case}: {part}: {err}");
         }
         assert!(!root.join("cmod.lock").exists(), "{case}");
+        let output = run_cmod_with_local_git(&root, &["build", "--untrusted"]);
+        assert_eq!(output.status.code(), Some(3), "{case}: {}", stderr(&output));
     }
+    assert!(!outside.join("build").exists(), "the build wrote outside");
 }
 
 /// The package `zz` from two repositories, good (`zz_f` returns 0) and

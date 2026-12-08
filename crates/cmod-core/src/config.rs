@@ -53,8 +53,30 @@ impl Config {
             Manifest::find(start_dir).ok_or_else(|| CmodError::ManifestNotFound {
                 path: start_dir.join("cmod.toml").display().to_string(),
             })?;
+        Self::from_manifest_path(manifest_path)
+    }
 
-        let root = manifest_path.parent().unwrap_or(start_dir).to_path_buf();
+    /// Load the configuration of the package in `dir`, a dependency's
+    /// directory, from `dir/cmod.toml` only: unlike [`Config::load`], never
+    /// from a directory above it, so a dependency directory without a
+    /// manifest is never taken for the package that holds it (or, through
+    /// a link, for one elsewhere).
+    pub fn load_package(dir: &Path) -> Result<Self, CmodError> {
+        let manifest_path = dir.join("cmod.toml");
+        if !manifest_path.is_file() {
+            return Err(CmodError::ManifestNotFound {
+                path: manifest_path.display().to_string(),
+            });
+        }
+        Self::from_manifest_path(manifest_path)
+    }
+
+    /// The configuration of the package whose manifest is `manifest_path`.
+    fn from_manifest_path(manifest_path: PathBuf) -> Result<Self, CmodError> {
+        let root = manifest_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
 
         let manifest = Manifest::load(&manifest_path)?;
         let lockfile_path = root.join("cmod.lock");
@@ -223,6 +245,27 @@ version = "0.1.0"
         let config = Config::load(&subdir).unwrap();
         assert_eq!(config.manifest.package.name, "test_project");
         assert_eq!(config.root, tmp.path());
+    }
+
+    /// A dependency's package is the one in its directory, never one
+    /// above it.
+    #[test]
+    fn test_config_load_package_reads_only_its_directory() {
+        let tmp = setup_project();
+        let config = Config::load_package(tmp.path()).unwrap();
+        assert_eq!(config.manifest.package.name, "test_project");
+        assert_eq!(config.root, tmp.path());
+
+        let subdir = tmp.path().join("sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(matches!(
+            Config::load_package(&subdir),
+            Err(CmodError::ManifestNotFound { .. })
+        ));
+        assert!(matches!(
+            Config::load_package(&tmp.path().join("missing")),
+            Err(CmodError::ManifestNotFound { .. })
+        ));
     }
 
     #[test]
