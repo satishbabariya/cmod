@@ -1427,12 +1427,16 @@ mod tests {
         }
     }
 
-    /// Whether a Clang driver is here to build host tools with (any Clang:
-    /// a tool without modules builds with Apple's too).
+    /// Whether a Clang driver is here to build host tools with (any Clang,
+    /// `CXX` or `clang++` on `PATH`: a tool without modules builds with
+    /// Apple's too). Not on Windows, where the real-project tests do not
+    /// build either (`has_llvm_clang` in `tests/real_projects.rs`): a
+    /// Clang there links through an MSVC environment the test job lacks.
     fn has_clang() -> bool {
-        let found = cmod_build::compiler::ClangBackend::new("20", Profile::Release)
-            .default_triple()
-            .is_some();
+        let found = !cfg!(windows)
+            && cmod_build::compiler::ClangBackend::new("20", Profile::Release)
+                .default_triple()
+                .is_some();
         if !found {
             eprintln!("skipped: no clang++ to build host tools with");
         }
