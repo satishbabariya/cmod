@@ -254,6 +254,40 @@ fn test_workspace_init_and_resolve() {
     );
 }
 
+/// A git URL that could name two hosts is refused before anything
+/// connects to it: `cmod add` used to contact it to check that it is
+/// reachable, and `cmod vendor` cloned a lock's URL as it was.
+#[test]
+fn test_ambiguous_git_url_is_never_contacted() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "app"]);
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    let url = "https://evil.invalid?@good.invalid/x";
+
+    let output = run_cmod(tmp.path(), &["add", "zz", "--git", url]);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    assert!(err.contains("is ambiguous"), "{err}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("cmod.toml")).unwrap(),
+        manifest
+    );
+
+    fs::write(
+        tmp.path().join("cmod.lock"),
+        format!(
+            "version = 1\n\n[[package]]\nname = \"zz\"\nversion = \"1.0.0\"\n\
+             source = \"git\"\nrepo = \"{url}\"\n\
+             commit = \"0123456789abcdef0123456789abcdef01234567\"\n"
+        ),
+    )
+    .unwrap();
+    let output = run_cmod(tmp.path(), &["vendor"]);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    assert!(err.contains("is ambiguous"), "{err}");
+}
+
 #[test]
 fn test_add_path_dep_and_resolve() {
     let tmp = TempDir::new().unwrap();

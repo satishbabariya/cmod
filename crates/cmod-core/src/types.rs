@@ -222,44 +222,144 @@ pub fn check_dependency_name(name: &str) -> Result<(), String> {
 /// local repository (`file:///srv/Repo`, `/srv/Repo`, `C:/Repo`) keeps its
 /// case. The resolver tells packages apart with it, and `[security]
 /// trusted_sources` matches it.
-pub fn normalize_repo_url(url: &str) -> String {
-    let url = url.trim();
-    let (rest, scheme) = match url.split_once("://") {
-        Some((scheme, rest))
-            if ["https", "http", "ssh", "git", "file"]
-                .iter()
-                .any(|s| scheme.eq_ignore_ascii_case(s)) =>
-        {
-            (rest, Some(scheme.to_ascii_lowercase()))
+///
+/// The URL is parsed strictly, so that the host it yields is the one git
+/// connects to: with a scheme, the authority runs to the first `/` and the
+/// host follows its only `@`; without one, `[user@]host:path` splits at the
+/// first `:`, and `host/path` (no `@`) at the first `/`. A URL that another
+/// parser could read differently, or whose path a server could resolve to
+/// another repository, is an error ([`CmodError::SecurityViolation`])
+/// instead: an unknown scheme, a control character, whitespace, `?`, `#`,
+/// `\` or a percent-escape in a remote URL, more than one `@` in its
+/// authority, a host that is empty, not ASCII letters, digits, `-`, `.` and
+/// `_` (or a bracketed IPv6 address), or starts with `-`, a port that is not
+/// digits, and a `.` or `..` path segment (`..` only, for a local path).
+///
+/// [`CmodError::SecurityViolation`]: crate::error::CmodError::SecurityViolation
+pub fn normalize_repo_url(url: &str) -> Result<String, crate::error::CmodError> {
+    let refuse = |why: &str| crate::error::CmodError::SecurityViolation {
+        reason: format!(
+            "git URL '{}' is ambiguous: {}; write it as `https://host/path` or \
+             `git@host:path`",
+            url.escape_debug(),
+            why
+        ),
+    };
+    if url.chars().any(char::is_control) {
+        return Err(refuse("it has a control character"));
+    }
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if !["https", "http", "ssh", "git", "file"].contains(&scheme.as_str()) {
+                return Err(refuse("its scheme is not https, http, ssh, git or file"));
+            }
+            (Some(scheme), rest)
         }
-        _ => (url, None),
+        None => (None, url),
     };
     let trim = |s: &str| -> String {
         let s = s.trim_end_matches('/');
         let s = s.strip_suffix(".git").unwrap_or(s);
         s.trim_end_matches('/').to_string()
     };
+
     // A local path: `file://`, absolute, relative, or a drive (`C:/`).
     let bytes = rest.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if scheme.as_deref() == Some("file")
         || (scheme.is_none() && (rest.starts_with(['/', '.', '\\']) || drive))
     {
-        return trim(rest);
+        if rest.split(['/', '\\']).any(|segment| segment == "..") {
+            return Err(refuse("its path has a `..` segment"));
+        }
+        return Ok(trim(rest));
     }
-    let first_slash = rest.find('/').unwrap_or(rest.len());
-    let rest = match rest[..first_slash].rfind('@') {
-        Some(at) => &rest[at + 1..],
-        None => rest,
+
+    // A remote URL.
+    if url.chars().any(char::is_whitespace) {
+        return Err(refuse("it has whitespace"));
+    }
+    if let Some(c) = url.chars().find(|c| matches!(c, '?' | '#' | '\\')) {
+        return Err(refuse(&format!("it has a `{}`", c)));
+    }
+    // The authority and the path: with a scheme, the path starts at the
+    // first `/`; without, at the first `:` if it comes before any `/`
+    // (`[user@]host:path`), else at the first `/` (`host/path`).
+    let (authority, path, scp) = match scheme {
+        Some(_) => {
+            let at = rest.find('/').unwrap_or(rest.len());
+            (&rest[..at], &rest[at..], false)
+        }
+        None => {
+            let slash = rest.find('/').unwrap_or(rest.len());
+            match rest.find(':').filter(|&colon| colon < slash) {
+                Some(colon) => (&rest[..colon], &rest[colon + 1..], true),
+                None => (&rest[..slash], &rest[slash..], false),
+            }
+        }
     };
-    // `host:path` without a scheme is scp-like: `host/path`.
-    let first_slash = rest.find('/').unwrap_or(rest.len());
-    let rest = match (scheme.is_none(), rest[..first_slash].find(':')) {
-        (true, Some(colon)) => format!("{}/{}", &rest[..colon], &rest[colon + 1..]),
-        _ => rest.to_string(),
+    let host_port = match authority.split('@').collect::<Vec<_>>()[..] {
+        [host_port] => host_port,
+        // git reads `user@host/path` as a local path.
+        [_, _] if scheme.is_none() && !scp => {
+            return Err(refuse("it has a user but no scheme or `host:path`"));
+        }
+        [_, host_port] => host_port,
+        _ => return Err(refuse("its authority has more than one `@`")),
     };
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    trim(&format!("{}{}", host.to_ascii_lowercase(), path))
+    // The host and what follows it (`:port`), a bracketed IPv6 address
+    // whole. `user@host:path` has no port.
+    let host_end = match host_port.strip_prefix('[') {
+        Some(v6) if !scp => match v6.find(']') {
+            Some(close) => close + 2,
+            None => return Err(refuse("its host has no closing `]`")),
+        },
+        _ => host_port.find(':').unwrap_or(host_port.len()),
+    };
+    let (host, port) = host_port.split_at(host_end);
+    let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(addr) => {
+            !addr.is_empty()
+                && addr
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        }
+        None => {
+            !host.is_empty()
+                && !host.starts_with('-')
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        }
+    };
+    if !host_ok {
+        return Err(refuse(&format!("'{}' is not a host name", host)));
+    }
+    if let Some(digits) = port.strip_prefix(':') {
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return Err(refuse(&format!("'{}' is not a port", digits)));
+        }
+    } else if !port.is_empty() {
+        return Err(refuse(&format!("'{}' follows the host", port)));
+    }
+    if path.contains('%') {
+        return Err(refuse("its path has a percent-escape"));
+    }
+    if path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(refuse("its path has a `.` or `..` segment"));
+    }
+    let separator = if scp { "/" } else { "" };
+    Ok(trim(&format!(
+        "{}{}{}{}",
+        host.to_ascii_lowercase(),
+        port,
+        separator,
+        path
+    )))
 }
 
 /// The kind of C++ module unit.
@@ -593,15 +693,19 @@ mod tests {
             "github.com/fmtlib/fmt",
             "HTTPS://user@GITHUB.COM/fmtlib/fmt.git/",
         ] {
-            assert_eq!(normalize_repo_url(url), "github.com/fmtlib/fmt", "{url}");
+            assert_eq!(
+                normalize_repo_url(url).unwrap(),
+                "github.com/fmtlib/fmt",
+                "{url}"
+            );
         }
         // The path keeps its case; a port stays.
         assert_eq!(
-            normalize_repo_url("https://GitHub.com/FmtLib/Fmt"),
+            normalize_repo_url("https://GitHub.com/FmtLib/Fmt").unwrap(),
             "github.com/FmtLib/Fmt"
         );
         assert_eq!(
-            normalize_repo_url("ssh://git@host:2222/a/b.git"),
+            normalize_repo_url("ssh://git@host:2222/a/b.git").unwrap(),
             "host:2222/a/b"
         );
     }
@@ -609,17 +713,80 @@ mod tests {
     #[test]
     fn normalize_repo_url_keeps_local_paths() {
         assert_eq!(
-            normalize_repo_url("file:///srv/Repos/a.git"),
+            normalize_repo_url("file:///srv/Repos/a.git").unwrap(),
             "/srv/Repos/a"
         );
-        assert_eq!(normalize_repo_url("file:///C:/Repos/A/"), "/C:/Repos/A");
-        assert_eq!(normalize_repo_url("/srv/Repos/a/"), "/srv/Repos/a");
-        assert_eq!(normalize_repo_url("C:/Repos/A"), "C:/Repos/A");
-        assert_eq!(normalize_repo_url("./Repo"), "./Repo");
-        assert_ne!(
-            normalize_repo_url("file:///tmp/good"),
-            normalize_repo_url("file:///tmp/evil")
+        assert_eq!(
+            normalize_repo_url("file:///C:/Repos/A/").unwrap(),
+            "/C:/Repos/A"
         );
+        assert_eq!(normalize_repo_url("/srv/Repos/a/").unwrap(), "/srv/Repos/a");
+        assert_eq!(normalize_repo_url("C:/Repos/A").unwrap(), "C:/Repos/A");
+        assert_eq!(normalize_repo_url("./Repo").unwrap(), "./Repo");
+        assert_ne!(
+            normalize_repo_url("file:///tmp/good").unwrap(),
+            normalize_repo_url("file:///tmp/evil").unwrap()
+        );
+    }
+
+    /// The host a URL names is the one git connects to, and a URL that a
+    /// URL parser and git could read as two hosts, or whose path a server
+    /// could resolve to another repository, is refused rather than
+    /// normalised: `?`, `#`, `\` or whitespace, two `@` in the authority, a
+    /// `.` or `..` path segment, a percent-escape, an unknown scheme, or no
+    /// host.
+    #[test]
+    fn normalize_repo_url_rejects_ambiguous_urls() {
+        for url in [
+            "https://evil.com?@good.com/x",
+            "https://evil.com#@good.com/x",
+            "https://evil.com\\@good.com/x",
+            "ssh://git@evil.com?@good.com/x",
+            "https://a@b@good.com/x",
+            "git@a@good.com:x",
+            "https://github.com/org/../evil/x",
+            "https://github.com/org/./x",
+            "git@github.com:org/../evil/x",
+            "github.com/org/../evil/x",
+            "https://github.com/org/%2e%2e/evil/x",
+            "https://github.com/org/x?ref=main",
+            "https://github.com/org/x#main",
+            "https://git hub.com/x",
+            "https://github.com/x\n",
+            " https://github.com/x",
+            "ftp://github.com/x",
+            "https:///x",
+            "https://github.com:/x",
+            "https://github.com:22a/x",
+            "https://-oProxyCommand=evil/x",
+            "git@-oProxyCommand=evil:x",
+            "git@evil.com/x",
+            "https://g\u{ed}thub.com/x",
+            "file:///srv/a/../b",
+            "/srv/a/../b",
+        ] {
+            let err = normalize_repo_url(url).unwrap_err();
+            assert!(
+                matches!(err, crate::error::CmodError::SecurityViolation { .. }),
+                "{url:?}: {err}"
+            );
+        }
+    }
+
+    /// What is left names the host git connects to: the one after the
+    /// only `@` of the authority, and for `user@host:path`, the one before
+    /// the first `:`.
+    #[test]
+    fn normalize_repo_url_names_the_host_git_connects_to() {
+        for (url, key) in [
+            ("https://good.com@evil.com/x", "evil.com/x"),
+            ("git@evil.com:good.com/x", "evil.com/good.com/x"),
+            ("git@evil.com:a@good.com/x", "evil.com/a@good.com/x"),
+            ("ssh://git@[::1]:22/x.git", "[::1]:22/x"),
+            ("https://user:t0ken@GitHub.com/a/b", "github.com/a/b"),
+        ] {
+            assert_eq!(normalize_repo_url(url).unwrap(), key, "{url}");
+        }
     }
 
     // ─── check_dependency_name ──────────────────────────────────

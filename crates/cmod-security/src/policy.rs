@@ -258,19 +258,24 @@ fn source_matches_pattern(url: &str, pattern: &str) -> bool {
     if pattern.trim() == "*" {
         return true;
     }
-    let url = normalize_repo_url(url);
+    // A URL or pattern that does not parse matches nothing.
+    let Ok(url) = normalize_repo_url(url) else {
+        return false;
+    };
 
     // Handle a trailing wildcard: `prefix/*` matches below `prefix`.
     if let Some(prefix) = pattern.trim().strip_suffix('*') {
+        let Ok(normalized) = normalize_repo_url(prefix) else {
+            return false;
+        };
         if prefix.ends_with('/') {
-            let prefix = normalize_repo_url(prefix);
-            return url.starts_with(&format!("{}/", prefix));
+            return url.starts_with(&format!("{}/", normalized));
         }
-        return url.starts_with(&normalize_repo_url(prefix));
+        return url.starts_with(&normalized);
     }
 
     // Exact match
-    url == normalize_repo_url(pattern)
+    normalize_repo_url(pattern).is_ok_and(|pattern| url == pattern)
 }
 
 #[cfg(test)]

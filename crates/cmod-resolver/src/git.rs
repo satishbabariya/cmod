@@ -19,7 +19,14 @@ const ALLOW_LOCAL_GIT_URLS_ENV: &str = "CMOD_ALLOW_LOCAL_GIT_URLS";
 /// used for unauthorized access or data exfiltration.
 ///
 /// For testing purposes, set `CMOD_ALLOW_LOCAL_GIT_URLS=1` to allow file:// URLs.
+///
+/// A URL that could name two hosts, or two repositories on one host, is
+/// refused first, whatever its scheme ([`normalize_repo_url`]).
 fn validate_git_url(url: &str) -> Result<(), CmodError> {
+    // A URL that could name two hosts, or two repositories on one, is never
+    // fetched: what is fetched must be what the resolver compared.
+    normalize_repo_url(url)?;
+
     // Check for allowed schemes
     let has_allowed_scheme = ALLOWED_SCHEMES.iter().any(|scheme| url.starts_with(scheme));
 
@@ -173,7 +180,16 @@ fn other_origin(repo: &Repository, url: &str) -> Option<String> {
     repo.config()
         .and_then(|config| config.get_string("remote.origin.url"))
         .ok()
-        .filter(|origin| normalize_repo_url(origin) != normalize_repo_url(url))
+        .filter(|origin| !same_repository(origin, url))
+}
+
+/// Whether the URLs `a` and `b` name one repository ([`normalize_repo_url`]):
+/// a URL that does not parse names none.
+pub fn same_repository(a: &str, b: &str) -> bool {
+    match (normalize_repo_url(a), normalize_repo_url(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Clone a repository, marked as cmod's ([`mark_cloned_by_cmod`]).
@@ -398,6 +414,29 @@ mod tests {
         if cloned_by_cmod {
             mark_cloned_by_cmod(&repo).unwrap();
         }
+    }
+
+    /// A URL git and the comparison could read as two hosts is never
+    /// cloned, though it starts with an allowed scheme.
+    #[test]
+    fn validate_git_url_rejects_ambiguous_urls() {
+        for url in [
+            "https://evil.com?@good.com/x",
+            "https://evil.com#@good.com/x",
+            "ssh://git@evil.com?@good.com/x",
+            "git@a@good.com:x",
+            "https://github.com/org/../evil/x",
+        ] {
+            assert!(
+                matches!(
+                    validate_git_url(url),
+                    Err(CmodError::SecurityViolation { .. })
+                ),
+                "{url}"
+            );
+        }
+        assert!(validate_git_url("https://github.com/fmtlib/fmt.git").is_ok());
+        assert!(validate_git_url("git@github.com:fmtlib/fmt.git").is_ok());
     }
 
     /// `fetch_repo` never deletes: a checkout of another repository than

@@ -247,7 +247,7 @@ impl Resolver {
             if dep.is_path() {
                 continue;
             }
-            let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep));
+            let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep))?;
             match (check_pin_kind(dep), dep.version_req()) {
                 (Some(("rev" | "tag", _)), _) => {
                     self.root_pins
@@ -388,6 +388,8 @@ impl Resolver {
         }
 
         let url = Manifest::resolve_dep_url(name, dep);
+        // The repository, as declarations and lock entries are compared.
+        let key = normalize_repo_url(&url)?;
         let repo_dir = self.dep_repo_dir(name)?;
 
         // The root pins this package: resolve it to the root's pin, then
@@ -396,7 +398,7 @@ impl Resolver {
             let pinned = self
                 .root_pins
                 .get(name)
-                .filter(|(root_url, _)| *root_url == normalize_repo_url(&url))
+                .filter(|(root_url, _)| *root_url == key)
                 .map(|(_, root_dep)| with_pin_of(dep, root_dep));
             if let Some(pinned) = pinned {
                 self.resolve_dep(
@@ -415,15 +417,15 @@ impl Resolver {
                 };
             }
         }
-        let root_req = self.root_req(name, &url).cloned();
+        let root_req = self.root_req(name, &key).cloned();
 
         // A lock entry from another repository than this declaration names
-        // is not this package.
+        // is not this package, nor is one whose repository does not parse.
         let locked_pkg = existing_lock
             .and_then(|lock| lock.find_package(name))
             .filter(|pkg| {
                 pkg.repo.as_deref().map_or(true, |repo| {
-                    normalize_repo_url(repo) == normalize_repo_url(&url)
+                    normalize_repo_url(repo).is_ok_and(|r| r == key)
                 })
             });
 
@@ -462,7 +464,7 @@ impl Resolver {
                     let claim = |repo_dir: Option<PathBuf>| Claim {
                         declarer: from.to_string(),
                         declaration: describe_declaration(name, dep),
-                        source: Source::Git(normalize_repo_url(&url)),
+                        source: Source::Git(key.clone()),
                         version: locked_ver.clone(),
                         commit: locked_pkg.commit.clone().unwrap_or_default(),
                         repo_dir,
@@ -675,7 +677,7 @@ impl Resolver {
             Claim {
                 declarer: from.to_string(),
                 declaration: describe_declaration(name, dep),
-                source: Source::Git(normalize_repo_url(&url)),
+                source: Source::Git(key.clone()),
                 version: resolved_version.clone(),
                 commit: commit_oid.to_string(),
                 repo_dir: Some(repo_dir.clone()),
@@ -947,11 +949,12 @@ impl Resolver {
     }
 
     /// The root manifest's version requirement on the git package `name`
-    /// from `url`, if it declares that package without a pin.
-    fn root_req(&self, name: &str, url: &str) -> Option<&VersionReq> {
+    /// from the repository `key` ([`normalize_repo_url`]), if it declares
+    /// that package without a pin.
+    fn root_req(&self, name: &str, key: &str) -> Option<&VersionReq> {
         self.root_reqs
             .get(name)
-            .filter(|(root_url, _)| *root_url == normalize_repo_url(url))
+            .filter(|(root_url, _)| root_url == key)
             .map(|(_, req)| req)
     }
 
@@ -1259,7 +1262,7 @@ fn carry_locked_deps(
             Some(path) => (PathBuf::from(path), Source::LockedPath),
             None => (
                 dep_dir_in(deps_dir, &dep)?,
-                Source::Git(normalize_repo_url(&repo_url)),
+                Source::Git(normalize_repo_url(&repo_url)?),
             ),
         };
         // A name the root declares comes from what the root names.
@@ -1351,11 +1354,10 @@ fn check_locked_source(
     let same = if dep.is_path() {
         locked.repo.is_none() || locked_path
     } else {
-        let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep));
-        !locked
-            .repo
-            .as_deref()
-            .is_some_and(|repo| locked_path || normalize_repo_url(repo) != url)
+        let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep))?;
+        !locked.repo.as_deref().is_some_and(|repo| {
+            locked_path || normalize_repo_url(repo).map_or(true, |repo| repo != url)
+        })
     };
     if same {
         Ok(())
@@ -1544,7 +1546,7 @@ fn declared_source(name: &str, dep: &Dependency, at: Place<'_>) -> Result<Source
             name,
             path,
         )?)),
-        None => Source::Git(normalize_repo_url(&Manifest::resolve_dep_url(name, dep))),
+        None => Source::Git(normalize_repo_url(&Manifest::resolve_dep_url(name, dep))?),
     })
 }
 
