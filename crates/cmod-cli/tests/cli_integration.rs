@@ -3499,6 +3499,7 @@ fn test_tool_steps_fail_up_front_until_they_run() {
         &["compile-commands"],
         &["test"],
         &["run"],
+        &["explain", "calc"],
         &["emit-cmake"],
     ] {
         let output = run_cmod(&calc, args);
@@ -3521,6 +3522,51 @@ fn test_tool_steps_fail_up_front_until_they_run() {
     assert!(output.status.success(), "{:?}", output);
     let lock = fs::read_to_string(calc.join("cmod.lock")).unwrap();
     assert!(lock.contains("name = \"mkinc\""), "{lock}");
+}
+
+/// ADR 0006: a workspace locks its members' build-dependencies, a path one
+/// relative to the workspace root, and two members may not declare one
+/// name as two packages.
+#[test]
+fn test_workspace_locks_members_build_dependencies() {
+    let tmp = TempDir::new().unwrap();
+    calc_with_tool(tmp.path(), None);
+    let root = tmp.path();
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"calc\"]\n",
+    )
+    .unwrap();
+    let output = run_cmod(root, &["resolve"]);
+    assert!(output.status.success(), "{:?}", output);
+    let lock = cmod_core::lockfile::Lockfile::load(&root.join("cmod.lock")).unwrap();
+    let mkinc = lock.find_package("mkinc").unwrap();
+    assert_eq!(mkinc.repo.as_deref(), Some("path:mkinc"));
+    let output = run_cmod(root, &["--locked", "resolve"]);
+    assert!(output.status.success(), "{:?}", output);
+
+    // A second member with another `mkinc`.
+    let other = root.join("other");
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::write(
+        other.join("cmod.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\n\n\
+         [build-dependencies]\nmkinc = { path = \"../calc\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+         [workspace]\nmembers = [\"calc\", \"other\"]\n",
+    )
+    .unwrap();
+    let output = run_cmod(root, &["resolve"]);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        err.contains("'mkinc'") && err.contains("member 'other'") && err.contains("member 'calc'"),
+        "{err}"
+    );
 }
 
 /// ADR 0006: `[build-dependencies]` without a tool step changes nothing a

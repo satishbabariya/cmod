@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
@@ -156,9 +159,9 @@ fn resolve_workspace(
 /// The manifest `config`'s lockfile is resolved from: the package's own,
 /// or for a workspace a synthetic one with every member's dependencies and
 /// build-dependencies (ADR 0006). A member's path build-dependency is
-/// relative to the member, so it is rebased onto the workspace root; the
-/// first declaration of a name wins, and the resolver checks the others
-/// name the same package when it resolves each member's manifest.
+/// relative to the member, so it is rebased onto the workspace root. Two
+/// members (or the root) declaring one build-dependency differently is an
+/// error naming both: the lock holds one package per name.
 pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError> {
     if !config.manifest.is_workspace() {
         return Ok(config.manifest.clone());
@@ -166,23 +169,62 @@ pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError
     let ws = WorkspaceManager::load(&config.root)?;
     let mut combined = config.manifest.clone();
     combined.dependencies = ws.all_dependencies()?;
+    let root = config.root.canonicalize().unwrap_or(config.root.clone());
+    let mut declared_by: BTreeMap<String, String> = combined
+        .build_dependencies
+        .keys()
+        .map(|name| (name.clone(), "the workspace root".to_string()))
+        .collect();
     for member in &ws.members {
-        let rel = member
-            .path
-            .strip_prefix(&config.root)
-            .unwrap_or(&member.path);
+        let dir = member.path.canonicalize().unwrap_or(member.path.clone());
+        if dir == root {
+            continue;
+        }
+        let rel = dir.strip_prefix(&root).unwrap_or(&dir);
         for (name, dep) in &member.manifest.build_dependencies {
             let mut dep = dep.clone();
             if let cmod_core::manifest::Dependency::Detailed(d) = &mut dep {
                 if let Some(path) = d.path.as_mut() {
-                    *path = rel.join(&*path);
+                    *path = lexically_normal(&rel.join(&*path));
                 }
             }
-            combined
-                .build_dependencies
-                .entry(name.clone())
-                .or_insert(dep);
+            match combined.build_dependencies.get(name) {
+                Some(first) if *first != dep => {
+                    return Err(CmodError::VersionConflict {
+                        name: name.clone(),
+                        reason: format!(
+                            "member '{}' declares it in [build-dependencies] differently \
+                             from {}; a workspace locks one package per name",
+                            member.name, declared_by[name]
+                        ),
+                    })
+                }
+                Some(_) => {}
+                None => {
+                    declared_by.insert(name.clone(), format!("member '{}'", member.name));
+                    combined.build_dependencies.insert(name.clone(), dep);
+                }
+            }
         }
     }
     Ok(combined)
+}
+
+/// `path` with `.` dropped and each `..` folded into the directory before
+/// it, where there is one (`calc/../mkinc` is `mkinc`).
+fn lexically_normal(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
