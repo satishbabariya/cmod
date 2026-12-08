@@ -718,10 +718,11 @@ then its steps run, then its sources are scanned:
 **Local packages only, for now.** Steps run for local packages: the root,
 workspace members, and path dependencies reached only through them. A
 fetched package (reached through a git or vendored package, even by
-`path`) that has a step, is a tool, or is something a tool needs stops
-the build before anything is built: its code would run on your machine
-during the build, which will need your consent in the root manifest
-(`[security] build_tools`) in a later version. Cross builds (`--target`
-or `[toolchain] target` for another platform) with steps are not
-supported yet either, and fail before anything is built; under MSVC they
-stay unsupported.
+`path`, or inside a git checkout or vendored copy, even when your own
+package names it by `path`) that has a step, is a tool, or is something
+a tool needs stops the build before anything is built: its code would
+run on your machine during the build, which will need your consent in
+the root manifest (`[security] build_tools`) in a later version. Cross
+builds (`--target` or `[toolchain] target` for another platform) with
+steps are not supported yet either, and fail before anything is built;
+under MSVC they stay unsupported.

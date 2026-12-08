@@ -713,7 +713,8 @@ otherwise; the LSP server never runs one).
 **Local packages only, in this version.** Steps run for the root,
 workspace members and path dependencies reached only through them. A
 fetched package, one reached through a git or vendored package whatever
-its own declaration, that has a step, is a tool, or is in a tool's host
+its own declaration, or one inside a git checkout or vendored copy even
+when a local package declares it by path, that has a step, is a tool, or is in a tool's host
 closure stops the build before anything is built: running its code at
 build time will need the root's consent (`[security] build_tools`), which
 a later version adds. The error lists each such package with its
