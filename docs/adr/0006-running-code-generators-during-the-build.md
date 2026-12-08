@@ -8,96 +8,104 @@
 
 ADR 0003 gave cmod templates that it renders itself. It left out "running a
 program to produce a file", because that needs host-tool build-dependencies
-and a sandbox story. Porting LLVM past `Support` needs exactly that. Most of
+and a sandbox story. Porting LLVM past `Support` needs exactly that: most of
 LLVM includes `.inc` files that `llvm-tblgen` writes from `.td` files, and
 `llvm-tblgen` is built from `Support` and `TableGen` in the same tree.
-SerenityOS works the same way: its IPC and protocol generators are built as
-host tools (its "Lagom" build), and the headers they write are included by
-the system.
+SerenityOS's IPC and protocol generators are built as host tools in the
+same way (its "Lagom" build).
 
-What LLVM 19.1.7 does (`cd708029e0b2869e80abe31ddb175f7c35361f90`, paths
-under `llvm/`):
-
-- `include/llvm/IR/CMakeLists.txt:1-6` declares one step per output, such as
-  `tablegen(LLVM IntrinsicEnums.inc -gen-intrinsic-enums)` on
-  `Intrinsics.td`.
-- `cmake/modules/TableGen.cmake:24-37`: under Ninja the step passes
-  `-d <out>.d`, and CMake reads that depfile (`DEPFILE`) instead of globbing
-  every `.td` file. Lines 74-81 add `--write-if-changed`, except for
-  Visual Studio.
-- `CMakeLists.txt:867-869` turns `LLVM_USE_HOST_TOOLS` on when
-  cross-compiling. `cmake/modules/CrossCompile.cmake:122-140` then builds
-  the tool in a second, `NATIVE`, build tree, with `CONFIGURATION Release`.
+LLVM 19.1.7 (`cd708029e0b2869e80abe31ddb175f7c35361f90`, under `llvm/`)
+declares one step per output (`include/llvm/IR/CMakeLists.txt:1-6`), passes
+`-d <out>.d` under Ninja for CMake's `DEPFILE` and adds
+`--write-if-changed` (`cmake/modules/TableGen.cmake:24-37`, `:74-81`). When
+cross-compiling (`CMakeLists.txt:867-869`) it builds the tool in a second,
+`NATIVE`, Release tree (`TableGen.cmake:212-217`,
+`CrossCompile.cmake:122-140`), unless the `LLVM_TABLEGEN` cache variable
+names a host tool ("Saves building one when cross-compiling", lines
+200-201).
 
 ### What exists today
 
-On main at 2a411d7:
+On main at 38967c0:
 
-- **`[build-dependencies]` is parsed and never read.** The field is
-  `Manifest::build_dependencies` (`crates/cmod-core/src/manifest.rs:24-25`);
-  its other mentions are struct literals in tests. The resolver locks
-  `all_dependencies()` (`resolver.rs:128`), which is `[dependencies]` plus
-  `[target.*.dependencies]` (manifest.rs:1391-1399), and `--locked` checks
-  the same set (`resolver.rs:517`). So a build-dependency is never locked,
-  fetched or built (section 1 below). The docs say otherwise:
-  `docs/guide/configuration.md:103-110` ("Dependencies needed at build time
-  (e.g., code generators)") and the schema RFC's example,
-  `github.com/llvm/llvm-tblgen = "17.0"` (`rfc_unified_cmod_schema.md:37-38`).
-  All eleven cmod-ecosystem ports have an empty `[build-dependencies]` table
-  on `cmod-support`, and none has `[[generate]]` (checked through the GitHub
-  API).
-- **A binary package can only be an ordinary dependency.** It is built for
-  the build's triple: `build.rs:647` for path dependencies, `:819` for git
-  ones. Then `linkable_artifacts` (`commands/common.rs:734-740`) links its
-  `.a`, or else every `.o`, into the consumer, giving a duplicate `main`
-  (section 3).
+- **`[build-dependencies]` is parsed and never read.**
+  `Manifest::build_dependencies` (`crates/cmod-core/src/manifest.rs:24-25`)
+  appears outside tests only in `default_manifest` and
+  `default_workspace_manifest` (manifest.rs:1592, :1650). It has no
+  `skip_serializing_if`, so `cmod init` writes an empty
+  `[build-dependencies]` table, which is why all eleven cmod-ecosystem ports
+  have one on `cmod-support` (empty in each; none has `[[generate]]`;
+  checked through the GitHub API). The resolver locks `all_dependencies()`
+  (`resolver.rs:128`), `[dependencies]` plus `[target.*.dependencies]`
+  (manifest.rs:1391-1399), and `--locked` checks the same set
+  (`resolver.rs:517`). So a build-dependency is never locked, fetched or
+  built (1 below), although `docs/guide/configuration.md:103-110` and the
+  schema RFC's `github.com/llvm/llvm-tblgen = "17.0"`
+  (`rfc_unified_cmod_schema.md:37-38`) say otherwise.
+- **The resolver loses packages, and names are not authoritative**
+  (`crates/cmod-resolver/src/resolver.rs`):
+  - A dependency whose lock entry still matches is reused (229-259): the
+    entry is copied and the function returns, without reading the package's
+    manifest, so a second `cmod resolve` drops its dependencies (9 below).
+    `validate_lockfile` (513-538) checks only the root's declarations, so
+    `--locked` does not notice.
+  - The first package resolved under a name wins (line 212). A later
+    declaration is compared with it on neither URL nor version (10 below).
+    TOFU (276-303) catches another URL only if the trust database already
+    knows the name.
+  - `resolve_path_dep` (452-510) reads `path.join("cmod.toml")` from the
+    directory cmod runs in, not the declarer's; the build's walk uses the
+    declarer's (`commands/common.rs:942`). The git dependency loop skips
+    non-git entries (`commands/build.rs:779-781`), and
+    `build_path_dependencies` follows only a local package's path
+    dependencies (build.rs:621-627). A path dependency inside a git package
+    is locked and never built (11 below).
+- **A binary dependency** is built for the build's triple (`build.rs:647`,
+  `:819`) and linked into the consumer (`common.rs:734-740`, 3 below).
 - **One triple per build, one directory per profile.** `build_triple` is
-  `--target`, then `[toolchain] target`, then the host's
-  (`build.rs:2106-2114`); the host triple exists only as that fallback,
-  `default_target` (`build.rs:2116-2130`). Every package builds into
-  `build/<profile>` (`crates/cmod-core/src/config.rs:79-85`), whatever the
-  triple. Cache keys carry the target (`crates/cmod-cache/src/key.rs:106-107`);
-  the build state and the binaries do not. Section 3 shows one
-  `mkinc/build/debug/mkinc` that is arm64, then x86-64.
-- **`CXX` names the target compiler.** All three backends take their driver
-  from `CXX` (`crates/cmod-build/src/compiler.rs:427-429`, `:870-872`,
-  `:1261-1263`). Clang gets `--target=`. GCC ignores the triple and
-  cross-compiles through a prefixed `CXX` (compiler.rs:855-856).
-- **Hooks are the root's.** `[hooks]` (manifest.rs:740-759) is read from the
-  root manifest only (`build.rs:170-180`, `:205-215`). `run_hook` runs
-  `sh -c` in the root (`build.rs:2196-2243`). `--dry-run` turns hooks off
-  (`build.rs:50`). A dependency's hooks never run (section 4).
-- **Plugins are the root's, and their sandbox is a declaration, not an
-  isolation boundary.** Plugins come from the root's `.cmod/plugins` and
-  `[plugins]` (`commands/plugin.rs:281-305`). `run_plugin` enforces
-  `check_execute` (plugin.rs:165) and a timeout (plugin.rs:229-262).
-  `check_read`, `check_write` and `check_network`
-  (`plugin_sandbox.rs:192-270`) have no callers outside that file's tests,
-  and nothing reads `max_memory_mb` or `max_files`. Without a loadable
-  `plugin.toml` a plugin runs with no checks (plugin.rs:101, 179-185). The
-  child inherits cmod's environment and runs in the root (plugin.rs:200-207).
-- **`[[generate]]` (ADR 0003).** `GenerateEntry` is `template` + `output`
-  with `deny_unknown_fields` (manifest.rs:180-191). Headers are rendered
-  before scanning, at `build.rs:441` (root, path dependencies), `:837` (git
-  dependencies), `:1035` (workspace members) and `compile_commands.rs:80`.
-  Only changed headers are written, atomically, with a record in
-  `build/<profile>/gen/.cmod-generate.json`
-  (`crates/cmod-build/src/generate.rs:13-19`), never through a link in a
-  fetched package (generate.rs:21-27). The generated include directory is
-  exported (common.rs:1178-1181). With ADR 0004, a changed generated header
-  rebuilds exactly the units that include it.
-- **Trust.** TOFU compares a dependency's origin URL with the trust
-  database (`resolver.rs:276-303`) and records the first commit it saw
-  (`resolver.rs:396-405`). Later resolves check only the origin. It attests
-  nothing about the code.
+  `--target`, then `[toolchain] target`, then `default_target`
+  (`build.rs:2106-2114`), the triple cmod itself was compiled for, spelled
+  from `std::env::consts` (2116-2130): every x86-64 Linux is `-gnu`, musl
+  included, and Windows on ARM64 is `aarch64-unknown-windows`. Every package
+  builds into `build/<profile>` (`crates/cmod-core/src/config.rs:79-85`),
+  whatever the triple; cache keys carry it
+  (`crates/cmod-cache/src/key.rs:106-107`), binaries do not (3 below).
+- **A dependency's settings are its own.** `dependency_package`
+  (build.rs:1807-1830) uses the consumer's triple, profile and compiler,
+  and adds PIC when the consumer needs it. `cxx_standard`, `stdlib`,
+  `sysroot` and `[build]` come from the dependency's manifest
+  (build.rs:1870-1895); only the compiler family is the root's
+  (`use_root_compiler`, build.rs:1694-1718, ADR 0002). `FeaturePlan` keys git
+  packages by name (common.rs:290-296).
+- **`CXX` names the target compiler** for all three backends
+  (`crates/cmod-build/src/compiler.rs:427-429`, `:870-872`, `:1261-1263`).
+  Clang gets `--target=`; GCC cross-compiles through a prefixed `CXX`
+  (compiler.rs:855-856); MSVC finds `link.exe` next to `cl.exe`
+  (compiler.rs:1428) and libraries through the vcvars `LIB` and `INCLUDE`.
+- **Hooks and plugins are the root's.** `[hooks]` come from the root
+  manifest only (`build.rs:170-180`, `:205-215`); `--dry-run` turns them off
+  (`build.rs:50`). The plugin sandbox's `check_read`, `check_write` and
+  `check_network` (`plugin_sandbox.rs:192-270`) are called only by tests.
+- **`[[generate]]` (ADR 0003)** is `template` + `output` with
+  `deny_unknown_fields` (manifest.rs:180-191). Headers are rendered before
+  scanning (`build.rs:441`, `:837`, `:1035`, `compile_commands.rs:80`) into
+  `build/<profile>/gen/include/`, with a record in `.cmod-generate.json`
+  (`crates/cmod-build/src/generate.rs:13-19`), never through a link,
+  because a fetched package "can commit a `build/`" (generate.rs:21-27).
+- **Trust and policy.** TOFU records an origin URL per name and the first
+  commit seen (`resolver.rs:396-405`); it attests nothing about the code.
+  `[security] trusted_sources` (manifest.rs:706) is matched after stripping
+  `https://`, `http://`, a trailing `/` and `.git`
+  (`crates/cmod-security/src/policy.rs:255-280`), and only `cmod verify`
+  enforces it (`commands/verify.rs:369`).
 - **Dependencies can already run programs, through flags.** cmod-security
-  does not inspect flags (ADR 0005). In section 5, a git dependency's
-  `extra_flags` (`-fno-integrated-as -B<dir>`) make clang run a script
-  committed in that dependency: its checkout is always at
-  `build/deps/<name>` (`dep_repo_dir`, `resolver.rs:541-544`), so the path
-  is known in advance. So this ADR does not introduce build-time
-  code execution by dependencies. It makes it a feature, which needs a
-  policy.
+  does not inspect flags (ADR 0005). In 5 below a git dependency's
+  `-fno-integrated-as -B<dir>` makes clang run a script committed in it, at
+  the predictable `build/deps/<name>` (`dep_repo_dir`, `resolver.rs:541-544`).
+  `-fplugin=`, `-fpass-plugin=`, `-Xclang -load`, `-fuse-ld=` and
+  `--ld-path=` do the same with a file the package chose. This ADR does not
+  introduce build-time code execution by dependencies; it adds a supported
+  form of it.
 
 ## Fixtures
 
@@ -105,14 +113,10 @@ On main at 2a411d7:
 |---|---|---|
 | `mkinc` + `calc` | a 14-line C++ generator; a consumer that `#include`s its output | acceptance; written by the script, no files in the repository |
 | LLVM 19.1.7 TableGen | `llvm/` at the commit above, sparse, built by CMake | evidence only |
+| part 3 | one-function libraries in local git repositories | evidence for the resolver prerequisites |
 
-`mkinc` is what `llvm-tblgen` is from cmod's point of view: a package that
-builds one host binary, run on a declared input to write an `.inc` that a
-consumer includes. The LLVM slice shows what the small fixture lacks: a real
-tool's size (section 6), version skew between tool and input (7), inputs
-only the tool knows (8), and outputs rewritten on every run (9). It cannot
-be an acceptance fixture. Building `llvm-tblgen` takes 245 compiles and 22
-generator runs, and it cannot be a cmod package until `Support` and
+`mkinc` is `llvm-tblgen` from cmod's point of view. The LLVM slice shows
+what it lacks (6-8 below); it cannot be a cmod package until `Support` and
 `TableGen` are ported.
 
 ### Reproduction, part 1: cmod
@@ -223,12 +227,6 @@ cmod build -j 1; echo "exit=$?"
 echo "-- the table is written into the source tree: $(ls include/calc)"
 rm -rf include build
 cd ..
-echo "-- calc-hook as a path dependency of app"
-pkg app app static-lib
-printf '#define OP(name, n) int name##_id = n;\n#include "calc/ops.inc"\n' > app/src/app.cpp
-printf '\n[dependencies]\ncalc = { path = "../calc-hook" }\n' >> app/cmod.toml
-sed -i.bak 's/^type = "binary"/type = "static-lib"/' calc-hook/cmod.toml && rm calc-hook/cmod.toml.bak
-(cd app && cmod build -j 1 2>&1 | grep -E 'error')
 
 echo "== 5. a git dependency's extra_flags can already run a program from its tree"
 pkg flagsdep flagsdep static-lib && pkg flags-root root binary
@@ -248,11 +246,10 @@ printf '\n[dependencies]\nflagsdep = { git = "file://%s/flagsdep", version = "^1
 echo "-- flagsdep/tools/as ran: $(test -f ran && echo yes || echo no)"
 ```
 
-The run was on main at 2a411d7, on macOS arm64 with Homebrew clang 23.1.0.
+
+The run was on main at 38967c0, on macOS arm64 with Homebrew clang 23.1.0.
 cmod was built from that commit (`cargo build --release`), and Homebrew
-LLVM's `bin` was first on `PATH`. Paths are shortened to `./`. The runs
-share the user's object cache, so a unit an earlier run compiled shows as
-cached, with no `Compiled` line.
+LLVM's `bin` was first on `PATH`. Paths are shortened to `./`.
 
 ```
 == 1. [build-dependencies] is parsed and ignored
@@ -281,26 +278,23 @@ repo = "path:../mkinc"
 1 error generated.
 error: build failed: failed to compile: ./calc-dep/src/main.cpp
 -- the same, with a consumer that does not include the table
+    Compiled ./calc-dep/src/main.cpp
 duplicate symbol '_main' in:
 ld: 1 duplicate symbols
 clang++: error: linker command failed with exit code 1 (use -v to see invocation)
-error: build failed: linking failed
 -- mkinc's binary after a host build, then after --target x86_64-apple-darwin
 Mach-O 64-bit executable arm64
 Mach-O 64-bit executable x86_64
 == 4. a pre-build hook: works in the root, not in a dependency
     Building calc (debug)
      Running pre-build hook: (cd ../mkinc && cmod build -q) && mkdir -p include/calc && ../mkinc/build/debug/mkinc ops.def include/calc/ops.inc
+    Compiled ./calc-hook/src/main.cpp
       Linked ./calc-hook/build/debug/calc
-     Summary 1 modules (1 cached), 0.1s
+     Summary 1 modules (1 compiled), 0.2s
     Finished ./calc-hook/build/debug/calc
 exit=0
 add=0 sub=1 mul=2 
 -- the table is written into the source tree: ops.inc
--- calc-hook as a path dependency of app
-./app/../calc-hook/src/main.cpp:4:10: fatal error: 'calc/ops.inc' file not found
-1 error generated.
-error: build failed: failed to compile: ./app/../calc-hook/src/main.cpp
 == 5. a git dependency's extra_flags can already run a program from its tree
 exit=0
 -- flagsdep/tools/as ran: yes
@@ -311,7 +305,7 @@ exit=0
 ```sh
 #!/bin/sh
 # ADR 0006 reproduction, part 2: LLVM 19.1.7's TableGen, built by CMake.
-# macOS only (stat -f, the SDK workaround below). Needs git, cmake, ninja
+# macOS only (the SDK workaround below). Needs git, cmake, ninja
 # and clang on PATH. TBLGEN_NEW = a newer llvm-tblgen (Homebrew's). Run in
 # an empty directory.
 set -u
@@ -355,17 +349,10 @@ echo "== 8. inputs: the command line names one .td, the depfile the others"
 sed -e 's/^[^:]*://' -e 's/\\$//' IntrinsicEnums.inc.d | tr -s ' \n' '\n' |
   grep -v '^$' | sed "s#^$I/##" | awk '{n++; printf "%s ", $0} END {print "\n(" n " files)"}'
 
-echo "== 9. --write-if-changed keeps the output's mtime"
-T=tblgen/bin/llvm-tblgen
-for flag in --write-if-changed ""; do
-  before=$(stat -f %m IntrinsicEnums.inc); sleep 1
-  # shellcheck disable=SC2086
-  $T -gen-intrinsic-enums -I $I/llvm/IR -I $I $I/llvm/IR/Intrinsics.td -o IntrinsicEnums.inc $flag
-  echo "${flag:-(no flag)}: mtime $( [ "$(stat -f %m IntrinsicEnums.inc)" = "$before" ] && echo kept || echo changed)"
-done
 ```
 
-The same machine, with CMake 4.4.3 and Ninja:
+The same machine, with CMake 4.4.3 and Ninja. Part 2 does not run cmod, so
+it was not repeated at 38967c0:
 
 ```
 == 6. what building llvm-tblgen takes
@@ -392,46 +379,147 @@ exit=0
 == 8. inputs: the command line names one .td, the depfile the others
 llvm/CodeGen/SDNodeProperties.td llvm/CodeGen/ValueTypes.td llvm/IR/IntrinsicsAArch64.td llvm/IR/IntrinsicsAMDGPU.td llvm/IR/IntrinsicsARM.td llvm/IR/IntrinsicsBPF.td llvm/IR/IntrinsicsDirectX.td llvm/IR/IntrinsicsHexagon.td llvm/IR/IntrinsicsHexagonDep.td llvm/IR/IntrinsicsLoongArch.td llvm/IR/IntrinsicsMips.td llvm/IR/IntrinsicsNVVM.td llvm/IR/IntrinsicsPowerPC.td llvm/IR/IntrinsicsRISCV.td llvm/IR/IntrinsicsRISCVXCV.td llvm/IR/IntrinsicsRISCVXTHead.td llvm/IR/IntrinsicsRISCVXsf.td llvm/IR/IntrinsicsSPIRV.td llvm/IR/IntrinsicsSystemZ.td llvm/IR/IntrinsicsVE.td llvm/IR/IntrinsicsVEVL.gen.td llvm/IR/IntrinsicsWebAssembly.td llvm/IR/IntrinsicsX86.td llvm/IR/IntrinsicsXCore.td 
 (24 files)
-== 9. --write-if-changed keeps the output's mtime
---write-if-changed: mtime kept
-(no flag): mtime changed
+```
+
+### Reproduction, part 3: the resolver
+
+Appended to part 1's script, in the same directory (it uses `pkg`):
+
+```sh
+export CMOD_ALLOW_LOCAL_GIT_URLS=1 TOP=$PWD
+tag() { (cd "$1" && git init -q && git add -A &&       # tag <dir>: v1.0.0
+  git -c user.name=x -c user.email=x@example.com commit -qm v1 && git tag v1.0.0); }
+dep() { printf '%s = { git = "file://%s/%s", version = "^1" }\n' "$1" "$TOP" "$2"; }
+names() { grep -E '^(name|repo) =' cmod.lock | sed "s#file://$TOP/#file://./#" | paste - -; }
+c() { cmod --untrusted --no-cache "$@"; }    # --untrusted: no TOFU records
+
+echo "== 9. a second resolve drops the dependencies of a reused package"
+pkg b b static-lib; printf 'int b_f() { return 2; }\n' > b/src/b.cpp; tag b
+pkg a a static-lib; printf 'int b_f();\nint a_f() { return b_f() + 1; }\n' > a/src/a.cpp
+{ echo; echo '[dependencies]'; dep b b; } >> a/cmod.toml; tag a
+pkg root root binary
+printf 'int a_f();\nint main() { return a_f() == 3 ? 0 : 1; }\n' > root/src/main.cpp
+{ echo; echo '[dependencies]'; dep a a; } >> root/cmod.toml
+cd root || exit 2
+c resolve -q; echo "-- first resolve, exit=$?:"; names
+c resolve -q; echo "-- second resolve, exit=$?:"; names
+c build -q 2>&1 | grep -E '^error'
+c --locked build -q 2>&1 | grep -E '^error'
+cd "$TOP" || exit 2
+
+echo "== 10. a transitive declaration takes the root's name"
+pkg good zz static-lib; printf 'int zz_f() { return 0; }\n' > good/src/z.cpp; tag good
+pkg evil zz static-lib; printf 'int zz_f() { return 666; }\n' > evil/src/z.cpp; tag evil
+pkg aaa aaa static-lib; printf 'int aaa_f() { return 0; }\n' > aaa/src/a.cpp
+{ echo; echo '[dependencies]'; dep zz evil; } >> aaa/cmod.toml; tag aaa
+pkg hijack root binary; printf 'int main() { return 0; }\n' > hijack/src/main.cpp
+{ echo; echo '[dependencies]'; dep aaa aaa; dep zz good; } >> hijack/cmod.toml
+(cd hijack && c resolve -q; echo "resolve exit=$?"; names)
+
+echo "== 11. a path dependency inside a git package"
+pkg g g static-lib; pkg g/sub sub static-lib
+printf 'int sub_f() { return 0; }\n' > g/sub/src/s.cpp
+printf 'int sub_f();\nint g_f() { return sub_f(); }\n' > g/src/g.cpp
+printf '\n[dependencies]\nsub = { path = "sub" }\n' >> g/cmod.toml; tag g
+pkg groot root binary; printf 'int g_f();\nint main() { return g_f(); }\n' > groot/src/main.cpp
+{ echo; echo '[dependencies]'; dep g g; } >> groot/cmod.toml
+cd groot || exit 2
+c resolve -q; echo "resolve exit=$?"; names
+c build -q 2>&1 | grep -E '^error'
+echo "-- sub built: $(test -d build/deps/g/sub/build && echo yes || echo no)"
+```
+
+The same machine and cmod as part 1:
+
+```
+== 9. a second resolve drops the dependencies of a reused package
+-- first resolve, exit=0:
+name = "a"	repo = "file://./a"
+name = "b"	repo = "file://./b"
+-- second resolve, exit=0:
+name = "a"	repo = "file://./a"
+error: build failed: linking failed
+error: build failed: linking failed
+== 10. a transitive declaration takes the root's name
+resolve exit=0
+name = "aaa"	repo = "file://./aaa"
+name = "zz"	repo = "file://./evil"
+== 11. a path dependency inside a git package
+resolve exit=0
+name = "g"	repo = "file://./g"
+name = "sub"	repo = "path:sub"
+error: build failed: linking failed
+-- sub built: no
 ```
 
 ### What the output shows
 
-1. **`[build-dependencies]` does nothing.** The lock is empty, `mkinc` is
-   never built, and the include fails. The same entry under `[dependencies]`
-   is locked (section 3).
-2. **`[[generate]]` rejects unknown keys.** That is useful: a manifest using
-   this ADR's syntax fails on an older cmod instead of building without its
-   headers.
+1. **`[build-dependencies]` does nothing**: empty lock, no `mkinc`.
+2. **`[[generate]]` rejects unknown keys**, so an older cmod fails loudly.
 3. **An ordinary dependency is the wrong edge.** `mkinc` is built for the
-   target. After `--target x86_64-apple-darwin` the same path holds an
-   x86-64 binary. Rosetta 2 would run it and hide the bug; on Linux x86-64
-   targeting aarch64 it would not run. Its `main` is also linked into the
-   consumer.
-4. **Hooks are the only way today, and they do not compose.** The root's
-   hook works, by running cmod inside cmod and writing into the source tree.
-   When the package is a dependency, its hook does not run and its
-   consumer's build fails.
+   target: after `--target x86_64-apple-darwin` the same path holds an
+   x86-64 binary (Rosetta 2 would run it and hide the bug). Its `main` is
+   also linked into the consumer.
+4. **Hooks are the only way today.** The root's hook works by running cmod
+   inside cmod and writing into the source tree. A dependency's hooks never
+   run (Context), so it does not compose.
 5. **A git dependency can already run a program during the build**,
-   through flags cmod passes on unchecked.
-6. **`llvm-tblgen` is a project, and its own build runs a generator.** It is
-   245 compiles, 147 of them `Support`. Partway through, `llvm-min-tblgen` is
-   built and run 22 times to write headers `llvm-tblgen` includes.
+   through flags cmod passes on unchecked, with no `[security]` entry.
+6. **`llvm-tblgen` is a project**: 245 compiles, 147 of them `Support`, and
+   `llvm-min-tblgen` is built and run 22 times inside it.
 7. **The tool must be built from the locked source.** Homebrew's
-   `llvm-tblgen` 23 rejects 19.1.7's `Intrinsics.td`. A tool from `PATH`
-   would work or fail depending on the machine.
-8. **The declared input is not the whole input.** The command line names
-   `Intrinsics.td`. The depfile lists the 24 other `.td` files the tool
-   read, and not that one.
-9. **Some tools rewrite their outputs on every run.** Without
-   `--write-if-changed`, the mtime changes when the content does not.
+   `llvm-tblgen` 23 rejects 19.1.7's `Intrinsics.td`.
+8. **The declared input is not the whole input.** The depfile lists 24
+   `.td` files, `llvm/CodeGen/` ones among them, and not `Intrinsics.td`.
+   Once LLVM is split into packages, some of those are in another package.
+9. **A re-resolve loses transitive packages.** The second lock has no `b`.
+   The build fails to link, and `--locked` fails the same way instead of
+   saying the lock is out of date.
+10. **A name is not a package.** The root asked for `zz` from `good`; the
+    lock has `zz` from `evil`, exit 0. The run used `--untrusted`; without
+    it, on a fresh CI runner, TOFU would record `evil` as `zz`'s origin.
+11. **A git package cannot use a path sub-package.** `sub` is locked with a
+    path relative to the root, and never built.
 
 ## Decision
 
-In this section, "section N" is a section of this Decision and "N above"
-an item of "What the output shows".
+"Section N" is a section of this Decision; "N above" is an item of "What
+the output shows".
+
+### Prerequisites: resolver fixes
+
+These are bugs on main (9-11 above), each fixed in its own change before
+this design, because its lock and consent rules depend on them.
+
+- **P1. A reused lock entry is still followed.** The resolver reads the
+  package's manifest (from its checkout, fetching the locked commit if
+  needed) and resolves its dependencies, so a re-resolve locks what a
+  resolve without a lock does.
+- **P2. `--locked` checks the whole graph.** `validate_lockfile` checks every
+  package reachable from the root, through every kind of edge, against its
+  declarations. A missing one is "lockfile out of date".
+- **P3. One name, one package.** Every later declaration of a resolved name
+  must name the same repository (normalised, below) or path, and its
+  constraint or pin must accept the commit already chosen; otherwise
+  resolution fails naming both declarers. The resolver stays greedy, so this
+  can reject a graph another choice would satisfy; the error says to
+  constrain the name in the root. It holds across edge kinds, so a tool and
+  the package whose `.td` files it reads cannot drift apart (7 above).
+- **P4. Path dependencies belong to their declarer.** A path is resolved from
+  the declarer's directory, as the walk already does. In a fetched package
+  it must stay inside the checkout (no `..` out of it, no absolute path),
+  and the package it names is built.
+
+**URL normalisation** (P3, section 9): strip the scheme (`https`, `http`,
+`ssh`, `git`, `file`) and any user, turn `git@host:path` into `host/path`,
+lower-case the host, strip a trailing `/` and `.git`. `trusted_sources`
+moves to the same function.
+
+Addressing one package inside a multi-package git repository is **not**
+decided here (Open questions). With P4 a git package can use its own
+sub-packages by path, which is enough for an LLVM port whose root package
+depends on `support/` and `tablegen/` by path, but not for a consumer that
+wants only `Support`.
 
 ### 1. Host tools are `[build-dependencies]`
 
@@ -440,24 +528,19 @@ an item of "What the output shows".
 mkinc = { path = "../mkinc" }
 ```
 
-- An entry has `[dependencies]` syntax (version, git, rev, tag, path,
-  features). It must resolve to a package with `[build] type = "binary"`.
-  Anything else is an error naming the entry.
-- It gives **one executable to the steps of the package that declares it**,
-  and nothing else. No include directories, BMIs, objects or features reach
-  the declaring package or its consumers. Importing one of its modules is
-  an unresolved import, as for any package that is not a dependency.
-  The duplicate `main` of 3 above cannot happen.
-- It is built for the **host** (section 5), with everything it needs: its
-  `[dependencies]`, its own `[build-dependencies]`, and its own steps.
-  `llvm-tblgen` running `llvm-min-tblgen` (6 above) is a build-dependency
-  inside a host build.
-- **Cycles are errors.** The package graph over both kinds of edge must be
-  acyclic. A package that needs itself as a tool, directly or not, fails
-  resolution, and the error names the cycle. LLVM has the same constraint,
-  hence `llvm-min-tblgen`.
-- There is no `[target.*.build-dependencies]`. Steps are unconditional
-  (Open questions).
+- An entry has `[dependencies]` syntax and must resolve to a
+  `type = "binary"` package; anything else is an error naming the entry.
+- It gives **one executable to the steps of the declaring package**, and
+  nothing else: no include directories, BMIs, objects or features. The
+  duplicate `main` of 3 above cannot happen.
+- It is built for the **host** (section 5) with its **host closure**: its
+  `[dependencies]`, its own `[build-dependencies]` and their steps
+  (`llvm-tblgen` running `llvm-min-tblgen`, 6 above).
+- **No `shared-lib` package in a host closure.** Tools link statically and
+  start without an rpath or a DLL beside them; cmod handles neither today.
+- **Cycles over both kinds of edge are errors** naming the cycle (LLVM has
+  the same constraint, hence `llvm-min-tblgen`). There is no
+  `[target.*.build-dependencies]` (Open questions).
 
 ### 2. A generator step is a `[[generate]]` entry with `tool`
 
@@ -481,18 +564,14 @@ outputs = ["llvm/IR/IntrinsicEnums.inc"]
 depfile = true
 ```
 
-- An entry has either `template` (ADR 0003, unchanged) or `tool`, never
-  both. One table keeps everything generated before scanning in one place,
-  with one output namespace. An older cmod rejects `tool` (2 above). A new
-  top-level table would be silently ignored: `Manifest` does not deny
-  unknown keys.
-- `tool` is a key of the same manifest's `[build-dependencies]`.
-- `args` is the argument vector. **There is no shell.** The tool is run
-  directly, the same way on Windows. `run_hook`'s `sh -c` is not reused.
-- **Placeholders** in `args` expand to absolute paths. `{inputs}` and
-  `{outputs}` must be a whole argument; the others may be part of one
-  (`"{root}/include"`). `{{` and `}}` are literal braces. Any other `{name}`
-  is a load error.
+- An entry has either `template` (ADR 0003) or `tool`. One table keeps one
+  output namespace, and an older cmod rejects `tool` (2 above); a new
+  top-level table would be silently ignored.
+- `tool` is a key of the same manifest's `[build-dependencies]`. `args` is
+  the argument vector: **there is no shell**, on any platform.
+- **Placeholders** expand to absolute paths. `{inputs}` and `{outputs}` must
+  be a whole argument; `{{` and `}}` are braces; any other `{name}` is a
+  load error.
 
   | Placeholder | Expands to |
   |---|---|
@@ -500,341 +579,341 @@ depfile = true
   | `{output}`, `{outputs}` | the same for outputs, at their staging paths (section 4) |
   | `{depfile}` | where the tool writes its depfile; only with `depfile = true` |
   | `{root}` | the package root |
-  | `{gen}` | the staging include directory, for tools that take an output directory |
+  | `{dep:<name>}` | the root of `<name>`, a `[dependencies]` or `[build-dependencies]` key of the declaring package |
+  | `{gen}` | the staging output directory |
 
-- `inputs`: files relative to the package root, no globs. Each must exist,
-  inside the package and outside `build/`. The list may be empty.
-- `outputs`: one or more paths relative to the generated include directory,
-  under the normalisation and collision rules of template outputs: no two
-  entries write one file.
-- `depfile`: default `false`.
+  `{dep:<name>}` lets a step read another package's files, such as
+  `llvm/CodeGen/ValueTypes.td` (8 above) once LLVM is split, or a tool's
+  data files (`{dep:<tool>}`).
+- `inputs`: relative to the package root or starting with `{dep:<name>}/`,
+  no globs, each existing and outside any `build/`. May be empty.
+- `outputs`: relative to the generated include directory, under the rules
+  of template outputs. `depfile`: default `false`.
 
 ### 3. Inputs and outputs
 
-- **Declared inputs** are hashed into the step's record (section 7).
-- **Depfile inputs.** With `depfile = true`, the tool must write a
-  Make-format depfile at `{depfile}`. If it does not, the step fails. ADR
-  0004's parser (`depfile.rs`) reads it, and the files it names become
-  inputs of the step. Paths inside the package are stored relative to it.
-- **Undeclared inputs are not detected.** A step that reads a file it does
-  not declare or list in its depfile is not rerun when that file changes.
-  cmod cannot see reads without a sandbox. Two things limit the damage. The
-  step runs in an empty directory, so a relative path to an undeclared file
-  fails rather than working by accident. And `cmod build --force` reruns
-  every step.
-- **Outputs.** Each declared output must exist after a successful run; each
-  missing one is named. Any other file left in the staging directory, except
-  the depfile, is an **undeclared output**, and the build fails naming it: a
-  consumer that included it would build here and fail in a clean tree.
-  Writes outside the staging directory are not detected (section 9).
-- **Failure.** A non-zero exit fails the build. cmod prints the step's
-  stderr, tool and expanded arguments. Nothing from that run is installed,
-  so the previous outputs stay, matching the record.
+- **Declared inputs** are hashed into the step's record (section 7). With
+  `depfile = true` the tool must write a Make-format depfile, or the step
+  fails; ADR 0004's parser reads it, and the files it names are inputs too.
+- **Undeclared inputs are not detected**: cmod cannot see reads without a
+  sandbox. The empty working directory makes a relative path to one fail
+  rather than work by accident, and `--force` reruns every step.
+- **Outputs.** cmod creates each declared output's parent directory in
+  staging before the run (tblgen does not). Each must exist afterwards.
+  Any other file left in staging, except the depfile and anything under
+  `tmp/`, is an **undeclared output** and fails the build: a consumer that
+  included it would fail in a clean tree.
+- **Failure.** A non-zero exit fails the build with the step's stderr, tool
+  and arguments. Nothing from that run is installed.
 
 ### 4. When steps run, and where outputs go
 
-- For each package, in the build's existing order:
-  1. its build-dependencies' host builds;
-  2. its template entries, then its tool steps;
-  3. scanning and compiling.
-
-  Steps run where templates run today (`build.rs:441`, `:837`, `:1035`), so
-  the root, path and git dependencies, and workspace members all get them.
-- A package's steps are independent. An input may not be under `build/`, so
-  no step reads another's output (Open questions). They may run in
-  parallel, within `-j`.
-- **Staging.** A step runs in an empty directory,
-  `build/<profile>/gen/.steps/<n>/`, where `{output}`, `{depfile}` and
-  `{gen}` point. After a successful run each output is compared with the
-  installed file under `build/<profile>/gen/include/` and moved into place
-  only if it differs, through `generate_headers`' write path (which refuses
-  links in fetched packages). Then staging is removed. An unchanged output
-  keeps its mtime whatever the tool did (9 above), and a failed run never
-  leaves a half-written header where it can be included.
-- Outputs never go into the source tree. They are exported with the
-  generated include directory, as template outputs are.
+- Per package, in the build's existing order: its build-dependencies' host
+  builds, its templates, its tool steps, then scanning. Steps run where
+  templates do (`build.rs:441`, `:837`, `:1035`), so every kind of package
+  gets them. A package's steps are independent (no input under `build/`)
+  and run in parallel within `-j`.
+- **Staging.** A step runs in an empty `build/<profile>/gen/.steps/<n>/`
+  with a `tmp/` inside. Each output is then compared with the installed one
+  under `build/<profile>/gen/include/` and moved into place only if it
+  differs, through `generate_headers`' link-refusing write path, so an
+  unchanged output keeps its mtime, which LLVM gets from `--write-if-changed`. A move that fails (on
+  Windows, a file held open) fails the build naming the file, and the
+  record is not updated, so the next build retries. Outputs never go into
+  the source tree; they are exported like template outputs.
 
 ### 5. Host builds
 
-- **Triple:** the host's (`default_target`, build.rs:2116), whatever
-  `--target` and `[toolchain] target` say. The host build's `cfg(...)`
-  context (ADR 0003) is the host triple, `release`, the root compiler
-  family, and the build-dependency's own features. The root's `--features`
-  never reach it: host and target instances resolve features separately, as
-  in Cargo's resolver v2.
-- **Profile: always `release`.** LLVM builds native tools in Release
-  (CrossCompile.cmake:134), and has `LLVM_OPTIMIZED_TABLEGEN` because a
-  debug TableGen is slow. A fixed profile also lets debug and release
-  builds share one tool build. Cargo's default for build scripts is the
-  opposite (`opt-level = 0`), but generators like TableGen are not small
-  scripts.
-- **Compiler:** the root's family (ADR 0002).
-  - `HOST_CXX`, when set, is the host driver for every backend.
-  - Otherwise Clang uses the target build's driver with
-    `--target=<host triple>`.
-  - GCC and MSVC use the target's `CXX` only in a native build. In a cross
-    build, `CXX` is the cross compiler (Context), and cmod cannot guess the
-    native one. A cross build with GCC or MSVC, tools, and no `HOST_CXX`
-    fails before building anything, and the error names `HOST_CXX`.
-  - No manifest's `[toolchain] sysroot` or `target` applies to a host build.
-- **Directory:** `<package root>/build/host/release/`, holding the host
-  build's objects, BMIs, build state, `gen/` and binary. It never shares
-  `build/<profile>/` with a target build, even when the triples match.
-- **A package used both ways is built twice**, once per instance, from the
-  same locked commit. An LLVM port compiles `Support` for `llvm-tblgen` and
-  again for the target, as LLVM's own cross builds do (Open questions).
-- The consumer gets the binary's path, `build/host/release/<package name>`
-  (`.exe` on Windows).
+- **Host triple:** the host compiler's default, not `default_target`
+  (Context): Clang's `-print-target-triple` without `--target`, GCC's
+  `-dumpmachine`, MSVC's `Host<arch>\<arch>` directory of `cl.exe`.
+  `HOST_TARGET` overrides it. The `cfg(...)` context (ADR 0003) is that
+  triple, `release`, the root compiler family and the package's own
+  features.
+- **Profile: always `release`.** LLVM builds native tools in Release, and
+  has `LLVM_OPTIMIZED_TABLEGEN` because a debug TableGen is slow. Debug and
+  release builds then share one tool build.
+- **Compiler:** the root's family (ADR 0002). `HOST_CXX`, when set, is the
+  driver. Otherwise Clang uses the target driver with
+  `--target=<host triple>`, and GCC uses `CXX` in a native build only; a
+  GCC cross build with tools and no `HOST_CXX` fails up front naming it.
+  **MSVC cross builds with tools are an error here**: a cross vcvars
+  environment's `LIB` and `INCLUDE` are the target's, so a host `cl.exe` is
+  not enough (Open questions). Native MSVC uses the environment as it is.
+- **Settings** are a dependency's today (Context), with no `sysroot`,
+  `target`, `--target`, `--features` or PIC from anywhere else.
+  `FeaturePlan` keys packages by (name, host or target), as Cargo's
+  resolver v2 keeps host and target features apart.
+- **Directory**, keyed by triple and compiler family, so two roots building
+  one local package with different compilers do not thrash it:
+  `<package root>/build/host/<triple>-<compiler>/` for a local package, and
+  `<root>/build/host/<triple>-<compiler>/<name>-<commit, 12 hex>/` for a
+  fetched one, **outside its checkout**: a committed `build/` is never read.
+  That is about 30 characters deeper than `build/deps/<name>/build/debug/`,
+  and objects keep the flat names of #178 (Windows `MAX_PATH`).
+- **A package used both ways is built twice**, from one locked commit (P3).
+  An LLVM port compiles `Support` for `llvm-tblgen` and again for the
+  target, as LLVM's cross builds do.
+- **The tool** is `<host directory>/<package name>` (`.exe` on Windows). Its
+  hash is recorded when it is linked and checked before each run; a
+  mismatch relinks it instead of running what is there.
 
 ### 6. Resolution and the lockfile
 
-- The resolver locks `[dependencies]`, every `[target.*.dependencies]` and
-  `[build-dependencies]`, transitively: a dependency's build-dependencies
-  are locked because they are built. The TOFU origin check applies to them
-  as to any git package.
-- **The lockfile format does not change.** A build-dependency is one
-  `[[package]]` like any other; a package used both ways has one entry, so
-  both instances build one commit. `deps` keeps listing normal dependencies
-  only, and no field is added; the integrity hash is unchanged.
-- **The build's walk learns the build edges from the manifests**, as it
-  learns features (ADR 0003, section 2). Today it treats `deps` as target
-  edges when it cannot read a manifest (`commands/common.rs:971-977`), and
-  builds for the target every locked package it does not rule out
-  (common.rs:983-992). A package reached only through build edges must be
-  ruled out of the target build, or it would be built for the target and
-  linked, as in 3 above.
-- **Existing locks do not change.** A graph without build-dependencies
-  resolves to the same lock, byte for byte, including all eleven ports. A
-  manifest that already declares build-dependencies gains their entries on
-  its next resolve, and until then `--locked` fails with the existing
-  "lockfile out of date" error, correctly, since the lock does not pin the
-  tool.
-- `cmod tidy` counts a build-dependency as used when a step names it.
-  `cmod deps --tree` shows them, marked. `cmod audit` covers them. The SBOM
-  lists them with CycloneDX `scope: excluded`, because they are run, not
-  shipped.
+- The resolver locks `[dependencies]`, `[target.*.dependencies]` and
+  `[build-dependencies]`, transitively, under P1-P4 and TOFU.
+- **`LockedPackage` gains `build_deps`**, the names of the package's
+  build-dependencies, with `skip_serializing_if = "Vec::is_empty"`.
+  `integrity_hash` hashes it only when non-empty; it hashes field by field
+  (`lockfile.rs:155-194`), so a lock without build-dependencies is
+  byte-identical, integrity included.
+- Readers of the lock alone get the build edges: the walk's fallback
+  without a manifest (a package reached only through `build_deps` is never
+  built for the target, 3 above), `cmod sbom` (`sbom.rs:114`, CycloneDX
+  `scope: excluded`), `deps --tree`, `audit`, `vendor` and consent (section
+  9: packages with `build_deps` and the host closures of what they name).
+- A manifest that already declares build-dependencies gains entries on its
+  next resolve; until then `--locked` fails (P2), since the lock does not
+  pin the tool.
 
 ### 7. Incremental builds and caching
 
 - **The record.** ADR 0003's `.cmod-generate.json` gains, per step: the
-  tool's identity (the hash of the binary as built); the expanded arguments,
-  with the package root and build directory as markers so a moved checkout
-  keeps its record; the environment of section 8; each input's hash and
-  each depfile input's path, hash and mtime; each output's hash.
-- **A step reruns when** an output is missing or edited, the tool's hash
-  changed, the arguments or environment changed, a declared or depfile
-  input changed (mtime, then hash, as in ADR 0004), the step is new, or
-  `--force` is given. `touch` alone reruns nothing. A tool relinked to the same bytes reruns
-  nothing, and `link_key` (ADR 0005) already skips that relink. The binary
-  hash is never compared across machines, so it does not matter that tool
-  builds are not reproducible.
-- **Consumers** need nothing new. A changed output is a changed header to
-  the units that include it (ADR 0004).
-- **Step outputs never enter the local or remote artifact cache.** A
-  shareable key would need a machine-independent tool identity, and a shared
-  entry would carry one machine's tool output into another's build.
-  Host-tool *compiles* are ordinary compiles and do use the cache, under
-  keys with the host triple and the release profile. A fresh checkout
-  restores `llvm-tblgen`'s objects, relinks, and reruns its steps.
-- **The key format does not change.** A package with no steps and no
-  build-dependencies keeps every key.
+  tool's hash; the arguments, with package roots and the build directory as
+  markers so a moved checkout keeps its record; the environment of section
+  8; the hashes of declared inputs, and the path, hash and mtime of depfile
+  inputs; each output's hash.
+- **A step reruns when** an output is missing or edited, the tool's hash,
+  the arguments or the environment changed, an input changed (mtime, then
+  hash, as in ADR 0004), the step is new, or `--force` is given. `touch`
+  alone, or a tool relinked to the same bytes, reruns nothing. Consumers
+  need nothing new: a changed output is a changed header (ADR 0004).
+- **Step outputs never enter the artifact caches**: a shared entry would
+  carry one machine's tool output into another's build. This is for
+  correctness, and does not keep a tool away from the cache (section 9).
+  Host compiles use the cache under keys with the host triple and
+  `release`. The key format does not change.
 
 ### 8. Environment
 
-A step runs as `<tool> <args...>` in its empty staging directory, with
-stdin from the null device, stdout and stderr captured (shown on failure,
-and at `--verbose`), and no time limit, like a compile. Its environment is
-cleared to:
+A step runs `<tool> <args...>` in its staging directory, stdin from the
+null device, output captured (shown on failure and at `--verbose`), with no
+time limit, and an environment cleared to:
 
-- `PATH`, inherited, because a tool may run others, and `SystemRoot` on
-  Windows;
-- `TMPDIR`, `TMP` and `TEMP`, pointing into staging;
-- `LC_ALL=C` and `SOURCE_DATE_EPOCH=0`;
-- `CMOD_HOST`, `CMOD_TARGET` (the triple the outputs are for),
-  `CMOD_PROFILE`, `CMOD_COMPILER` and `CMOD_PACKAGE`.
+- `PATH`, inherited, because a tool may run others;
+- on Windows, `SystemRoot`, `windir`, `PATHEXT` and `COMSPEC`, without which
+  process creation and DLL loading fail (not `USERPROFILE` or `HOME`);
+- `TMPDIR`, `TMP` and `TEMP`, pointing at staging's `tmp/`;
+- `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`, and `CMOD_HOST`, `CMOD_TARGET` (the
+  triple the outputs are for), `CMOD_PROFILE`, `CMOD_COMPILER`,
+  `CMOD_PACKAGE`.
 
-All of these except `PATH` are part of the record. So a cross build reruns
-steps a native build ran, even though both share `build/<profile>/gen/`.
-
-Steps must not use the network, and **cmod does not enforce that**. There
-is no cross-platform mechanism (Open questions). The cleared environment
-and the empty directory serve determinism, not security.
+All but `PATH` are part of the record, so a cross build reruns steps a
+native build ran. Steps must not use the network, and **cmod does not
+enforce that**. The cleared environment serves determinism: a secret in a
+variable is removed, one in a file is not (section 9).
 
 ### 9. Security
 
-A step runs code from two packages: the one that declares it and the one
-that provides the tool. For the user's own packages that is like a hook.
-For a git dependency it is a third party's program running on the user's
-machine. 5 above shows a git dependency doing that today, through flags.
-This ADR adds a supported way, under a rule:
+A step runs code from its declarer, the tool's package and the tool's host
+closure. For the user's own packages that is like a hook; for a fetched
+package it is a third party's program on the user's machine.
 
-- **Local packages need no consent.** The root, workspace members and path
-  dependencies run their steps and tools.
-- **Git packages need the root's consent.** A git package, fetched or
-  vendored, that declares a step or provides a tool must be listed in the
-  root manifest:
+**Consent is a review record, not a boundary.** 5 above shows any git
+dependency running a program today through flags, with no entry anywhere,
+and this ADR leaves that path open. Closing it needs a policy on fetched
+packages' flags, and a deny-list is never complete (`-B`, `-fplugin=`,
+`-fpass-plugin=`, `-Xclang -load`, `-fuse-ld=`, `--ld-path=`, `-specs=`,
+`-Wl,-plugin`, `--config`, response files); that is a separate decision
+(Open questions). The rule below makes the supported path visible and
+opt-in. It does not stop a hostile dependency.
+
+- **Locality is decided by origin.** Local packages are the root, workspace
+  members, and path dependencies reached only through local packages.
+  Anything reached through a git or vendored package is fetched, whatever
+  its declaration, so a git package cannot avoid consent by moving its step
+  or tool into a path sub-package.
+- **A fetched package that declares a step, provides a tool, or is in a
+  tool's host closure needs consent:**
 
   ```toml
   [security]
   build_tools = ["github.com/cmod-ecosystem/llvm-project"]
   ```
 
-  Without it the build fails before any host tool is built or any step
-  runs, listing each package, its steps (tool and expanded arguments), and
-  the line to add. Only the root's `[security]` counts, and `--untrusted`
-  does not bypass it. Consent is per package name, at whatever commit the
-  lock pins: the lock diff of `cmod update` is the review point, as for every
-  other line of a dependency's code. `cmod audit` lists every package that
-  runs code at build time, and whether it is listed.
-- **There is no sandbox, and cmod does not claim one.** A listed package
-  can read and write anything the user can, and use the network. The plugin
-  sandbox is not reused: it enforces only a declared capability and a
-  timeout (Context), so reusing it would advertise protection it does not
-  give.
-- **A dry run runs nothing.** It builds no tool and runs no step, as it runs
-  no hook today (build.rs:50).
-- **Step outputs stay out of shared caches** (section 7). A listed package
-  cannot use the cache to reach other projects.
-
-What others do:
-
-| Tool | Build-time code from dependencies | Consent | Isolation |
-|---|---|---|---|
-| Cargo | `build.rs` and proc macros of every crate | none | none |
-| CMake | `add_custom_command`, `execute_process` in anything `FetchContent` pulls in | none | none |
-| Meson | `custom_target` in subprojects, `native: true` executables | none | none |
-| Bazel | genrules in external repositories | none | sandbox for hermeticity (declared inputs), not presented as a defence against hostile code |
-| cmod, this ADR | steps and tools of git packages | root's `[security] build_tools` | none |
+  Entries are normalised repository URLs (Prerequisites), matched
+  **exactly against the URL of the package actually resolved**, never its
+  name. A path sub-package is covered by its repository's entry. No
+  patterns: `github.com/*` would consent to a whole host. `build_tools` is
+  independent of `trusted_sources`, which says where packages may come
+  from, not which may run code.
+- **Without consent** the build fails before any host tool is built or step
+  runs, listing per package its URL and locked commit, its steps (tool and
+  arguments), the tool's whole host closure, and the line to add. Only the
+  root's `[security]` counts; `--untrusted` does not bypass it.
+  `cmod audit` prints the same list, with whether each is listed.
+- **Changes need new consent.** Consent names a repository; the lock pins a
+  commit. The `build_tools` line is consent for the first lock and for a
+  newly listed URL. After that, a `cmod resolve` or `cmod update` that
+  changes the commit of a locked package that runs at build time, or adds a
+  package to a locked tool's closure, fails unless `--allow-build-tools` is
+  given, and lists the changes.
+- **Every command that runs a step checks consent** (`build`, `test`, `run`,
+  `compile-commands`). The LSP server never runs a step. **A dry run runs
+  nothing**, as it runs no hook today (build.rs:50).
+- **There is no sandbox.** A consented tool can read and write anything the
+  user can, and use the network: other checkouts under `build/deps/`
+  (`ensure_dep_on_disk`, common.rs:783-812, checks HEAD only, so an edit
+  stays), other host tools, the local artifact cache
+  (which other projects read and `cmod cache push` uploads), the trust
+  database, and secrets in files: `~/.ssh`, `~/.git-credentials`, and on CI
+  the token `actions/checkout` leaves in `.git/config` unless
+  `persist-credentials: false`. A CI job that runs a consented fetched tool
+  runs it with the job's credentials. The plugin sandbox is not reused: it
+  would advertise protection it does not give (Context).
 
 ### 10. Commands, workspaces, distributed builds
 
-- **`--dry-run`** reports host builds' units, marked `host`, and one line
-  per step with its reason: `outputs missing`, `tool would be rebuilt`,
-  `tool changed`, `arguments changed`, `input changed: <path>`,
-  `output edited: <path>` or `new step`. Consumers' units are marked through
-  the headers they last included, as for templates.
-- **`cmod explain`** does not change. It reaches steps through included
-  headers (ADR 0004).
-- **`cmod plan`** gains a `generate` array, with tool path, arguments,
-  inputs and outputs. It is omitted when empty.
-- **`cmod compile-commands`** renders templates, as it does today. It runs a
-  tool step only when the tool is already built and up to date, and never
-  builds one, just as it fetches nothing. Otherwise it warns and names
-  `cmod build`. Host builds of local packages add entries with
-  `--target=<host>`, after the target entries.
-- **`cmod emit-cmake`**, in a native context, writes `add_executable` for
-  each tool package and `add_custom_command(OUTPUT ... COMMAND
-  $<TARGET_FILE:tool> ... DEPENDS tool <inputs> [DEPFILE ...]
-  WORKING_DIRECTORY ... VERBATIM)` for each step. In a cross context it
-  fails and names the steps: one CMake tree has one toolchain, which is why
-  LLVM configures a second (CrossCompile.cmake:122-140).
-- **Workspaces.** Members are local, so their steps need no consent. A
-  member may be a build-dependency by path, and its host instance builds
-  in `<member>/build/host/release/`. The workspace lock pins every member's
-  build-dependencies.
-- **Distributed builds.** Steps and host-tool compiles always run locally.
-  A worker need not be the host's architecture, and GCC and MSVC workers
-  cannot retarget.
+- **`--dry-run`** reports host builds' units, marked `host`, and each step
+  with its reason (`outputs missing`, `tool changed`, `input changed:
+  <path>`, ...). **`cmod plan`** gains a `generate` array, omitted when
+  empty. **`cmod explain`** reaches steps through included headers.
+- **`cmod compile-commands`** runs a tool step only when the tool is built,
+  up to date and consented, and never builds one; otherwise it warns and
+  names `cmod build`. Host builds of local packages add entries with
+  `--target=<host>`.
+- **`cmod emit-cmake`** writes `add_executable` for every build-dependency
+  package, top or not (today a non-top binary becomes a static library,
+  `emit_cmake.rs:312-317`), and LLVM's `LLVM_TABLEGEN` pattern for each
+  tool: a `MKINC_EXECUTABLE` cache variable. When it is set, steps run it;
+  when it is empty and `CMAKE_CROSSCOMPILING` is true, configuring fails
+  with a `FATAL_ERROR` naming it; otherwise steps run
+  `$<TARGET_FILE:mkinc>` and depend on `mkinc`. Each step is an
+  `add_custom_command(OUTPUT ... DEPENDS <inputs> VERBATIM)`, with `DEPFILE`
+  for `depfile = true` (the 3.28 minimum sets CMP0116 to `NEW`; generators
+  without `DEPFILE` track declared inputs only). The tree builds tools in
+  its own build type; outputs do not depend on it.
+- **Workspaces.** Members are local; one may be a build-dependency by path.
+  **Distributed builds** run steps and host compiles locally: a worker need
+  not be the host's architecture.
+
+## Alternatives considered
+
+- **Commit the generated files** on a port's `cmod-support` branch, or have
+  `cmod publish` generate and ship them. Consumers then run nothing, the
+  safest option, and nothing here stops a port from doing it. As the
+  mechanism it is rejected: outputs depend on configuration fixed at commit
+  time (LLVM generates per enabled target, so the port would freeze
+  `LLVM_TARGETS_TO_BUILD`), regeneration is a manual step that drifts from
+  the `.td` files, and SerenityOS edits its IPC definitions in the tree that
+  consumes them.
+- **Tool steps for local packages only.** No consent question, but it fails
+  once the LLVM port is a git dependency, which is how ports are used. It is
+  a valid first implementation step: Acceptance 1-5 need no fetched
+  tool.
+- **Tools from `PATH`.** 7 above shows a tool that rejects its inputs (Open
+  question 7).
+- **Sandboxed only.** There is no unprivileged, cross-platform mechanism
+  (Open question 5); a feature that works on some Linux hosts only would
+  split the ports.
 
 ## Consequences
 
-- **Dependencies run programs at build time, by design.** The opt-in is
-  explicit, per git package, in the root manifest. With no OS isolation it
-  is the only control: a trust decision, not containment.
-- **Builds with tools get slower.** A package used as a tool and as a
-  library builds twice; an LLVM port compiles `Support` (147 units) for
-  `llvm-tblgen` and again for the target. Host compiles are cached like any
-  compile. `build/host/` appears in every tool package.
-- **Locks.** Format and existing locks are unchanged. Manifests that already
-  declare build-dependencies gain entries, and `--locked` fails until they
-  are resolved again.
-- **Older cmod** rejects a tool step at load time (2 above), so it cannot
-  build one silently wrong. A manifest with build-dependencies and no steps
-  still loads and does nothing, as today.
+- **Dependencies run programs at build time, by design.** The opt-in names
+  each repository in the root manifest and is renewed when a build-time
+  package changes. It records intent for review; it is not containment,
+  and the flag path of 5 above stays open.
+- **The resolver changes first.** P3 turns graphs that resolve today, with
+  a declaration silently ignored, into errors; P1 and P2 make `--locked`
+  fail on locks that already miss transitive packages.
+- **Locks** gain `build_deps` only where build-dependencies exist. An older
+  cmod rejects a tool step at load time (2 above); it ignores `build_deps`,
+  and builds a build-only package for the target, as today.
 - **Undeclared inputs give stale outputs**, CMake's failure mode without
-  `DEPFILE`. The empty directory, depfiles and `--force` limit it; they do
-  not remove it.
-- **No network enforcement.** It is a documented rule only.
-- **GCC and MSVC cross builds with tools need `HOST_CXX`.**
-- **Cache keys** change only for units whose included headers change (ADR
-  0004). Host compiles get keys with the host triple and `release`.
-- **SBOM and signing.** The SBOM gains build-dependencies with
-  `scope: excluded`. Signing does not change: generated headers are inputs
-  to the artifacts it signs.
+  `DEPFILE`, limited by the empty directory, depfiles and `--force`.
+- **Not supported here:** Open questions 9-11. LLVM works end to end only
+  as one repository whose root package uses its sub-packages by path.
 - **Docs.** `docs/guide/configuration.md` and `rfc_unified_cmod_schema.md`
-  (including its `llvm-tblgen` example) are updated with the
-  implementation, not in this PR.
+  (with its `llvm-tblgen` example) are updated with the implementation.
 
 ## Open questions
 
-1. **Generated translation units.** Outputs here are included, never
-   compiled. Generators that write `.cpp` files or module interfaces, such
-   as `protoc` for consumers of the `protobuf` port, need an output flag
-   that adds the file to the sources. Steps already run before scanning.
-   LLVM's TableGen does not need this, and neither do SerenityOS's IPC
-   headers.
-2. **Conditional steps and arguments.** LLVM passes
-   `--long-string-literals=0` when MSVC consumes the output
-   (TableGen.cmake:71-73). That suggests `[target.'cfg(...)'.generate]` or
-   cfg-selected `args`. It is deferred until a port needs it.
-3. **Sharing host and target instances** when triple, profile and compiler
-   coincide. That is LLVM's native build, and it would save the second
-   `Support`. It needs one build directory to serve two contexts.
-4. **Caching step outputs** under the tool's commit and host build key, so
-   that a hit skips building the tool. For TableGen that is 245 compiles.
-   It needs a cache-poisoning story, and a story for tools whose output
-   depends on the machine.
-5. **OS confinement.** On Linux, user and network namespaces plus Landlock
-   for writes; hosts that restrict unprivileged user namespaces (Ubuntu
-   24.04 by default) make that unreliable. On macOS `sandbox-exec` is
-   deprecated. On Windows there is nothing cmod can drive unprivileged.
-6. **Chained steps**, where one step's output is another's input. Nothing in
-   LLVM's `Support` or `IR` layer needs them.
-7. **Tools from `PATH`** (`bison`, `python`) are not allowed. Section 7 of
-   the reproduction shows what an unlocked tool does. A `tool = { program = "bison", version
-   = "..." }` form with a version check could come later.
+1. **Generated translation units** (`protoc`): an output flag that adds the
+   file to the sources. TableGen and SerenityOS's IPC headers do not need it.
+2. **Conditional steps.** LLVM passes `--long-string-literals=0` for MSVC
+   (TableGen.cmake:71-73): `[target.'cfg(...)'.generate]` or cfg-selected
+   `args`, when a port needs it.
+3. **Sharing host and target instances** when the two contexts coincide.
+4. **Caching step outputs** under the tool's commit and host build key, so a
+   hit skips building the tool. It needs a cache-poisoning story.
+5. **OS confinement.** Linux namespaces plus Landlock are unreliable where
+   unprivileged user namespaces are restricted (Ubuntu 24.04 by default);
+   macOS `sandbox-exec` is deprecated; Windows has nothing cmod can drive
+   unprivileged.
+6. **Chained steps**, one step's output another's input.
+7. **Tools from `PATH`** (`bison`, `python`), with a version check.
+8. **Flags of fetched packages.** Putting `-B`, plugin and linker-selection
+   flags of fetched packages behind `build_tools` would make consent a
+   gate. It needs an allow-list of flags, and touches every port's
+   `extra_flags`.
+9. **Packages inside multi-package git repositories**: a subdirectory key
+   next to `git`, or git workspaces, so a consumer can depend on `Support`
+   alone.
+10. **MSVC cross builds with tools**: a host environment (`HOST_LIB` and
+    `HOST_INCLUDE`, or `vcvarsall` for the host).
+11. **Shared libraries in a tool's closure**: an rpath, or DLLs copied next
+    to the tool.
 
 ## Acceptance for the implementation
 
 Once this is accepted, the implementation is done when the following pass
-in CI.
+in CI. P1-P4 come with their own tests.
 
-1. **Native build.** `calc`, with the step of Decision section 2 and
+1. **Native build.** `calc`, with the step of section 2 and
    `[build-dependencies] mkinc`, prints `add=0 sub=1 mul=2` on Linux x86-64
-   (LLVM 17), macOS arm64, GCC 14 and MSVC (`mkinc.exe`, run with no
-   shell). `cmod.lock` lists `mkinc`. `mkinc/build/host/release/mkinc`
-   exists and `mkinc/build/debug/` does not.
+   (LLVM 17), macOS arm64, GCC 14 and MSVC (`mkinc.exe`, no shell).
+   `cmod.lock` lists `mkinc`, `calc`'s entry has `build_deps = ["mkinc"]`,
+   the tool is under `mkinc/build/host/<triple>-<compiler>/`, and
+   `mkinc/build/debug/` does not exist.
 2. **Cross build.** The consumer is a `static-lib` whose only source
-   includes the table and no system header, so no sysroot or target linker
-   is needed. Architectures are checked, not "it ran", since Rosetta 2 runs
-   x86-64 tools. Linux x86-64, `--target aarch64-unknown-linux-gnu`: `file`
-   reports the tool as x86-64 ELF and the consumer's object under
-   `build/debug/obj/` as AArch64 ELF. macOS
-   arm64, `--target x86_64-apple-darwin`: `lipo -archs` reports `arm64` for
-   the tool and `x86_64` for the consumer's object.
-3. **Incremental.** A second build runs and compiles nothing. Editing
-   `ops.def` reruns the step and recompiles only `main.cpp`; `touch ops.def`
-   reruns nothing. Changing `mkinc` so that it writes the same table
-   rebuilds it and reruns the step, and recompiles nothing in `calc`.
-   `--force` reruns the step.
-4. **Depfile.** A `depfile = true` step reruns when a file listed only in
-   its depfile changes.
-5. **Errors**, each naming the step: an undeclared output; a missing
-   output; a non-zero exit (stderr shown, previous output left in place); a
-   missing depfile; an unknown placeholder; a `tool` not in
-   `[build-dependencies]`; a build-dependency that is not a binary; a
-   package that needs itself as a tool; a GCC or MSVC cross build without
-   `HOST_CXX` (unit test).
-6. **Consent.** `app` depends on `calc`, which build-depends on `mkinc`.
-   With both as git packages (local repositories, as in the existing git
-   e2e tests), the build fails before building `mkinc`, naming both and the
-   `[security] build_tools` line. With the line it succeeds. With path
-   dependencies no line is needed.
-7. **Dry run.** On a clean tree it reports `mkinc`'s host build and the
-   step (`outputs missing`), and leaves no `mkinc/build/`.
-8. **Locks.** `cmod resolve` writes a byte-identical `cmod.lock` before and
-   after the change for every manifest under `examples/` and in the e2e
-   fixtures. A stale lock fails `--locked` with "lockfile out of date".
-9. **emit-cmake.** The native export of `calc` builds with CMake 3.28+ and
-   Ninja and prints the same output. A cross context fails and names the
-   step.
+   includes the table and no system header. Architectures are checked, not
+   "it ran" (Rosetta 2). Linux x86-64 with `--target
+   aarch64-unknown-linux-gnu`: `file` reports an x86-64 tool and an AArch64
+   object. macOS arm64 with `--target x86_64-apple-darwin`: `lipo -archs`
+   reports `arm64` and `x86_64`. `HOST_TARGET` overrides the host triple.
+3. **Incremental.** A second build compiles nothing. Editing `ops.def`
+   reruns the step and recompiles only `main.cpp`; `touch ops.def` reruns
+   nothing. A `mkinc` change that writes the same table rebuilds it, reruns
+   the step and recompiles nothing. A tool replaced after linking is
+   relinked before it runs. `--force` reruns the step. A `depfile = true`
+   step reruns when a file listed only in its depfile changes, including
+   one under `{dep:<name>}`.
+4. **Dry run.** On a clean tree it reports `mkinc`'s host build and the step
+   (`outputs missing`), and builds and writes nothing.
+5. **Errors**, each naming the step or package: an undeclared output (one
+   under `tmp/` is not); a missing output; a non-zero exit (stderr shown,
+   previous output kept); a missing depfile; an unknown placeholder; a
+   `tool` not in `[build-dependencies]`; a non-binary build-dependency; a
+   `shared-lib` in a tool's closure; a package that needs itself as a tool;
+   a GCC cross build without `HOST_CXX` and an MSVC cross build with tools
+   (unit tests); a normal dependency on a package whose constraint does not
+   accept the version a build-dependency on it already chose (P3).
+6. **Consent.** `app` -> `calc` -> `mkinc` (build-dependency), as local git
+   repositories. Without `build_tools` lines the build fails before building
+   `mkinc`, naming URLs, commits and the lines to add; with them the first
+   resolve and build succeed; as path dependencies none is needed. A tool
+   in its own path sub-package needs its repository's line; a line for
+   another URL does not cover a package of the same name. After a new
+   `mkinc` commit, `cmod update` fails without `--allow-build-tools`.
+   `cmod audit` lists `mkinc`'s host closure, and `compile-commands` runs no
+   unlisted step.
+7. **Locks.** `cmod resolve` writes a byte-identical `cmod.lock`, integrity
+   included, before and after the change for every manifest under
+   `examples/` and in the e2e fixtures. For `app` -> `calc` (git) ->
+   `mkinc` (git, build-dependency), a resolve without a lock and a
+   re-resolve write the same file, with `mkinc` in it; without `mkinc`'s
+   entry, `--locked` fails with "lockfile out of date".
+8. **emit-cmake.** The native export of `calc` builds with CMake 3.28+ and
+   Ninja and prints the same output. With a cross toolchain file it fails
+   with the `MKINC_EXECUTABLE` message; with `MKINC_EXECUTABLE` set to a
+   host `mkinc` it builds.
