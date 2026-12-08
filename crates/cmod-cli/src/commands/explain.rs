@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use cmod_build::graph::ModuleNode;
+use cmod_build::incremental::RebuildReason;
 use cmod_build::runner::{self, DryRunEntry, DryRunReport};
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
@@ -157,7 +158,13 @@ pub fn run(module_name: String, shell: &Shell, flags: &BuildFlags) -> Result<(),
                 .as_deref()
                 .map(super::build::display_relative)
                 .unwrap_or_default();
-            Some(format!("{}: {}", source, reason))
+            let why = match reason {
+                RebuildReason::GeneratedHeaderWillChange(header) => generated_by(&report, header)
+                    .map(|by| format!("; {}", by))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            Some(format!("{}: {}{}", source, reason, why))
         })
         .collect();
 
@@ -178,6 +185,41 @@ pub fn run(module_name: String, shell: &Shell, flags: &BuildFlags) -> Result<(),
     }
 
     Ok(())
+}
+
+/// What would write the generated header `header` again in the dry run of
+/// `report`, and why: a `[[generate]]` tool step that would run (ADR 0006
+/// section 10, `explain` reaches steps through included headers), or a
+/// template that would be rendered again (ADR 0003).
+fn generated_by(report: &DryRunReport, header: &std::path::Path) -> Option<String> {
+    let same = |p: &std::path::Path| {
+        p == header
+            || p.canonicalize().ok().as_deref() == Some(header)
+            || header.canonicalize().ok().as_deref() == Some(p)
+    };
+    if let Some(step) = report
+        .steps()
+        .into_iter()
+        .find(|s| s.reason.is_some() && s.outputs.iter().any(|o| same(o)))
+    {
+        return Some(format!(
+            "{} of {} would run its tool {} ({})",
+            step.label,
+            step.package,
+            step.tool,
+            step.reason.as_ref()?
+        ));
+    }
+    let template = report
+        .headers()
+        .into_iter()
+        .find(|h| h.reason.is_some() && same(&h.path))?;
+    Some(format!(
+        "{} of {} would be rendered again ({})",
+        template.output,
+        template.package,
+        template.reason.as_ref()?
+    ))
 }
 
 #[cfg(test)]

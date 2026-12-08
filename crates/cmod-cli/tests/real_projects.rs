@@ -3580,6 +3580,46 @@ fn test_real_generator_dry_run_builds_and_writes_nothing() {
     assert!(!calc.join("cmod.lock").exists());
 }
 
+/// ADR 0006 section 10: `cmod explain` reaches steps through included
+/// headers. After an edit of `ops.def`, `main` would be rebuilt because it
+/// includes the table, which the step would write again, and explain says
+/// which step and why.
+#[test]
+fn test_real_generator_explain_names_the_step_behind_an_included_header() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let calc = generators_fixture(tmp.path());
+    build_ok(&calc, &[]);
+    let output = run_cmod_with_llvm(&calc, &["explain", "main"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("UP TO DATE"),
+        "{}",
+        stdout(&output)
+    );
+
+    edit_file(&calc.join("ops.def"), "add\nsub\nmul\ndiv\n");
+    let output = run_cmod_with_llvm(&calc, &["explain", "main"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("NEEDS REBUILD")
+            && out.contains(
+                "ops.inc, which would be generated again; [[generate]] step 1 \
+                 (`calc/ops.inc`) of calc would run its tool mkinc (input changed: ops.def)"
+            ),
+        "{out}"
+    );
+    // Explaining wrote nothing: the table is the old one.
+    assert!(
+        !fs::read_to_string(calc.join("build/debug/gen/include/calc/ops.inc"))
+            .unwrap()
+            .contains("div")
+    );
+}
 /// ADR 0006 section 8: a step runs with no shell, in an environment
 /// cleared to PATH, the temporary directories, LC_ALL, SOURCE_DATE_EPOCH
 /// and the CMOD_* values. The tool here is a compiled program that writes
