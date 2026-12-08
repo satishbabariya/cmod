@@ -770,7 +770,7 @@ fn collect_bmis(
     if let Ok(sources) = cmod_build::runner::discover_build_sources(&config.root, build) {
         for source in &sources {
             if let Ok(Some(mod_name)) = cmod_build::runner::extract_module_name(source) {
-                let sanitized = mod_name.replace(['.', ':', '/'], "_");
+                let sanitized = cmod_build::plan::sanitize_name(&mod_name);
                 name_map.insert(sanitized, mod_name);
             }
         }
@@ -810,7 +810,7 @@ fn collect_obj_files(config: &Config, build: &Build, obj_dir: &Path) -> Vec<Path
         for source in &sources {
             let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             if stem == "main" {
-                let sanitized = source.display().to_string().replace(['.', ':', '/'], "_");
+                let sanitized = cmod_build::plan::sanitize_name(&source.display().to_string());
                 main_obj_stems.insert(sanitized);
             }
         }

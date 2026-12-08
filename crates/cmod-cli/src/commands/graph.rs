@@ -55,11 +55,7 @@ impl NodeStatus {
 /// `impl:` or `object:` with the module and the sanitized source path for
 /// other units.
 fn state_key(node: &ModuleNode) -> String {
-    let source = node
-        .source
-        .display()
-        .to_string()
-        .replace(['.', ':', '/'], "_");
+    let source = cmod_build::plan::sanitize_name(&node.source.display().to_string());
     match node.kind {
         ModuleUnitKind::InterfaceUnit | ModuleUnitKind::PartitionUnit => {
             format!("interface:{}", node.name)
@@ -740,11 +736,16 @@ mod tests {
     }
 
     /// The keys the graph reads statuses and timings by are the build
-    /// plan's node IDs.
+    /// plan's node IDs, Windows source paths included (#176).
     #[test]
     fn test_state_keys_are_the_build_plans_node_ids() {
         let mut graph = sample_graph();
         graph.external_imports.clear();
+        let mut windows = node("x", "win", ModuleUnitKind::LegacyUnit, &[]);
+        windows.id = r"C:\pkg\src\win.cpp".to_string();
+        windows.source = PathBuf::from(r"C:\pkg\src\win.cpp");
+        assert_eq!(state_key(&windows), "object:win:C__pkg_src_win_cpp");
+        graph.add_node(windows);
         let plan = cmod_build::plan::BuildPlan::from_graph(
             &graph,
             Path::new("/pkg/build"),

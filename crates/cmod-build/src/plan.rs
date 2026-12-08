@@ -328,7 +328,10 @@ impl BuildPlan {
     /// objects and BMIs of sources since deleted or renamed, or from a
     /// checkout that was elsewhere (output names encode the source path).
     /// A node's sidecars (`<output>.d`, `.json`, `.map`) are kept with it.
-    /// Returns how many files were removed.
+    /// Subdirectories that hold no output of this plan are removed whole:
+    /// outputs are flat ([`sanitize_name`]), and cmod before #176 put
+    /// Windows objects in such subdirectories. Returns how many files were
+    /// removed.
     ///
     /// This replaces clearing both directories before every dependency
     /// build, which kept stale objects out of the `obj/` listing but also
@@ -358,12 +361,23 @@ impl BuildPlan {
                 continue;
             };
             for entry in entries.flatten() {
-                let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-                if is_file
-                    && !belongs(&entry.file_name())
-                    && std::fs::remove_file(entry.path()).is_ok()
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if file_type.is_file() {
+                    if !belongs(&entry.file_name()) && std::fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                } else if file_type.is_dir()
+                    && !self.nodes.iter().any(|n| {
+                        n.kind != NodeKind::Link && n.outputs.iter().any(|o| o.starts_with(&path))
+                    })
                 {
-                    removed += 1;
+                    let files = count_files(&path);
+                    if std::fs::remove_dir_all(&path).is_ok() {
+                        removed += files;
+                    }
                 }
             }
         }
@@ -531,9 +545,25 @@ fn shared_lib_extension(target: &str) -> &'static str {
     }
 }
 
-/// Sanitize a module name for use as a filename.
-fn sanitize_name(name: &str) -> String {
-    name.replace(['.', ':', '/'], "_")
+/// Sanitize a module name or source path for use as one file name: `.`,
+/// `:` and both path separators become `_`, so an output is a direct child
+/// of `obj/` or `pcm/` on every platform (#176). Code that predicts a
+/// plan's output names or node ids must use this too.
+pub fn sanitize_name(name: &str) -> String {
+    name.replace(['.', ':', '/', '\\'], "_")
+}
+
+/// Files under `dir`, at any depth. Symlinks are counted, not followed.
+fn count_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(t) if t.is_dir() => count_files(&entry.path()),
+            _ => 1,
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -598,6 +628,108 @@ mod tests {
             left,
             vec!["local_m.o", "local_m.o.d", "local_m.pcm", "local_m.pcm.map"]
         );
+    }
+
+    /// A binary plan over `sources`, each a non-module unit, as a build of a
+    /// package with those sources would make it.
+    fn legacy_plan(build_dir: &Path, sources: &[PathBuf]) -> BuildPlan {
+        let mut graph = ModuleGraph::new();
+        for (i, source) in sources.iter().enumerate() {
+            graph.add_node(ModuleNode {
+                id: format!("u{i}"),
+                name: "test".to_string(),
+                kind: ModuleUnitKind::LegacyUnit,
+                source: source.clone(),
+                package: "test".to_string(),
+                imports: vec![],
+                partition_of: None,
+            });
+        }
+        BuildPlan::from_graph(
+            &graph,
+            build_dir,
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::Binary,
+            Some("test"),
+            "pcm",
+        )
+        .unwrap()
+    }
+
+    /// #176: the object of a source since removed is pruned. The sources
+    /// are native absolute paths, so on Windows they carry drive letters
+    /// and backslashes, as a real build's do.
+    #[test]
+    fn test_prune_removes_object_of_removed_source() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("src").join("x86");
+        let kept = src.join("kept.cpp");
+        let gone = src.join("gone.cpp");
+        let build_dir = tmp.path().join("build").join("debug");
+
+        let before = legacy_plan(&build_dir, &[kept.clone(), gone.clone()]);
+        for output in before.object_paths() {
+            std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+            std::fs::write(&output, "").unwrap();
+            std::fs::write(crate::depfile::depfile_path(&output, "d"), "").unwrap();
+        }
+        let obj = build_dir.join("obj");
+        let files = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    assert!(e.file_type().unwrap().is_file(), "{:?}", e.path());
+                    e.file_name().to_string_lossy().into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(files(&obj).len(), 4, "objects and depfiles, all flat");
+
+        let after = legacy_plan(&build_dir, std::slice::from_ref(&kept));
+        assert_eq!(after.prune_stale_outputs(), 2);
+        let kept_obj = after.object_paths()[0].clone();
+        let kept_name = kept_obj.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            files(&obj),
+            vec![kept_name.clone(), format!("{kept_name}.d")]
+        );
+    }
+
+    /// cmod before #176 put a Windows unit's object in subdirectories of
+    /// `obj/` (`obj/C__p/src/gone_cpp.o`). No output of a plan is in one
+    /// now, so the first build removes them, and their objects are never
+    /// linked.
+    #[test]
+    fn test_prune_removes_legacy_nested_output_directories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build_dir = tmp.path().to_path_buf();
+        let plan = legacy_plan(&build_dir, &[PathBuf::from("src/main.cpp")]);
+        let obj = build_dir.join("obj");
+        let nested = obj.join("C__p").join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(build_dir.join("pcm").join("old")).unwrap();
+        for stale in [
+            nested.join("gone_cpp.o"),
+            nested.join("gone_cpp.o.d"),
+            // A name a flat output also has: a nested file is stale even so.
+            nested.join("src_main_cpp.o"),
+            obj.join("C__p").join("x_cpp.o"),
+        ] {
+            std::fs::write(&stale, "").unwrap();
+        }
+        std::fs::write(obj.join("src_main_cpp.o"), "").unwrap();
+
+        assert_eq!(plan.prune_stale_outputs(), 4);
+        let left: Vec<String> = std::fs::read_dir(&obj)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["src_main_cpp.o"]);
+        assert!(!build_dir.join("pcm").join("old").exists());
     }
 
     #[test]
@@ -742,6 +874,78 @@ mod tests {
         assert_eq!(sanitize_name("mod:partition"), "mod_partition");
         assert_eq!(sanitize_name("simple"), "simple");
         assert_eq!(sanitize_name("a/b/c"), "a_b_c");
+    }
+
+    /// #176: a Windows path's backslashes are separators too, so the name
+    /// is one flat file name on every platform.
+    #[test]
+    fn test_sanitize_name_flattens_backslash_paths() {
+        assert_eq!(sanitize_name(r"C:\b3\src\a.asm"), "C__b3_src_a_asm");
+        assert_eq!(sanitize_name(r"src\x86\b.cpp"), "src_x86_b_cpp");
+        assert_eq!(sanitize_name(r"C:\mixed/sep\c.S"), "C__mixed_sep_c_S");
+    }
+
+    /// The object, BMI and (so) sidecar of every unit is a direct child of
+    /// `obj/` or `pcm/`, whatever the separators in its source path.
+    #[test]
+    fn test_plan_outputs_are_flat_for_backslash_sources() {
+        let mut graph = ModuleGraph::new();
+        for (id, kind, source) in [
+            ("i", ModuleUnitKind::InterfaceUnit, r"C:\p\src\m.cppm"),
+            (
+                "m",
+                ModuleUnitKind::ImplementationUnit,
+                r"C:\p\src\impl\m.cpp",
+            ),
+            ("l", ModuleUnitKind::LegacyUnit, r"C:\p\src\legacy\main.cpp"),
+        ] {
+            graph.add_node(ModuleNode {
+                id: id.to_string(),
+                name: "local.m".to_string(),
+                kind,
+                source: PathBuf::from(source),
+                package: "test".to_string(),
+                imports: vec![],
+                partition_of: None,
+            });
+        }
+        let build_dir = PathBuf::from("build");
+        let plan = BuildPlan::from_graph_with_assembly(
+            &graph,
+            &build_dir,
+            "x86_64-pc-windows-msvc",
+            Profile::Debug,
+            BuildType::Binary,
+            Some("test"),
+            "ifc",
+            &[PathBuf::from(r"C:\p\src\x86\f.asm")],
+        )
+        .unwrap();
+
+        let mut names = Vec::new();
+        for node in plan.nodes.iter().filter(|n| n.kind != NodeKind::Link) {
+            for output in &node.outputs {
+                let parent = output.parent().unwrap();
+                assert!(
+                    parent == build_dir.join("obj") || parent == build_dir.join("pcm"),
+                    "{} is not directly in obj/ or pcm/",
+                    output.display()
+                );
+                names.push(output.file_name().unwrap().to_string_lossy().into_owned());
+            }
+            assert!(!node.id.contains('\\'), "{}", node.id);
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "C__p_src_impl_m_cpp.o",
+                "C__p_src_legacy_main_cpp.o",
+                "C__p_src_x86_f_asm.o",
+                "local_m.ifc",
+                "local_m.o",
+            ]
+        );
     }
 
     #[test]
