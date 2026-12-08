@@ -20,7 +20,7 @@ All extensions use **auto-download**: on first activation (or version mismatch),
 | `x86_64-unknown-linux-gnu` | Linux | x64 | `ubuntu-24.04` | Existing |
 | `aarch64-unknown-linux-gnu` | Linux | ARM64 | `ubuntu-24.04` | Existing, cross-compiled |
 | `x86_64-unknown-linux-musl` | Linux | x64 | `ubuntu-latest` | **New**, static binary |
-| `x86_64-apple-darwin` | macOS | x64 | `macos-13` | Existing |
+| `x86_64-apple-darwin` | macOS | x64 | `macos-26` | Existing, cross-compiled |
 | `aarch64-apple-darwin` | macOS | ARM64 | `macos-26` | Existing |
 | `x86_64-pc-windows-msvc` | Windows | x64 | `windows-latest` | **New** |
 | `aarch64-pc-windows-msvc` | Windows | ARM64 | `windows-latest` | **New**, cross-compiled |
