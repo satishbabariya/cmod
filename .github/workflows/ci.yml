@@ -87,7 +87,7 @@ jobs:
       - name: Verify LLVM (Windows)
         if: runner.os == 'Windows'
         run: clang++ --version
-      - run: cargo test --all
+      - run: cargo test --all --no-fail-fast
 
   # Run integration and E2E tests that exercise real C++ compilation.
   # These are separate because they require LLVM/Clang and take longer.

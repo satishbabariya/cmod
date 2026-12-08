@@ -1313,20 +1313,20 @@ mod tests {
             format!(
                 "[package]\nname = \"win_dep\"\nversion = \"0.1.0\"\n\n\
                  [target.'cfg(target_env = \"msvc\")'.dependencies]\n\
-                 msvc_only = {{ path = \"{}\" }}\n",
+                 msvc_only = {{ path = '{}' }}\n",
                 dir.join("msvc_only").display()
             ),
         )
         .unwrap();
         let manifest = Manifest::from_str(&format!(
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
-             [dependencies]\nbase_lib = {{ path = \"{base}\" }}\n\n\
+             [dependencies]\nbase_lib = {{ path = '{base}' }}\n\n\
              [target.'cfg(target_os = \"linux\")'.dependencies]\n\
-             linux_only = {{ path = \"{linux}\" }}\n\n\
+             linux_only = {{ path = '{linux}' }}\n\n\
              [target.'cfg(windows)'.dependencies]\n\
-             win_dep = {{ path = \"{win}\" }}\n\n\
+             win_dep = {{ path = '{win}' }}\n\n\
              [target.aarch64-apple-darwin.dependencies]\n\
-             mac_only = {{ path = \"{mac}\" }}\n",
+             mac_only = {{ path = '{mac}' }}\n",
             base = dir.join("base").display(),
             linux = dir.join("linux_only").display(),
             win = dir.join("win_dep").display(),
@@ -1378,7 +1378,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let manifest = Manifest::from_str(&format!(
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
-             [dependencies]\nbase_lib = {{ path = \"{}\" }}\n\n\
+             [dependencies]\nbase_lib = {{ path = '{}' }}\n\n\
              [target.'cfg(unix)']\n",
             tmp.path().join("base").display()
         ))
