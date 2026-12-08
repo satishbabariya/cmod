@@ -2187,9 +2187,9 @@ fn tag_v1(dir: &Path) {
 /// `root -> a -> b`, git packages where `a` calls `b`: `root` and the
 /// directory holding the repositories.
 ///
-/// `main` calls `b` too: the root's link lists dependency archives
-/// dependencies first (`libb.a liba.a`), which GNU ld, unlike Apple's
-/// linker, does not resolve when only `a` calls `b`.
+/// Only `a` calls `b`: the root's link lists dependency archives
+/// dependencies first (`libb.a liba.a`), which GNU ld resolves only since
+/// they are linked as one group (#184).
 fn transitive_git_project() -> (TempDir, std::path::PathBuf) {
     let tmp = TempDir::new().unwrap();
     let b = tmp.path().join("b");
@@ -2217,7 +2217,7 @@ fn transitive_git_project() -> (TempDir, std::path::PathBuf) {
         "binary",
         &[(
             "main.cpp",
-            "int a_f();\nint b_f();\nint main() { return a_f() == 3 && b_f() == 2 ? 0 : 1; }\n",
+            "int a_f();\nint main() { return a_f() == 3 ? 0 : 1; }\n",
         )],
         &[git_dep("a", &a)],
     );
@@ -2453,8 +2453,8 @@ fn test_real_git_package_path_dependency_is_built() {
         &["sub = { path = 'sub' }".to_string()],
     );
     tag_v1(&g);
-    // `main` calls each package, as the link lists archives dependencies
-    // first (see `transitive_git_project`).
+    // `main` calls only `g`, which reaches `b` through `sub` (see
+    // `transitive_git_project`).
     let root = tmp.path().join("groot");
     write_package(
         &root,
@@ -2462,8 +2462,7 @@ fn test_real_git_package_path_dependency_is_built() {
         "binary",
         &[(
             "main.cpp",
-            "int g_f();\nint sub_f();\nint b_f();\n\
-             int main() { return g_f() == 2 && sub_f() == 1 && b_f() == 2 ? 0 : 1; }\n",
+            "int g_f();\nint main() { return g_f() == 2 ? 0 : 1; }\n",
         )],
         &[git_dep("g", &g)],
     );
