@@ -935,7 +935,9 @@ pub fn locked_checkout_on_disk(
 ///
 /// First checks `vendor/` and `build/deps/` via `find_dep_on_disk()`. A
 /// vendored copy must be the locked commit ([`verify_vendored`]); a
-/// checkout in `build/deps/` at another commit is replaced. A dependency
+/// checkout in `build/deps/` at another commit is replaced when cmod
+/// cloned it ([`cmod_resolver::git::cmod_checkout`]), and is an error
+/// otherwise: a repository the user put there is never deleted. A dependency
 /// not on disk is cloned from the lockfile's `repo` URL at the locked
 /// `commit`, except `offline`, which fails instead (and leaves a stale
 /// checkout alone). Returns the path if the dep has a `cmod.toml`, or `None`.
@@ -965,8 +967,22 @@ pub fn ensure_dep_on_disk(
                         if offline {
                             return Err(not_fetched_offline(pkg));
                         }
-                        // Stale checkout — remove so fetch_repo gets a clean directory
-                        let _ = std::fs::remove_dir_all(&d);
+                        // A stale checkout cmod cloned is removed, so the
+                        // locked commit is cloned into a clean directory.
+                        // Anything else there is the user's: never deleted.
+                        if cmod_resolver::git::cmod_checkout(deps_dir, &d).is_none() {
+                            return Err(CmodError::GitError {
+                                reason: format!(
+                                    "{} in {} is not at the commit cmod.lock locks ({}), and \
+                                     cmod did not clone it, so it is left alone: delete it \
+                                     (or run `cmod clean`) and build again",
+                                    pkg.name,
+                                    d.display(),
+                                    &expected_commit[..12.min(expected_commit.len())]
+                                ),
+                            });
+                        }
+                        std::fs::remove_dir_all(&d)?;
                     } else {
                         return Ok(Some(d));
                     }
@@ -2020,6 +2036,34 @@ mod tests {
         assert_eq!(
             ensure_dep_on_disk(&pkg, &vendor, &deps, true, &shell).unwrap(),
             Some(vendored_dir)
+        );
+    }
+
+    /// A stale checkout that cmod did not clone (the user's own repository,
+    /// or one an older cmod left unmarked) is never deleted: the build
+    /// stops and asks for it to be removed.
+    #[test]
+    fn ensure_dep_on_disk_never_deletes_a_repository_cmod_did_not_clone() {
+        let tmp = TempDir::new().unwrap();
+        let deps = tmp.path().join("deps");
+        let vendor = tmp.path().join("vendor");
+        let shell = cmod_core::shell::Shell::from_write(
+            Box::new(std::io::sink()),
+            cmod_core::shell::Verbosity::Quiet,
+        );
+        let mut pkg = git_package(COMMIT);
+        pkg.repo = Some("https://github.com/acme/dep".to_string());
+        let (dir, _) = checkout(&deps);
+        std::fs::write(dir.join("notes.txt"), "mine\n").unwrap();
+
+        let err = ensure_dep_on_disk(&pkg, &vendor, &deps, false, &shell)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cmod did not clone it"), "{err}");
+        assert!(err.contains("cmod clean"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "mine\n"
         );
     }
 
