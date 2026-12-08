@@ -316,7 +316,9 @@ pub(crate) fn generate_package_headers(
             origin,
             root,
             gen_dir: &gen_dir,
-            entries: &manifest.generate,
+            // Only templates: a graph with tool steps is refused before
+            // anything is generated (`common::reject_tool_steps`).
+            entries: &manifest.templates(),
             vars: &vars,
         },
         dry_run.is_none(),

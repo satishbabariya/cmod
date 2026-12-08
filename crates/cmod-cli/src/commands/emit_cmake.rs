@@ -647,7 +647,7 @@ fn generated_headers(config: &Config, cfg: &CfgContext) -> Result<Vec<GeneratedH
     }
     let vars = config.manifest.effective_configure(cfg)?;
     let mut headers = Vec::new();
-    for entry in &config.manifest.generate {
+    for entry in &config.manifest.templates() {
         let template = config.root.join(&entry.template);
         let failed = |reason: String| CmodError::BuildFailed {
             reason: format!(

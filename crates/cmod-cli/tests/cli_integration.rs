@@ -3376,7 +3376,7 @@ fn render_llvm_fixture(
         .join("tests/fixtures/llvm")
         .join(name);
     let manifest = cmod_core::manifest::Manifest::load(&dir.join("cmod.toml")).unwrap();
-    let template = fs::read_to_string(dir.join(&manifest.generate[0].template)).unwrap();
+    let template = fs::read_to_string(dir.join(&manifest.templates()[0].template)).unwrap();
     let ctx = cmod_core::cfg::CfgContext::new(
         triple,
         profile,
