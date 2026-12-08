@@ -1,0 +1,19 @@
+[package]
+name = "calc-lib"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+cxx_standard = "20"
+
+[build]
+type = "static-lib"
+
+[build-dependencies]
+mkinc = { path = "../mkinc" }
+
+[[generate]]
+tool = "mkinc"
+args = ["{input}", "{output}"]
+inputs = ["ops.def"]
+outputs = ["calc/ops.inc"]

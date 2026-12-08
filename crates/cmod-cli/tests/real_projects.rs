@@ -3673,6 +3673,98 @@ fn test_real_generator_step_environment_is_cleared() {
     assert!(tmpdir.ends_with("build/debug/gen/.steps/1/tmp"), "{dump}");
 }
 
+/// The architecture of the object or executable `path`, as this platform's
+/// tool says it: `lipo -archs` on macOS (`arm64`, `x86_64`), `file -b`
+/// elsewhere (`... x86-64 ...`, `... ARM aarch64 ...`).
+fn architecture(path: &Path) -> String {
+    let output = if cfg!(target_os = "macos") {
+        Command::new("lipo").arg("-archs").arg(path).output()
+    } else {
+        Command::new("file").arg("-b").arg(path).output()
+    }
+    .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    stdout(&output).trim().to_string()
+}
+
+/// The objects under `dir`, recursively.
+fn objects_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(objects_under(&path));
+        } else if path.extension().is_some_and(|e| e == "o") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// ADR 0006 section 5 and acceptance 2: a cross build builds its tool for
+/// the host and runs it. `calc-lib`, a static library whose only source
+/// includes the table and no system header, is built for another
+/// architecture: on macOS arm64 for `x86_64-apple-darwin`, on Linux x86-64
+/// for `aarch64-unknown-linux-gnu`. The architectures are checked, not
+/// that it ran (Rosetta 2 would run an x86-64 tool): the tool is the
+/// host's, the object the target's. The step saw the target as
+/// `CMOD_TARGET` and the host as `CMOD_HOST`.
+#[test]
+fn test_real_generator_cross_build_runs_a_tool_built_for_the_host() {
+    let (target, tool_arch, object_arch) =
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            ("x86_64-apple-darwin", "arm64", "x86_64")
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            ("aarch64-unknown-linux-gnu", "x86-64", "ARM aarch64")
+        } else {
+            eprintln!("Skipping: no cross target for this platform");
+            return;
+        };
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators");
+    copy_tree(&fixtures.join("mkinc"), &tmp.path().join("mkinc"));
+    copy_tree(&fixtures.join("calc-lib"), &tmp.path().join("calc-lib"));
+    let lib = tmp.path().join("calc-lib");
+
+    let output = build_ok(&lib, &["--target", target]);
+    assert_eq!(
+        status_lines(&output, "Ran"),
+        ["Ran mkinc [[generate]] step 1 (`calc/ops.inc`) (calc-lib: outputs missing); wrote calc/ops.inc"]
+    );
+    let host = mkinc_host_dir(tmp.path());
+    let tool_seen = architecture(&host.join("mkinc"));
+    assert!(tool_seen.contains(tool_arch), "tool: {tool_seen}");
+    assert!(!tmp.path().join("mkinc/build/debug").exists());
+
+    let objects = objects_under(&lib.join("build/debug"));
+    assert_eq!(objects.len(), 1, "{objects:?}");
+    let object_seen = architecture(&objects[0]);
+    assert!(object_seen.contains(object_arch), "object: {object_seen}");
+    assert!(lib.join("build/debug/libcalc-lib.a").is_file());
+
+    let record: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(lib.join("build/debug/gen/.cmod-generate.json")).unwrap(),
+    )
+    .unwrap();
+    let env = &record["steps"]["calc/ops.inc"]["env"];
+    assert_eq!(env["CMOD_TARGET"], target, "{record}");
+    let host_name = host.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        format!("{}-clang", env["CMOD_HOST"].as_str().unwrap()),
+        host_name,
+        "{record}"
+    );
+
+    // Nothing changed: nothing compiles, links or runs.
+    let output = build_ok(&lib, &["--target", target]);
+    for verb in ["Compiled", "Linked", "Ran"] {
+        assert_eq!(status_lines(&output, verb), Vec::<String>::new(), "{verb}");
+    }
+}
 /// ADR 0006 section 9, through `cmod build`: a git package that moves its
 /// step's tool into a path sub-package of its own checkout does not make it
 /// local. Without the root's consent, the build is refused up front, before
