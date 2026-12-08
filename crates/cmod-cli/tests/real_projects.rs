@@ -2731,6 +2731,62 @@ fn test_real_git_two_names_with_one_checkout_directory() {
     }
 }
 
+/// Run `git` with `args` in `dir`, and return its output.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A checkout in `build/deps/` at the locked commit was reused by the next
+/// resolve whatever repository it was cloned from: its tags then decided
+/// what other declarations accept. A checkout is now reused only when its
+/// origin, the URL it was cloned from, names the locked repository: one
+/// cmod cloned from elsewhere is cloned again from the declared URL, and
+/// any other is an error, left as it is.
+#[test]
+fn test_real_git_lock_reuses_only_a_checkout_of_its_repository() {
+    let tmp = TempDir::new().unwrap();
+    let (good, evil, _aaa) = good_evil_and(tmp.path(), "aaa", "zz");
+    let root = tmp.path().join("root");
+    let main = [("main.cpp", "int zz_f();\nint main() { return zz_f(); }\n")];
+    write_package(&root, "root", "binary", &main, &[git_dep("zz", &good)]);
+    let lock_path = root.join("cmod.lock");
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let checkout = root.join("build/deps/zz");
+    let origin = |dir: &Path| git_in(dir, &["config", "remote.origin.url"]);
+    assert_eq!(origin(&checkout), local_file_url(&good));
+
+    // The checkout's origin is evil, HEAD still at the locked commit.
+    git_in(
+        &checkout,
+        &["config", "remote.origin.url", &local_file_url(&evil)],
+    );
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+    assert_eq!(origin(&checkout), local_file_url(&good));
+    assert_eq!(git_head(&checkout), git_head(&good));
+
+    // Not cmod's own checkout: an error, and nothing is replaced.
+    git_in(
+        &checkout,
+        &["config", "remote.origin.url", &local_file_url(&evil)],
+    );
+    git_in(&checkout, &["config", "--unset", "cmod.cloned"]);
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    let err = stderr(&output);
+    assert!(!output.status.success(), "{err}");
+    assert!(err.contains(&local_file_url(&evil)), "{err}");
+    assert_eq!(origin(&checkout), local_file_url(&evil));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+}
+
 /// A dependency named `..`: a build without a lock in a project with
 /// `vendor/config.toml` resolves into `vendor/`, where `..` is the project
 /// itself, a repository of another origin. It used to be replaced by a

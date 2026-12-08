@@ -177,10 +177,24 @@ fn cloned_by_cmod(repo: &Repository) -> bool {
 
 /// The origin of `repo`, if it is another repository than `url`.
 fn other_origin(repo: &Repository, url: &str) -> Option<String> {
+    checkout_origin(repo).filter(|origin| !same_repository(origin, url))
+}
+
+/// The URL `repo` was cloned from, exactly as given then: its own
+/// `remote.origin.url`, which [`clone_repo`] sets, as written (before any
+/// `insteadOf` rewriting).
+pub fn checkout_origin(repo: &Repository) -> Option<String> {
     repo.config()
-        .and_then(|config| config.get_string("remote.origin.url"))
+        .and_then(|config| config.open_level(git2::ConfigLevel::Local))
+        .and_then(|local| local.get_string("remote.origin.url"))
         .ok()
-        .filter(|origin| !same_repository(origin, url))
+}
+
+/// Whether `repo` is a checkout of the repository `url` names: it has an
+/// origin, and that URL names the same repository ([`same_repository`]).
+/// A checkout is reused for `url` only then.
+pub fn is_checkout_of(repo: &Repository, url: &str) -> bool {
+    checkout_origin(repo).is_some_and(|origin| same_repository(&origin, url))
 }
 
 /// Whether the URLs `a` and `b` name one repository ([`normalize_repo_url`]):
@@ -437,6 +451,39 @@ mod tests {
         }
         assert!(validate_git_url("https://github.com/fmtlib/fmt.git").is_ok());
         assert!(validate_git_url("git@github.com:fmtlib/fmt.git").is_ok());
+    }
+
+    /// A checkout is one of a repository only when its origin, the URL it
+    /// was cloned from, parses and names that repository.
+    #[test]
+    fn is_checkout_of_compares_the_parsed_origin() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (origin, url, expected) in [
+            (
+                Some("git@GitHub.com:org/x.git"),
+                "https://github.com/org/x",
+                true,
+            ),
+            (
+                Some("https://github.com/org/x"),
+                "https://github.com/org/y",
+                false,
+            ),
+            (
+                Some("https://evil.com?@github.com/org/x"),
+                "https://github.com/org/x",
+                false,
+            ),
+            (None, "https://github.com/org/x", false),
+        ] {
+            let dir = tmp.path().join(format!("{}", expected as u8));
+            let _ = std::fs::remove_dir_all(&dir);
+            let repo = Repository::init(&dir).unwrap();
+            if let Some(origin) = origin {
+                repo.remote("origin", origin).unwrap();
+            }
+            assert_eq!(is_checkout_of(&repo, url), expected, "{origin:?} {url}");
+        }
     }
 
     /// `fetch_repo` never deletes: a checkout of another repository than

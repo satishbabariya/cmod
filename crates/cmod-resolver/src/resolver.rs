@@ -925,18 +925,18 @@ impl Resolver {
     }
 
     /// The checkout of the git package `name`, if it is on disk at its
-    /// locked commit. Nothing is fetched or checked out.
+    /// locked commit, cloned from its locked repository
+    /// ([`git::is_checkout_of`]). Nothing is fetched or checked out.
     fn locked_checkout_on_disk(&self, name: &str, locked: &LockedPackage) -> Option<PathBuf> {
         let commit = locked.commit.as_deref()?;
-        if locked
-            .repo
-            .as_deref()
-            .is_some_and(|r| r.starts_with("path:"))
-        {
+        let url = locked.repo.as_deref()?;
+        if url.starts_with("path:") {
             return None;
         }
         let dir = self.dep_repo_dir(name).ok()?;
-        let repo = git2::Repository::open(&dir).ok()?;
+        let repo = git2::Repository::open(&dir)
+            .ok()
+            .filter(|repo| git::is_checkout_of(repo, url))?;
         let head = repo.head().ok()?.peel_to_commit().ok()?.id();
         (head.to_string() == commit).then_some(dir)
     }
@@ -1170,7 +1170,8 @@ enum LockedCheckout {
 
 /// Check out the locked commit of `locked` in `repo_dir`, its checkout in
 /// `deps_dir`: as it is when already there, from the objects on disk when
-/// they have it, or else fetched from `url` (except `offline`).
+/// they have it, or else fetched from `url` (except `offline`). Only a
+/// checkout of `url`'s repository ([`git::is_checkout_of`]) is used.
 fn locked_checkout(
     url: &str,
     deps_dir: &Path,
@@ -1200,8 +1201,12 @@ fn locked_checkout(
         git::checkout_commit(repo, oid)?;
         Ok(true)
     };
+    // A checkout on disk is reused only when it is one of `url`'s
+    // repository: its origin, the URL it was cloned from, names it. Any
+    // other is left to `fetch_checkout`, which replaces cmod's own and
+    // refuses the rest, and offline is not read at all.
     if let Ok(repo) = git2::Repository::open(repo_dir) {
-        if at_commit(&repo)? {
+        if git::is_checkout_of(&repo, url) && at_commit(&repo)? {
             return Ok(LockedCheckout::Ready);
         }
     }
