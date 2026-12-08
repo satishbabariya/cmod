@@ -140,9 +140,10 @@ pub fn sanitize_package_name_for_path(name: &str) -> String {
 /// in lower case. Two names with one key (`a/zz` and `a_zz`, `ZZ` and `zz`)
 /// would share a checkout, so a graph or lock cannot have both.
 ///
-/// A dependency name is ASCII ([`check_dependency_name`]), so ASCII case
-/// folding is all a filesystem can do to it: no Unicode normalisation or
-/// case mapping makes two keys one directory.
+/// A dependency name is ASCII and has no NTFS stream (`:`) or short name
+/// (`~1`) in it ([`check_dependency_name`]), so ASCII case folding is all a
+/// filesystem can do to it: no Unicode normalisation, case mapping or
+/// alias makes two keys one directory.
 pub fn dependency_dir_key(name: &str) -> String {
     sanitize_package_name_for_path(name).to_ascii_lowercase()
 }
@@ -182,7 +183,9 @@ pub fn shared_checkout_dir(
 /// control character, and no trailing `.` or space, which Windows drops.
 /// It is ASCII: macOS stores a name in decomposed form and Windows folds
 /// case beyond ASCII, so two non-ASCII names could be one directory there
-/// ([`dependency_dir_key`]).
+/// ([`dependency_dir_key`]). Nor does it have another name on NTFS: no `:`
+/// (`fmt::$INDEX_ALLOCATION` is the directory `fmt`) and no `~` before a
+/// digit (the short name `GITHUB~1.COM` can be `github.com_fmtlib_fmt`).
 ///
 /// `Err` says why, for an error naming the manifest.
 pub fn check_dependency_name(name: &str) -> Result<(), String> {
@@ -201,6 +204,14 @@ pub fn check_dependency_name(name: &str) -> Result<(), String> {
         Some("it ends in `.` or a space")
     } else if matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
         Some("it starts with a drive (`C:`)")
+    } else if name.contains(':') {
+        Some("it has a `:`, which names a stream of another file on Windows")
+    } else if name
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+    {
+        Some("it has a `~` before a digit, as a Windows short name (`GITHUB~1.COM`) does")
     } else {
         None
     };
@@ -797,15 +808,38 @@ mod tests {
             "fmt",
             "github.com/fmtlib/fmt",
             "github.com\\fmtlib\\fmt",
-            "https://github.com/fmtlib/fmt",
             "my-lib_2",
             "a.b",
+            "a~b",
+            "~x",
         ] {
             assert!(check_dependency_name(name).is_ok(), "{name}");
         }
         for name in [
             "", ".", "..", "...", "../x", "a/../b", "a/./b", "a\\..\\b", "./a", "C:", "c:x",
             "Z:/x", "a.", "a ", "a\0b", "a\nb",
+        ] {
+            assert!(check_dependency_name(name).is_err(), "{name:?}");
+        }
+    }
+
+    /// NTFS opens one directory under several names that differ in more
+    /// than case: `fmt::$INDEX_ALLOCATION` (a stream of `fmt`) is `fmt`, and
+    /// with 8.3 names on, `GITHUB~1.COM` can be `github.com_fmtlib_fmt`.
+    /// [`dependency_dir_key`] cannot see either, so no name has a `:` or a
+    /// `~` before a digit.
+    #[test]
+    fn check_dependency_name_has_no_ntfs_alias() {
+        for name in [
+            "fmt::$INDEX_ALLOCATION",
+            "fmt:$I30:$INDEX_ALLOCATION",
+            "fmt:x",
+            "https://github.com/fmtlib/fmt",
+            "git.example.com:8443/org/x",
+            "GITHUB~1.COM",
+            "github~1.com",
+            "org/LIB~12",
+            "a~9b",
         ] {
             assert!(check_dependency_name(name).is_err(), "{name:?}");
         }
