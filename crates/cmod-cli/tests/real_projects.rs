@@ -2263,6 +2263,59 @@ fn test_real_git_resolve_again_keeps_transitive_packages() {
     assert!(status.success(), "root returned {status}");
 }
 
+/// `lock` (a `cmod.lock`) without the package `name`.
+fn without_locked_package(lock: &str, name: &str) -> String {
+    let mut parts = lock.split("[[package]]\n");
+    let mut out = parts.next().unwrap().to_string();
+    for part in parts {
+        if !part.starts_with(&format!("name = \"{name}\"\n")) {
+            out.push_str("[[package]]\n");
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+/// `--locked` checked only the root's own dependencies, so a lock without
+/// `b` (as a second resolve used to write) passed, and the build failed at
+/// link time. `cmod --locked build` and `cmod --locked resolve` now report
+/// the lock out of date before building anything, with or without the
+/// checkouts on disk.
+#[test]
+fn test_real_git_locked_checks_transitive_packages() {
+    let (_tmp, root) = transitive_git_project();
+    let lock_path = root.join("cmod.lock");
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+
+    let output = run_cmod_with_local_git(&root, &["--locked", "resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let without_b = without_locked_package(&lock, "b");
+    assert!(!without_b.contains("name = \"b\"") && without_b.contains("name = \"a\""));
+    fs::write(&lock_path, &without_b).unwrap();
+    for checkouts in [true, false] {
+        if !checkouts {
+            fs::remove_dir_all(root.join("build/deps")).unwrap();
+        }
+        for args in [
+            &["--locked", "build", "--untrusted"][..],
+            &["--locked", "resolve", "--untrusted"],
+        ] {
+            let output = run_cmod_with_local_git(&root, args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+            assert!(err.contains("lockfile is outdated"), "{args:?}: {err}");
+        }
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), without_b);
+    }
+    assert!(
+        !root.join("build/debug").exists(),
+        "a --locked build with an outdated lock compiled"
+    );
+}
+
 // ─── Group F (Network): Real GitHub Repos ────────────────────────────────────
 
 #[test]

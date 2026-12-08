@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use semver::Version;
@@ -108,7 +108,7 @@ impl Resolver {
     ) -> Result<Lockfile, CmodError> {
         if locked {
             if let Some(lock) = existing_lock {
-                self.validate_lockfile(manifest, lock)?;
+                self.validate_lockfile(manifest, lock, requested_features, no_default_features)?;
                 return Ok(lock.clone());
             } else {
                 return Err(CmodError::LockfileNotFound);
@@ -561,32 +561,90 @@ impl Resolver {
         Ok(())
     }
 
-    /// Validate that a lockfile satisfies the current manifest's constraints.
-    fn validate_lockfile(&self, manifest: &Manifest, lockfile: &Lockfile) -> Result<(), CmodError> {
-        // The lockfile covers every target's dependencies, so a lockfile
-        // made on one host satisfies `--locked` for any target, and one that
-        // lacks another target's dependencies is outdated.
-        for (name, dep) in &manifest.all_dependencies() {
-            let locked = lockfile
-                .find_package(name)
-                .ok_or(CmodError::LockfileOutdated)?;
+    /// Validate that a lockfile satisfies the current manifest's constraints
+    /// (`--locked`), through the whole graph.
+    ///
+    /// Every package reachable from the root must be locked and satisfy each
+    /// declaration of it, as a resolve would lock it: the root's
+    /// dependencies its features activate, and every dependency of each
+    /// package. The lockfile covers every target's dependencies, so a
+    /// lockfile made on one host satisfies `--locked` for any target, and
+    /// one that lacks another target's dependencies is outdated.
+    ///
+    /// A package's manifest is read from its directory (a path dependency)
+    /// or its checkout when that is on disk at the locked commit, and its
+    /// locked `deps` must name what it declares. Nothing is fetched: without
+    /// the manifest, the packages its lock entry lists must be locked.
+    fn validate_lockfile(
+        &self,
+        manifest: &Manifest,
+        lockfile: &Lockfile,
+        requested_features: &[String],
+        no_default_features: bool,
+    ) -> Result<(), CmodError> {
+        let features = resolve_features(manifest, requested_features, no_default_features)?;
+        // (name, directory of a path dependency), popped in key order.
+        let mut todo: Vec<(String, Option<PathBuf>)> = Vec::new();
+        for (name, dep) in manifest.all_dependencies().iter().rev() {
+            if !should_include_dep(name, dep, &features) {
+                continue;
+            }
+            check_locked_declaration(name, dep, lockfile)?;
+            todo.push((name.clone(), dep.path().map(Path::to_path_buf)));
+        }
 
-            match check_pin(dep, locked) {
-                PinCheck::Mismatch => return Err(CmodError::LockfileOutdated),
-                PinCheck::Matches | PinCheck::NeedsGit => {}
-                PinCheck::NotPinned => {
-                    if let Some(req_str) = dep.version_req() {
-                        let req = version::parse_version_req(req_str)?;
-                        let locked_ver = version::parse_version(&locked.version)?;
-                        if !req.matches(&locked_ver) {
-                            return Err(CmodError::LockfileOutdated);
-                        }
+        let mut seen = BTreeSet::new();
+        while let Some((name, path_dir)) = todo.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let locked = lockfile
+                .find_package(&name)
+                .ok_or(CmodError::LockfileOutdated)?;
+            let dir = match path_dir {
+                Some(dir) => Some(dir),
+                None => self.locked_checkout_on_disk(&name, locked),
+            };
+            let manifest_path = dir.as_ref().map(|d| d.join("cmod.toml"));
+            match (dir, manifest_path) {
+                (Some(dir), Some(path)) if path.is_file() => {
+                    let dep_manifest = Manifest::load(&path)?;
+                    let declared = dep_manifest.all_dependencies();
+                    let locked_deps: BTreeSet<&String> = locked.deps.iter().collect();
+                    if declared.keys().collect::<BTreeSet<_>>() != locked_deps {
+                        return Err(CmodError::LockfileOutdated);
+                    }
+                    for (dep_name, dep) in declared.iter().rev() {
+                        check_locked_declaration(dep_name, dep, lockfile)?;
+                        todo.push((dep_name.clone(), dep.path().map(|p| dir.join(p))));
+                    }
+                }
+                _ => {
+                    for dep_name in locked.deps.iter().rev() {
+                        todo.push((dep_name.clone(), None));
                     }
                 }
             }
         }
 
         Ok(())
+    }
+
+    /// The checkout of the git package `name`, if it is on disk at its
+    /// locked commit. Nothing is fetched or checked out.
+    fn locked_checkout_on_disk(&self, name: &str, locked: &LockedPackage) -> Option<PathBuf> {
+        let commit = locked.commit.as_deref()?;
+        if locked
+            .repo
+            .as_deref()
+            .is_some_and(|r| r.starts_with("path:"))
+        {
+            return None;
+        }
+        let dir = self.dep_repo_dir(name);
+        let repo = git2::Repository::open(&dir).ok()?;
+        let head = repo.head().ok()?.peel_to_commit().ok()?.id();
+        (head.to_string() == commit).then_some(dir)
     }
 
     /// Compute the local directory for a dependency's repo clone.
@@ -899,6 +957,37 @@ fn carry_locked_deps(
             },
         );
         todo.extend(pkg.deps.iter().rev().map(|d| (dep.clone(), d.clone())));
+    }
+    Ok(())
+}
+
+/// Check one declaration of `name` against its lock entry (`--locked`): the
+/// entry exists, and records the pinned source or a version the
+/// requirement accepts. A path dependency is not resolved by version, so
+/// its requirement is not checked.
+fn check_locked_declaration(
+    name: &str,
+    dep: &Dependency,
+    lockfile: &Lockfile,
+) -> Result<(), CmodError> {
+    let locked = lockfile
+        .find_package(name)
+        .ok_or(CmodError::LockfileOutdated)?;
+    if dep.is_path() {
+        return Ok(());
+    }
+    match check_pin(dep, locked) {
+        PinCheck::Mismatch => return Err(CmodError::LockfileOutdated),
+        PinCheck::Matches | PinCheck::NeedsGit => {}
+        PinCheck::NotPinned => {
+            if let Some(req_str) = dep.version_req() {
+                let req = version::parse_version_req(req_str)?;
+                let locked_ver = version::parse_version(&locked.version)?;
+                if !req.matches(&locked_ver) {
+                    return Err(CmodError::LockfileOutdated);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2311,5 +2400,73 @@ mod tests {
             .resolve(&manifest, Some(&without_b), false, false)
             .unwrap();
         assert_eq!(completed.find_package(DEP_B).unwrap().version, "1.1.0");
+    }
+
+    /// `--locked` checks every package reachable from the root, not only
+    /// the root's own dependencies: a lock without `b`, which `a` declares,
+    /// is outdated, whether `a`'s manifest is on disk or only its lock
+    /// entry is.
+    #[test]
+    fn test_validate_lockfile_checks_transitive_packages() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_B,
+            &[("cmod.toml", &package_toml("b", ""))],
+        );
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_A,
+            &[(
+                "cmod.toml",
+                &package_toml("a", &format!("[dependencies]\n\"{DEP_B}\" = \"^1\"\n")),
+            )],
+        );
+        let mut manifest = minimal_manifest();
+        manifest
+            .dependencies
+            .insert(DEP_A.to_string(), Dependency::Simple("^1".to_string()));
+        let lock = resolver.resolve(&manifest, None, false, false).unwrap();
+        let locked = |resolver: &mut Resolver, lock: &Lockfile| {
+            resolver.resolve(&manifest, Some(lock), true, false)
+        };
+        let no_checkouts = || Resolver::new(tmp.path().join("no-checkouts"));
+
+        // What a resolve writes passes, with or without the checkouts.
+        assert!(locked(&mut resolver, &lock).is_ok());
+        assert!(locked(&mut no_checkouts(), &lock).is_ok());
+
+        // Without `b`: outdated, from `a`'s manifest or its lock entry.
+        let mut without_b = lock.clone();
+        without_b.remove_package(DEP_B);
+        for r in [&mut resolver, &mut no_checkouts()] {
+            assert!(matches!(
+                locked(r, &without_b),
+                Err(CmodError::LockfileOutdated)
+            ));
+        }
+
+        // `a`'s entry no longer listing `b`, which its manifest declares.
+        let mut unlisted = lock.clone();
+        let mut a = unlisted.find_package(DEP_A).unwrap().clone();
+        a.deps.clear();
+        unlisted.upsert_package(a);
+        assert!(matches!(
+            locked(&mut resolver, &unlisted),
+            Err(CmodError::LockfileOutdated)
+        ));
+
+        // `b` locked at a version `a`'s requirement rejects.
+        let mut rejected = lock.clone();
+        let mut b = rejected.find_package(DEP_B).unwrap().clone();
+        b.version = "2.0.0".to_string();
+        rejected.upsert_package(b);
+        assert!(matches!(
+            locked(&mut resolver, &rejected),
+            Err(CmodError::LockfileOutdated)
+        ));
     }
 }

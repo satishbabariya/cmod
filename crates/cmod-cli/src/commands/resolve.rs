@@ -1,6 +1,7 @@
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
+use cmod_core::manifest::Manifest;
 use cmod_core::shell::Shell;
 use cmod_resolver::Resolver;
 use cmod_security::trust::TrustDb;
@@ -105,13 +106,7 @@ fn resolve_workspace(
     untrusted: bool,
 ) -> Result<(), CmodError> {
     let ws = WorkspaceManager::load(&config.root)?;
-
-    // Collect all dependencies from all members
-    let all_deps = ws.all_dependencies()?;
-
-    // Create a synthetic manifest with all deps for resolution
-    let mut combined_manifest = config.manifest.clone();
-    combined_manifest.dependencies = all_deps;
+    let combined_manifest = resolution_manifest(config)?;
 
     let existing_lock = Lockfile::load(&ws.lockfile_path()).ok();
     let trust_db = TrustDb::load_default().unwrap_or_default();
@@ -156,4 +151,16 @@ fn resolve_workspace(
     }
 
     Ok(())
+}
+
+/// The manifest `config`'s lockfile is resolved from: the package's own,
+/// or for a workspace a synthetic one with every member's dependencies.
+pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError> {
+    if !config.manifest.is_workspace() {
+        return Ok(config.manifest.clone());
+    }
+    let ws = WorkspaceManager::load(&config.root)?;
+    let mut combined = config.manifest.clone();
+    combined.dependencies = ws.all_dependencies()?;
+    Ok(combined)
 }

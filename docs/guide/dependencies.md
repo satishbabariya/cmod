@@ -123,6 +123,8 @@ cmod resolve --locked
 
 If the lockfile is missing or outdated, the command fails with exit code 2 instead of silently updating. This is recommended for CI pipelines.
 
+The check covers every package reachable from the root, not only the root's own dependencies: each must be locked at a version or pin every declaration of it accepts, and each package's locked `deps` must name what its manifest declares. A dependency's manifest is read from its directory or its checkout in `build/deps/` when that is at the locked commit; nothing is fetched to check, and without the manifest, the packages its lock entry lists must be locked.
+
 ### Pinned dependencies (`branch`, `rev`, `tag`)
 
 A pinned dependency never resolves through its `version` requirement. Its locked version is a pseudo-version (`0.0.0-<YYYYMMDD>-<short-sha>`) or the tag's own version, so `version` is informational only. `cmod resolve` reuses the locked commit when it still matches the pin:

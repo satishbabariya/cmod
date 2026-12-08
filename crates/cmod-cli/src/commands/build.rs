@@ -1999,7 +1999,22 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
     }
 
     if config.lockfile_path.exists() {
-        Lockfile::load(&config.lockfile_path)
+        let lockfile = Lockfile::load(&config.lockfile_path)?;
+        if config.locked {
+            // `--locked`: the lockfile must cover the whole graph, as `cmod
+            // --locked resolve` checks it, or the build fails at link time.
+            // Nothing is fetched to check it.
+            let manifest = super::resolve::resolution_manifest(config)?;
+            Resolver::new(config.deps_dir()).resolve_with_features(
+                &manifest,
+                Some(&lockfile),
+                true,
+                config.offline,
+                &[],
+                false,
+            )?;
+        }
+        Ok(lockfile)
     } else if config.manifest.dependencies.is_empty() && config.manifest.target.is_empty() {
         Ok(Lockfile::new())
     } else if config.locked {
