@@ -26,14 +26,15 @@ pub struct Resolver {
     trust_db: Option<TrustDb>,
     /// When true, skip trust checks entirely.
     untrusted: bool,
-    /// The version requirement the root manifest puts on each git package
-    /// it declares without a pin, with the package's normalised URL: every
-    /// declaration of the package resolves within it.
-    root_reqs: BTreeMap<String, (String, VersionReq)>,
+    /// The version requirements the root manifest puts on each git package
+    /// it declares without a pin, in [dependencies] and
+    /// [build-dependencies], with the package's normalised URL: every
+    /// declaration of the package resolves within all of them.
+    root_reqs: BTreeMap<String, (String, RootReq)>,
     /// The git packages the root manifest pins to a `rev` or `tag`, with
-    /// their normalised URL: they resolve to that, whoever declares them
-    /// first.
-    root_pins: BTreeMap<String, (String, Dependency)>,
+    /// their normalised URL and which of its tables pins them: they
+    /// resolve to that, whoever declares them first.
+    root_pins: BTreeMap<String, (String, Dependency, &'static str)>,
     /// What the root manifest declares each name as, optional declarations
     /// no feature enables included, as errors show it: a name the root
     /// declares is its package, whatever features are on, so no other
@@ -47,6 +48,24 @@ const ROOT_DECLARER: &str = "the root manifest";
 /// How errors name the root manifest as the declarer of a
 /// build-dependency (ADR 0006).
 const ROOT_BUILD_DECLARER: &str = "the root manifest's [build-dependencies]";
+
+/// Every version requirement the root manifest puts on one package: a
+/// version is within it when each of them accepts it.
+#[derive(Debug, Clone)]
+struct RootReq(Vec<VersionReq>);
+
+impl RootReq {
+    fn matches(&self, version: &Version) -> bool {
+        self.0.iter().all(|req| req.matches(version))
+    }
+}
+
+impl std::fmt::Display for RootReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reqs: Vec<String> = self.0.iter().map(ToString::to_string).collect();
+        f.write_str(&reqs.join(", "))
+    }
+}
 
 /// Whether `from` is the root manifest, through either kind of edge.
 fn is_root(from: &str) -> bool {
@@ -272,30 +291,55 @@ impl Resolver {
         // A build-dependency is a package like any other (ADR 0006): one
         // name, one package, whichever kind of edge declares it. Where the
         // root declares a name both ways, the [dependencies] declaration
-        // steers it, and the other is checked against what it chose.
-        let build_deps: Vec<(&String, &Dependency)> = manifest
-            .build_dependencies
-            .iter()
-            .filter(|(name, _)| !all_deps.contains_key(*name))
-            .collect();
-        for (name, dep) in all_deps.iter().chain(build_deps.iter().copied()) {
+        // names its source in errors.
+        for (name, dep) in all_deps.iter().chain(
+            manifest
+                .build_dependencies
+                .iter()
+                .filter(|(name, _)| !all_deps.contains_key(*name)),
+        ) {
             let source = declared_source(name, dep, Place::root())?;
             self.root_sources
                 .insert(name.clone(), (source, describe_declaration(name, dep)));
         }
-        for (name, dep) in root_deps.iter().chain(&build_deps) {
+        // Every active root declaration steers its name, in either table:
+        // a version is chosen within all of the root's requirements on it,
+        // so no root declaration rejects what a deeper one chose first.
+        // (An optional [dependencies] entry no feature enables steers
+        // nothing; its name's [build-dependencies] entry still does.)
+        let steering = root_deps
+            .iter()
+            .map(|(name, dep)| (*name, *dep, ROOT_DECLARER))
+            .chain(
+                manifest
+                    .build_dependencies
+                    .iter()
+                    .map(|(name, dep)| (name, dep, ROOT_BUILD_DECLARER)),
+            );
+        for (name, dep, from) in steering {
             if dep.is_path() {
                 continue;
             }
             let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep))?;
             match (check_pin_kind(dep), dep.version_req()) {
+                // Two root pins of one name are checked against each
+                // other when the second is resolved.
                 (Some(("rev" | "tag", _)), _) => {
                     self.root_pins
-                        .insert(name.to_string(), (url, (*dep).clone()));
+                        .entry(name.to_string())
+                        .or_insert((url, dep.clone(), from));
                 }
                 (None, Some(req)) => {
-                    self.root_reqs
-                        .insert(name.to_string(), (url, version::parse_version_req(req)?));
+                    let req = version::parse_version_req(req)?;
+                    let (root_url, reqs) = self
+                        .root_reqs
+                        .entry(name.to_string())
+                        .or_insert_with(|| (url.clone(), RootReq(Vec::new())));
+                    // Two repositories under one name are an error when
+                    // the second is resolved.
+                    if *root_url == url {
+                        reqs.0.push(req);
+                    }
                 }
                 _ => {}
             }
@@ -452,19 +496,20 @@ impl Resolver {
         let repo_dir = self.dep_repo_dir(name)?;
 
         // The root pins this package: resolve it to the root's pin, then
-        // check this declaration against that.
-        if !is_root(from) {
+        // check this declaration against that. A root declaration without
+        // a pin of its own is steered by the root's pin in its other table.
+        if !is_root(from) || check_pin_kind(dep).is_none() {
             let pinned = self
                 .root_pins
                 .get(name)
-                .filter(|(root_url, _)| *root_url == key)
-                .map(|(_, root_dep)| with_pin_of(dep, root_dep));
-            if let Some(pinned) = pinned {
+                .filter(|(root_url, _, _)| *root_url == key)
+                .map(|(_, root_dep, pinned_by)| (with_pin_of(dep, root_dep), *pinned_by));
+            if let Some((pinned, pinned_by)) = pinned {
                 self.resolve_dep(
                     name,
                     &pinned,
                     _manifest,
-                    ROOT_DECLARER,
+                    pinned_by,
                     at,
                     existing_lock,
                     offline,
@@ -1065,7 +1110,7 @@ impl Resolver {
     /// The root manifest's version requirement on the git package `name`
     /// from the repository `key` ([`normalize_repo_url`]), if it declares
     /// that package without a pin.
-    fn root_req(&self, name: &str, key: &str) -> Option<&VersionReq> {
+    fn root_req(&self, name: &str, key: &str) -> Option<&RootReq> {
         self.root_reqs
             .get(name)
             .filter(|(root_url, _)| root_url == key)
@@ -4118,6 +4163,72 @@ mod tests {
             err.contains(&format!("{MKINC} -[build]-> {MKINC}:")),
             "{err}"
         );
+    }
+
+    /// The root's build-dependency steers the version of its name as a
+    /// root [dependencies] declaration does, also where the root declares
+    /// the name in both tables: `calc`'s `^1` is resolved first, within
+    /// every root requirement, so it chooses `mkinc` 1.0.0, not 1.1.0,
+    /// which one of the root's declarations rejects.
+    #[test]
+    fn test_root_build_dependency_steers_a_name_it_shares() {
+        for (deps, build_dep) in [
+            // An optional declaration no feature enables steers nothing.
+            ("{ version = \"=1.0.0\", optional = true }", "\"=1.0.0\""),
+            // Both steer: the looser one alone would choose 1.1.0.
+            ("\"^1\"", "\"=1.0.0\""),
+            ("\"=1.0.0\"", "\"^1\""),
+            // The build-dependency's pin steers the [dependencies] one.
+            ("\"^1\"", "{ tag = \"v1.0.0\" }"),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut resolver = Resolver::new(tmp.path().join("deps"));
+            let mkinc = upstream_package(
+                tmp.path(),
+                &resolver,
+                MKINC,
+                &[("cmod.toml", &typed_toml("mkinc", "binary", ""))],
+            );
+            commit_tagged(
+                &mkinc,
+                &[("cmod.toml", &typed_toml("mkinc", "binary", "# 1.1\n"))],
+                "v1.1.0",
+            );
+            upstream_package(
+                tmp.path(),
+                &resolver,
+                CALC,
+                &[(
+                    "cmod.toml",
+                    &typed_toml(
+                        "calc",
+                        "static-lib",
+                        &format!("[dependencies]\n\"{MKINC}\" = \"^1\"\n"),
+                    ),
+                )],
+            );
+            let manifest = Manifest::from_str(&format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+                 \"{CALC}\" = \"^1\"\n\"{MKINC}\" = {deps}\n\n\
+                 [build-dependencies]\n\"{MKINC}\" = {build_dep}\n"
+            ))
+            .unwrap();
+            let lock = resolver
+                .resolve(&manifest, None, false, false)
+                .unwrap_or_else(|e| panic!("{deps} / {build_dep}: {e}"));
+            assert_eq!(
+                lock.find_package(MKINC).unwrap().version,
+                "1.0.0",
+                "{deps} / {build_dep}"
+            );
+            let again = resolver
+                .resolve(&manifest, Some(&lock), false, false)
+                .unwrap();
+            assert_eq!(lock_text(&again), lock_text(&lock), "{deps} / {build_dep}");
+            resolver
+                .resolve(&manifest, Some(&lock), true, false)
+                .unwrap();
+        }
     }
 
     /// Acceptance 5 (ADR 0006), P3 across edge kinds: `calc`'s
