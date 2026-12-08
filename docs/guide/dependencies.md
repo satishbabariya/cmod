@@ -18,6 +18,12 @@ When you run `cmod resolve`, cmod:
 3. Selects the best version matching your constraint
 4. Records the exact commit hash in `cmod.lock`
 
+### One name, one package
+
+A dependency name is one package across the whole graph: `cmod.lock` holds one entry per name. Every declaration of a name, the root's and every dependency's, must name the same repository or path, and accept the version chosen for it; otherwise `cmod resolve` fails and names both declarations. Repositories are compared without the scheme or a user, with `git@host:path` read as `host/path`, the host's case ignored and no trailing `/` or `.git`, so `https://github.com/fmtlib/fmt.git` and `git@github.com:fmtlib/fmt` are the same repository.
+
+The resolver picks a version the first time it meets a name, within the root manifest's own requirement or `rev`/`tag` pin on that name when it has one. So when two dependencies disagree on a version, constrain the name in the root to one both accept.
+
 ## Version Constraints
 
 cmod uses [Semantic Versioning](https://semver.org/) (semver). Version constraints specify which versions are acceptable.

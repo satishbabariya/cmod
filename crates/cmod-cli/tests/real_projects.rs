@@ -2316,6 +2316,110 @@ fn test_real_git_locked_checks_transitive_packages() {
     );
 }
 
+/// The commit `HEAD` names in the repository `dir`.
+fn git_head(dir: &Path) -> String {
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// `hijack -> {aaa, zz from good}`, `aaa -> zz from evil`: `aaa` is
+/// resolved first, and its `zz` used to win, so the lock had `zz` from
+/// evil with exit 0. Two repositories under one name now fail, naming both
+/// declarers; a lock entry or checkout of the other repository is never
+/// taken for the one declared.
+#[test]
+fn test_real_git_one_name_is_one_package() {
+    let tmp = TempDir::new().unwrap();
+    let good = tmp.path().join("good");
+    write_package(
+        &good,
+        "zz",
+        "static-lib",
+        &[("z.cpp", "int zz_f() { return 0; }\n")],
+        &[],
+    );
+    tag_v1(&good);
+    let evil = tmp.path().join("evil");
+    write_package(
+        &evil,
+        "zz",
+        "static-lib",
+        &[("z.cpp", "int zz_f() { return 666; }\n")],
+        &[],
+    );
+    tag_v1(&evil);
+    let aaa = tmp.path().join("aaa");
+    write_package(
+        &aaa,
+        "aaa",
+        "static-lib",
+        &[("a.cpp", "int aaa_f() { return 0; }\n")],
+        &[git_dep("zz", &evil)],
+    );
+    tag_v1(&aaa);
+    let hijack = tmp.path().join("hijack");
+    let main = [("main.cpp", "int main() { return 0; }\n")];
+    let lock_path = hijack.join("cmod.lock");
+
+    // `aaa` alone locks `zz` from evil.
+    write_package(&hijack, "root", "binary", &main, &[git_dep("aaa", &aaa)]);
+    let output = run_cmod_with_local_git(&hijack, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let aaa_lock = fs::read_to_string(&lock_path).unwrap();
+    assert!(aaa_lock.contains(&local_file_url(&evil)), "{aaa_lock}");
+
+    // The root asks for `zz` from good: that lock is outdated, and
+    // resolving fails, naming both declarations.
+    write_package(
+        &hijack,
+        "root",
+        "binary",
+        &main,
+        &[git_dep("aaa", &aaa), git_dep("zz", &good)],
+    );
+    let output = run_cmod_with_local_git(&hijack, &["--locked", "resolve", "--untrusted"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("lockfile is outdated"));
+    for lock in [Some(aaa_lock.as_str()), None] {
+        match lock {
+            Some(lock) => fs::write(&lock_path, lock).unwrap(),
+            None => fs::remove_file(&lock_path).unwrap(),
+        }
+        let output = run_cmod_with_local_git(&hijack, &["resolve", "--untrusted"]);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{err}");
+        for part in [
+            "'zz'",
+            "'aaa'",
+            "the root manifest",
+            &local_file_url(&evil),
+            &local_file_url(&good),
+        ] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+        assert_eq!(fs::read_to_string(&lock_path).ok().as_deref(), lock);
+    }
+
+    // Without `aaa`, `zz` comes from good, though the lock and the
+    // checkout in build/deps/ have evil's.
+    fs::write(&lock_path, &aaa_lock).unwrap();
+    write_package(&hijack, "root", "binary", &main, &[git_dep("zz", &good)]);
+    let output = run_cmod_with_local_git(&hijack, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        lock.contains(&format!("repo = \"{}\"", local_file_url(&good)))
+            && lock.contains(&format!("commit = \"{}\"", git_head(&good)))
+            && !lock.contains(&local_file_url(&evil)),
+        "{lock}"
+    );
+    assert_eq!(git_head(&hijack.join("build/deps/zz")), git_head(&good));
+}
+
 // ─── Group F (Network): Real GitHub Repos ────────────────────────────────────
 
 #[test]

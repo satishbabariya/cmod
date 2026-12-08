@@ -6,7 +6,7 @@
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::LockedPackage;
 use cmod_core::manifest::Security;
-use cmod_core::types::sanitize_package_name_for_path;
+use cmod_core::types::{normalize_repo_url, sanitize_package_name_for_path};
 
 use crate::trust::TrustDb;
 use crate::verify::{verify_locked_package, SignatureStatus};
@@ -247,36 +247,30 @@ impl Default for SecurityPolicy {
 
 /// Match a URL against a glob-like source pattern.
 ///
-/// Supports:
+/// Both are compared as the resolver compares repositories
+/// ([`normalize_repo_url`]), so a scheme, a user, `git@host:path`, the
+/// host's case and a trailing `/` or `.git` make no difference. Supports:
 /// - `github.com/*` → matches any repo on github.com
-/// - `github.com/myorg/*` → matches any repo under myorg
+/// - `github.com/myorg/*` → matches any repo under myorg (not `myorg2`)
 /// - `*` → matches everything
 /// - Exact URL match
 fn source_matches_pattern(url: &str, pattern: &str) -> bool {
-    if pattern == "*" {
+    if pattern.trim() == "*" {
         return true;
     }
+    let url = normalize_repo_url(url);
 
-    // Normalize: strip https:// prefix for comparison
-    let url_normalized = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .trim_end_matches(".git");
-
-    let pattern_normalized = pattern
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-
-    // Handle trailing wildcard
-    if let Some(prefix) = pattern_normalized.strip_suffix('*') {
-        let prefix = prefix.trim_end_matches('/');
-        return url_normalized.starts_with(prefix);
+    // Handle a trailing wildcard: `prefix/*` matches below `prefix`.
+    if let Some(prefix) = pattern.trim().strip_suffix('*') {
+        if prefix.ends_with('/') {
+            let prefix = normalize_repo_url(prefix);
+            return url.starts_with(&format!("{}/", prefix));
+        }
+        return url.starts_with(&normalize_repo_url(prefix));
     }
 
     // Exact match
-    url_normalized == pattern_normalized
+    url == normalize_repo_url(pattern)
 }
 
 #[cfg(test)]
@@ -321,6 +315,32 @@ mod tests {
         assert!(source_matches_pattern(
             "https://github.com/fmtlib/fmt.git",
             "github.com/fmtlib/fmt"
+        ));
+    }
+
+    /// Patterns match as the resolver compares repositories: SSH and
+    /// HTTPS URLs of one repository are the same source, and `org/*` is
+    /// the repositories under `org`, not every name starting with it.
+    #[test]
+    fn test_source_matches_pattern_normalised() {
+        for url in [
+            "git@github.com:myorg/lib.git",
+            "ssh://git@github.com/myorg/lib",
+            "https://GitHub.com/myorg/lib/",
+        ] {
+            assert!(source_matches_pattern(url, "github.com/myorg/*"), "{url}");
+            assert!(
+                source_matches_pattern(url, "https://github.com/myorg/lib.git"),
+                "{url}"
+            );
+        }
+        assert!(!source_matches_pattern(
+            "https://github.com/myorg2/lib",
+            "github.com/myorg/*"
+        ));
+        assert!(!source_matches_pattern(
+            "https://github.com/MyOrg/lib",
+            "github.com/myorg/*"
         ));
     }
 

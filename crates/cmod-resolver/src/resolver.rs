@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use semver::Version;
+use semver::{Version, VersionReq};
 
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, LockedToolchain, Lockfile};
-use cmod_core::manifest::{Dependency, Manifest};
+use cmod_core::manifest::{Dependency, DetailedDependency, Manifest};
+use cmod_core::types::normalize_repo_url;
 use cmod_security::trust::TrustDb;
 
 use crate::conditional::{resolve_transitive_features, FeatureConflict};
@@ -24,6 +25,52 @@ pub struct Resolver {
     trust_db: Option<TrustDb>,
     /// When true, skip trust checks entirely.
     untrusted: bool,
+    /// The version requirement the root manifest puts on each git package
+    /// it declares without a pin, with the package's normalised URL: every
+    /// declaration of the package resolves within it.
+    root_reqs: BTreeMap<String, (String, VersionReq)>,
+    /// The git packages the root manifest pins to a `rev` or `tag`, with
+    /// their normalised URL: they resolve to that, whoever declares them
+    /// first.
+    root_pins: BTreeMap<String, (String, Dependency)>,
+}
+
+/// How errors name the root manifest as a declarer.
+const ROOT_DECLARER: &str = "the root manifest";
+
+/// What a resolve has found so far.
+#[derive(Default)]
+struct Resolution {
+    resolved: BTreeMap<String, ResolvedDep>,
+    /// The package each name was resolved to, from its first declaration:
+    /// recorded before that package's own dependencies are resolved, so
+    /// every later declaration, in its subtree too, is checked against it.
+    claims: BTreeMap<String, Claim>,
+}
+
+/// The package a name was resolved to (see [`Resolution::claims`]).
+struct Claim {
+    /// Who declared it first (`the root manifest`, `'a'`).
+    declarer: String,
+    /// That declaration, as errors show it.
+    declaration: String,
+    source: Source,
+    version: Version,
+    commit: String,
+    /// The checkout, to check later declarations' pins against.
+    repo_dir: Option<PathBuf>,
+}
+
+/// Where a package comes from: one name, one package.
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    /// A git repository, by normalised URL ([`normalize_repo_url`]).
+    Git(String),
+    /// A path dependency, by directory.
+    Path(PathBuf),
+    /// A path dependency carried over from the lock offline: its directory
+    /// is not known.
+    LockedPath,
 }
 
 /// The result of resolving a single dependency.
@@ -51,6 +98,8 @@ impl Resolver {
             deps_dir,
             trust_db: None,
             untrusted: false,
+            root_reqs: BTreeMap::new(),
+            root_pins: BTreeMap::new(),
         }
     }
 
@@ -120,20 +169,53 @@ impl Resolver {
             resolve_features(manifest, requested_features, no_default_features)?;
 
         let mut lockfile = Lockfile::new();
-        let mut resolved = BTreeMap::new();
+        let mut state = Resolution::default();
 
         // Lock every target's dependencies, not only the host's or
         // `--target`'s (Cargo's rule): the lockfile must not depend on where
         // or for what it was resolved.
         let all_deps = manifest.all_dependencies();
+        let root_deps: Vec<(&String, &Dependency)> = all_deps
+            .iter()
+            .filter(|(name, dep)| should_include_dep(name, dep, &resolved_features))
+            .collect();
 
-        // Resolve each dependency, filtering optional deps that are not activated
-        for (name, dep) in &all_deps {
-            if !should_include_dep(name, dep, &resolved_features) {
+        // The root's requirements and `rev`/`tag` pins hold for every
+        // declaration of what it declares, so constraining a name in the
+        // root steers its version wherever it is resolved.
+        self.root_reqs.clear();
+        self.root_pins.clear();
+        for (name, dep) in &root_deps {
+            if dep.is_path() {
                 continue;
             }
-            self.resolve_dep(name, dep, manifest, existing_lock, offline, &mut resolved)?;
+            let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep));
+            match (check_pin_kind(dep), dep.version_req()) {
+                (Some(("rev" | "tag", _)), _) => {
+                    self.root_pins
+                        .insert(name.to_string(), (url, (*dep).clone()));
+                }
+                (None, Some(req)) => {
+                    self.root_reqs
+                        .insert(name.to_string(), (url, version::parse_version_req(req)?));
+                }
+                _ => {}
+            }
         }
+
+        // Resolve each dependency, filtering optional deps that are not activated
+        for (name, dep) in root_deps {
+            self.resolve_dep(
+                name,
+                dep,
+                manifest,
+                ROOT_DECLARER,
+                existing_lock,
+                offline,
+                &mut state,
+            )?;
+        }
+        let resolved = state.resolved;
 
         // Gather dependency manifests for transitive feature resolution
         let mut dep_manifests = BTreeMap::new();
@@ -198,30 +280,80 @@ impl Resolver {
         Ok(lockfile)
     }
 
-    /// Resolve a single dependency.
+    /// Resolve a single dependency, which `from` (`the root manifest`,
+    /// `'a'`) declares in `_manifest`.
+    ///
+    /// A name is one package: once resolved, every other declaration of it
+    /// must name the same repository or path, and accept the version
+    /// already chosen.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_dep(
         &mut self,
         name: &str,
         dep: &Dependency,
         _manifest: &Manifest,
+        from: &str,
         existing_lock: Option<&Lockfile>,
         offline: bool,
-        resolved: &mut BTreeMap<String, ResolvedDep>,
+        state: &mut Resolution,
     ) -> Result<(), CmodError> {
-        // Skip if already resolved (handles diamond dependencies)
-        if resolved.contains_key(name) {
-            return Ok(());
+        // Already resolved (a diamond, or a cycle): check this declaration
+        // against the package it was resolved to.
+        if let Some(claim) = state.claims.get(name) {
+            return check_claim(name, dep, from, claim);
         }
 
         // Check if this is a path dependency
         if dep.is_path() {
-            return self.resolve_path_dep(name, dep, _manifest, existing_lock, offline, resolved);
+            return self.resolve_path_dep(
+                name,
+                dep,
+                _manifest,
+                from,
+                existing_lock,
+                offline,
+                state,
+            );
         }
 
         let url = Manifest::resolve_dep_url(name, dep);
         let repo_dir = self.dep_repo_dir(name);
 
-        let locked_pkg = existing_lock.and_then(|lock| lock.find_package(name));
+        // The root pins this package: resolve it to the root's pin, then
+        // check this declaration against that.
+        if from != ROOT_DECLARER {
+            let pinned = self
+                .root_pins
+                .get(name)
+                .filter(|(root_url, _)| *root_url == normalize_repo_url(&url))
+                .map(|(_, root_dep)| with_pin_of(dep, root_dep));
+            if let Some(pinned) = pinned {
+                self.resolve_dep(
+                    name,
+                    &pinned,
+                    _manifest,
+                    ROOT_DECLARER,
+                    existing_lock,
+                    offline,
+                    state,
+                )?;
+                return match state.claims.get(name) {
+                    Some(claim) => check_claim(name, dep, from, claim),
+                    None => Ok(()),
+                };
+            }
+        }
+        let root_req = self.root_req(name, &url).cloned();
+
+        // A lock entry from another repository than this declaration names
+        // is not this package.
+        let locked_pkg = existing_lock
+            .and_then(|lock| lock.find_package(name))
+            .filter(|pkg| {
+                pkg.repo.as_deref().map_or(true, |repo| {
+                    normalize_repo_url(repo) == normalize_repo_url(&url)
+                })
+            });
 
         // Check if we have a locked version we can reuse. Pinned deps
         // (rev/tag/branch) are matched on the pin, not the semver req: the
@@ -236,8 +368,10 @@ impl Resolver {
                 PinCheck::NotPinned => match dep.version_req() {
                     Some(version_req_str) => {
                         let req = version::parse_version_req(version_req_str)?;
-                        version::parse_version(&locked_pkg.version)
-                            .is_ok_and(|locked_ver| req.matches(&locked_ver))
+                        version::parse_version(&locked_pkg.version).is_ok_and(|locked_ver| {
+                            req.matches(&locked_ver)
+                                && root_req.as_ref().map_or(true, |r| r.matches(&locked_ver))
+                        })
                     }
                     None => false,
                 },
@@ -253,33 +387,47 @@ impl Resolver {
                         local_path: repo_dir.clone(),
                         deps,
                     };
+                    let claim = |repo_dir: Option<PathBuf>| Claim {
+                        declarer: from.to_string(),
+                        declaration: describe_declaration(name, dep),
+                        source: Source::Git(normalize_repo_url(&url)),
+                        version: locked_ver.clone(),
+                        commit: locked_pkg.commit.clone().unwrap_or_default(),
+                        repo_dir,
+                    };
                     // A reused package is still followed: its own
                     // dependencies are resolved from its manifest at the
                     // locked commit, as without a lock.
                     match locked_checkout(&url, &repo_dir, locked_pkg, offline)? {
                         LockedCheckout::Ready => {
+                            state
+                                .claims
+                                .insert(name.to_string(), claim(Some(repo_dir.clone())));
                             let deps = self.resolve_manifest_deps(
                                 name,
                                 &repo_dir,
                                 _manifest,
                                 existing_lock,
                                 offline,
-                                resolved,
+                                state,
                             )?;
-                            resolved.insert(name.to_string(), reused(deps));
+                            state.resolved.insert(name.to_string(), reused(deps));
                             return Ok(());
                         }
                         // Offline without the locked commit on disk, the
                         // lock is the only record of the package's
                         // dependencies: they are carried over from it.
                         LockedCheckout::Offline => {
-                            resolved.insert(name.to_string(), reused(locked_pkg.deps.clone()));
+                            state.claims.insert(name.to_string(), claim(None));
+                            state
+                                .resolved
+                                .insert(name.to_string(), reused(locked_pkg.deps.clone()));
                             carry_locked_deps(
                                 name,
                                 &locked_pkg.deps,
                                 existing_lock,
                                 &self.deps_dir,
-                                resolved,
+                                state,
                             )?;
                             return Ok(());
                         }
@@ -396,14 +544,29 @@ impl Resolver {
                 let req = version::parse_version_req(version_req_str)?;
                 let tags = git::list_version_tags(&repo)?;
                 let available: Vec<Version> = tags.iter().map(|(v, _)| v.clone()).collect();
+                // Within the root's requirement, when the root declares it.
+                let candidates: Vec<Version> = available
+                    .iter()
+                    .filter(|v| root_req.as_ref().map_or(true, |r| r.matches(v)))
+                    .cloned()
+                    .collect();
 
-                let best = version::resolve_best_version(&available, &req).ok_or_else(|| {
-                    CmodError::UnresolvableConstraints {
-                        name: name.to_string(),
-                        reason: format!(
+                let best = version::resolve_best_version(&candidates, &req).ok_or_else(|| {
+                    let reason = match &root_req {
+                        Some(root) if version::resolve_best_version(&available, &req).is_some() => {
+                            format!(
+                                "no version matches both '{}' ({}) and '{}' ({}) (available: {:?})",
+                                version_req_str, from, root, ROOT_DECLARER, available
+                            )
+                        }
+                        _ => format!(
                             "no version matching '{}' found (available: {:?})",
                             version_req_str, available
                         ),
+                    };
+                    CmodError::UnresolvableConstraints {
+                        name: name.to_string(),
+                        reason,
                     }
                 })?;
 
@@ -434,17 +597,23 @@ impl Resolver {
             }
         }
 
-        // Check for transitive dependencies by reading the dep's cmod.toml
-        let transitive_deps = self.resolve_manifest_deps(
-            name,
-            &repo_dir,
-            _manifest,
-            existing_lock,
-            offline,
-            resolved,
-        )?;
+        state.claims.insert(
+            name.to_string(),
+            Claim {
+                declarer: from.to_string(),
+                declaration: describe_declaration(name, dep),
+                source: Source::Git(normalize_repo_url(&url)),
+                version: resolved_version.clone(),
+                commit: commit_oid.to_string(),
+                repo_dir: Some(repo_dir.clone()),
+            },
+        );
 
-        resolved.insert(
+        // Check for transitive dependencies by reading the dep's cmod.toml
+        let transitive_deps =
+            self.resolve_manifest_deps(name, &repo_dir, _manifest, existing_lock, offline, state)?;
+
+        state.resolved.insert(
             name.to_string(),
             ResolvedDep {
                 name: name.to_string(),
@@ -475,22 +644,24 @@ impl Resolver {
         declarer: &Manifest,
         existing_lock: Option<&Lockfile>,
         offline: bool,
-        resolved: &mut BTreeMap<String, ResolvedDep>,
+        state: &mut Resolution,
     ) -> Result<Vec<String>, CmodError> {
         let manifest_path = dir.join("cmod.toml");
         let mut deps = Vec::new();
         if manifest_path.exists() {
             let dep_manifest = Manifest::load(&manifest_path)?;
             check_dep_compat(name, &dep_manifest, declarer)?;
+            let from = format!("'{}'", name);
             for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
                 deps.push(trans_name.clone());
                 self.resolve_dep(
                     trans_name,
                     trans_dep,
                     &dep_manifest,
+                    &from,
                     existing_lock,
                     offline,
-                    resolved,
+                    state,
                 )?;
             }
         }
@@ -501,14 +672,16 @@ impl Resolver {
     ///
     /// Loads the path dep's manifest and recursively resolves its own
     /// dependencies so that transitive git deps are discovered.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_path_dep(
         &mut self,
         name: &str,
         dep: &Dependency,
         _manifest: &Manifest,
+        from: &str,
         existing_lock: Option<&Lockfile>,
         offline: bool,
-        resolved: &mut BTreeMap<String, ResolvedDep>,
+        state: &mut Resolution,
     ) -> Result<(), CmodError> {
         let path = match dep {
             Dependency::Detailed(d) => d.path.as_ref().unwrap().clone(),
@@ -517,6 +690,17 @@ impl Resolver {
 
         let version_str = dep.version_req().unwrap_or("0.0.0");
         let version = version::parse_version(version_str).unwrap_or(Version::new(0, 0, 0));
+        state.claims.insert(
+            name.to_string(),
+            Claim {
+                declarer: from.to_string(),
+                declaration: describe_declaration(name, dep),
+                source: Source::Path(canonical_dir(&path)),
+                version: version.clone(),
+                commit: "local".to_string(),
+                repo_dir: None,
+            },
+        );
 
         // Recurse into the path dep's manifest to discover its own dependencies
         let mut transitive_deps = Vec::new();
@@ -532,20 +716,22 @@ impl Resolver {
                 None
             };
 
+            let from = format!("'{}'", name);
             for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
                 transitive_deps.push(trans_name.clone());
                 self.resolve_dep(
                     trans_name,
                     trans_dep,
                     &dep_manifest,
+                    &from,
                     dep_lock.as_ref().or(existing_lock),
                     offline,
-                    resolved,
+                    state,
                 )?;
             }
         }
 
-        resolved.insert(
+        state.resolved.insert(
             name.to_string(),
             ResolvedDep {
                 name: name.to_string(),
@@ -651,6 +837,15 @@ impl Resolver {
     fn dep_repo_dir(&self, name: &str) -> PathBuf {
         self.deps_dir
             .join(cmod_core::types::sanitize_package_name_for_path(name))
+    }
+
+    /// The root manifest's version requirement on the git package `name`
+    /// from `url`, if it declares that package without a pin.
+    fn root_req(&self, name: &str, url: &str) -> Option<&VersionReq> {
+        self.root_reqs
+            .get(name)
+            .filter(|(root_url, _)| *root_url == normalize_repo_url(url))
+            .map(|(_, req)| req)
     }
 
     /// Add a single dependency to an existing manifest and re-resolve.
@@ -919,7 +1114,7 @@ fn carry_locked_deps(
     deps: &[String],
     existing_lock: Option<&Lockfile>,
     deps_dir: &Path,
-    resolved: &mut BTreeMap<String, ResolvedDep>,
+    state: &mut Resolution,
 ) -> Result<(), CmodError> {
     let mut todo: Vec<(String, String)> = deps
         .iter()
@@ -927,7 +1122,7 @@ fn carry_locked_deps(
         .map(|d| (name.to_string(), d.clone()))
         .collect();
     while let Some((parent, dep)) = todo.pop() {
-        if resolved.contains_key(&dep) {
+        if state.claims.contains_key(&dep) {
             continue;
         }
         let pkg = existing_lock
@@ -940,15 +1135,30 @@ fn carry_locked_deps(
                 ),
             })?;
         let repo_url = pkg.repo.clone().unwrap_or_default();
-        let local_path = match repo_url.strip_prefix("path:") {
-            Some(path) => PathBuf::from(path),
-            None => deps_dir.join(cmod_core::types::sanitize_package_name_for_path(&dep)),
+        let (local_path, source) = match repo_url.strip_prefix("path:") {
+            Some(path) => (PathBuf::from(path), Source::LockedPath),
+            None => (
+                deps_dir.join(cmod_core::types::sanitize_package_name_for_path(&dep)),
+                Source::Git(normalize_repo_url(&repo_url)),
+            ),
         };
-        resolved.insert(
+        let version = version::parse_version(&pkg.version)?;
+        state.claims.insert(
+            dep.clone(),
+            Claim {
+                declarer: format!("'{}'", parent),
+                declaration: format!("{} (cmod.lock)", repo_url),
+                source,
+                version: version.clone(),
+                commit: pkg.commit.clone().unwrap_or_default(),
+                repo_dir: None,
+            },
+        );
+        state.resolved.insert(
             dep.clone(),
             ResolvedDep {
                 name: dep.clone(),
-                version: version::parse_version(&pkg.version)?,
+                version,
                 repo_url,
                 commit: pkg.commit.clone().unwrap_or_default(),
                 hash: pkg.hash.clone().unwrap_or_default(),
@@ -973,8 +1183,26 @@ fn check_locked_declaration(
     let locked = lockfile
         .find_package(name)
         .ok_or(CmodError::LockfileOutdated)?;
+    // One name, one package: the entry must come from what this
+    // declaration names.
+    let locked_path = locked
+        .repo
+        .as_deref()
+        .is_some_and(|repo| repo.starts_with("path:"));
     if dep.is_path() {
-        return Ok(());
+        return if locked.repo.is_none() || locked_path {
+            Ok(())
+        } else {
+            Err(CmodError::LockfileOutdated)
+        };
+    }
+    let url = normalize_repo_url(&Manifest::resolve_dep_url(name, dep));
+    if locked
+        .repo
+        .as_deref()
+        .is_some_and(|repo| locked_path || normalize_repo_url(repo) != url)
+    {
+        return Err(CmodError::LockfileOutdated);
     }
     match check_pin(dep, locked) {
         PinCheck::Mismatch => return Err(CmodError::LockfileOutdated),
@@ -990,6 +1218,172 @@ fn check_locked_declaration(
         }
     }
     Ok(())
+}
+
+/// A declaration of `name` as errors show it: its repository and pin or
+/// version requirement, or its path.
+fn describe_declaration(name: &str, dep: &Dependency) -> String {
+    if let Some(path) = dep.path() {
+        return format!("path '{}'", path.display());
+    }
+    let url = Manifest::resolve_dep_url(name, dep);
+    let what = match (check_pin_kind(dep), dep.version_req()) {
+        (Some((kind, value)), _) => format!("{} {}", kind, value),
+        (None, Some(req)) => req.to_string(),
+        (None, None) => "any version".to_string(),
+    };
+    format!("{} ({})", url, what)
+}
+
+/// A dependency's pin, with precedence as resolution has it: `rev`, then
+/// `tag`, then `branch`.
+fn check_pin_kind(dep: &Dependency) -> Option<(&'static str, &str)> {
+    let Dependency::Detailed(d) = dep else {
+        return None;
+    };
+    if let Some(rev) = &d.rev {
+        Some(("rev", rev))
+    } else if let Some(tag) = &d.tag {
+        Some(("tag", tag))
+    } else {
+        d.branch.as_deref().map(|branch| ("branch", branch))
+    }
+}
+
+/// `dep` (a declaration of a git package) with `root`'s `rev` or `tag` pin
+/// in place of its own pin and version requirement: it still names its own
+/// repository URL, so the lock records what it did before.
+fn with_pin_of(dep: &Dependency, root: &Dependency) -> Dependency {
+    let Dependency::Detailed(root) = root else {
+        return dep.clone();
+    };
+    let mut pinned = match dep {
+        Dependency::Detailed(d) => d.clone(),
+        Dependency::Simple(_) => DetailedDependency {
+            version: None,
+            git: None,
+            branch: None,
+            rev: None,
+            tag: None,
+            path: None,
+            features: vec![],
+            optional: false,
+            default_features: true,
+            workspace: false,
+        },
+    };
+    pinned.version = root.version.clone();
+    pinned.rev = root.rev.clone();
+    pinned.tag = root.tag.clone();
+    pinned.branch = None;
+    Dependency::Detailed(pinned)
+}
+
+/// `path` with symlinks and `..` resolved, or as given when it does not
+/// exist.
+fn canonical_dir(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Check a declaration of `name` by `from` against the package `name` was
+/// already resolved to: the same repository or path, and a pin or version
+/// requirement that accepts the commit chosen.
+fn check_claim(name: &str, dep: &Dependency, from: &str, claim: &Claim) -> Result<(), CmodError> {
+    let source = match dep.path() {
+        Some(path) => Source::Path(canonical_dir(path)),
+        None => Source::Git(normalize_repo_url(&Manifest::resolve_dep_url(name, dep))),
+    };
+    let same_source = match (&claim.source, &source) {
+        (Source::LockedPath, Source::Path(_)) => true,
+        (claimed, declared) => claimed == declared,
+    };
+    if !same_source {
+        return Err(CmodError::UnresolvableConstraints {
+            name: name.to_string(),
+            reason: format!(
+                "{} declares it as {}, and {} as {}: a name is one package, so every \
+                 declaration of it must name the same repository or path: make them agree",
+                claim.declarer,
+                claim.declaration,
+                from,
+                describe_declaration(name, dep)
+            ),
+        });
+    }
+    if !accepts(dep, claim) {
+        return Err(CmodError::UnresolvableConstraints {
+            name: name.to_string(),
+            reason: format!(
+                "{} declares it as {}, which does not accept {} ({}), resolved from {}'s \
+                 declaration ({}): a name is resolved to one version. Constrain '{}' in \
+                 the root manifest to a version every declaration accepts",
+                from,
+                describe_declaration(name, dep),
+                claim.version,
+                claim.commit.chars().take(8).collect::<String>(),
+                claim.declarer,
+                claim.declaration,
+                name
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Whether the declaration `dep` accepts the package `claim` chose: its
+/// pin names the chosen commit, or its version requirement matches the
+/// chosen version or a version tag on the chosen commit. What only the
+/// repository can tell is accepted when the checkout is not on disk.
+fn accepts(dep: &Dependency, claim: &Claim) -> bool {
+    if dep.is_path() {
+        return true;
+    }
+    let repo = claim
+        .repo_dir
+        .as_deref()
+        .and_then(|dir| git2::Repository::open(dir).ok());
+    let oid = git2::Oid::from_str(&claim.commit).ok();
+    let resolves_to_claim = |rev: &str| match (&repo, oid) {
+        (Some(repo), Some(oid)) => git::resolve_commit(repo, rev).is_ok_and(|o| o == oid),
+        _ => true,
+    };
+    match check_pin_kind(dep) {
+        Some(("rev", rev)) => {
+            let is_hex = rev.len() >= 4 && rev.chars().all(|c| c.is_ascii_hexdigit());
+            if is_hex {
+                claim.commit.starts_with(&rev.to_ascii_lowercase())
+            } else {
+                resolves_to_claim(rev)
+            }
+        }
+        Some(("tag", tag)) => match &repo {
+            Some(_) => resolves_to_claim(&format!("refs/tags/{}", tag)),
+            None => Version::parse(tag.strip_prefix('v').unwrap_or(tag))
+                .map_or(true, |v| v == claim.version),
+        },
+        Some((_, branch)) => match (&repo, oid) {
+            (Some(repo), Some(oid)) => git::resolve_branch(repo, branch).is_ok_and(|head| {
+                git::commit_reachable_from(repo, &oid.to_string(), head).is_some()
+            }),
+            _ => true,
+        },
+        None => {
+            let Some(req) = dep.version_req() else {
+                return true;
+            };
+            let Ok(req) = version::parse_version_req(req) else {
+                return false;
+            };
+            req.matches(&claim.version)
+                || match (&repo, oid) {
+                    (Some(repo), Some(oid)) => git::list_version_tags(repo)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|(v, o)| *o == oid && req.matches(v)),
+                    _ => false,
+                }
+        }
+    }
 }
 
 /// How a locked package relates to a dependency's source pin.
@@ -1221,7 +1615,7 @@ mod tests {
             name: "test_dep".to_string(),
             version: "1.2.0".to_string(),
             source: Some("git".to_string()),
-            repo: Some("https://example.com/test_dep".to_string()),
+            repo: Some("https://test_dep.git".to_string()),
             commit: Some("abc123".to_string()),
             hash: Some("sha256:deadbeef".to_string()),
             toolchain: None,
@@ -1235,6 +1629,16 @@ mod tests {
             .unwrap();
         assert_eq!(result.packages.len(), 1);
         assert_eq!(result.packages[0].version, "1.2.0");
+
+        // The entry must come from the repository the manifest names (the
+        // same once normalised): one locked from another is outdated.
+        let mut other = lockfile.packages[0].clone();
+        other.repo = Some("https://example.com/test_dep".to_string());
+        lockfile.upsert_package(other);
+        assert!(matches!(
+            resolver.resolve(&manifest, Some(&lockfile), true, false),
+            Err(CmodError::LockfileOutdated)
+        ));
     }
 
     #[test]
@@ -2057,6 +2461,30 @@ mod tests {
         .unwrap()
     }
 
+    /// Clone `upstream` into the resolver's checkout of the git package
+    /// `name`, as if from `https://<name>`, the URL its declarations name:
+    /// git rewrites that URL to `upstream`, so fetches stay local.
+    fn clone_as(upstream: &Path, resolver: &Resolver, name: &str) {
+        clone_from(
+            upstream,
+            &resolver.dep_repo_dir(name),
+            &format!("https://{name}"),
+        );
+    }
+
+    /// Clone `upstream` into `dir` as if from `url` (see [`clone_as`]).
+    fn clone_from(upstream: &Path, dir: &Path, url: &str) {
+        let repo = git2::Repository::clone(upstream.to_str().unwrap(), dir).unwrap();
+        repo.remote_set_url("origin", url).unwrap();
+        repo.config()
+            .unwrap()
+            .set_str(
+                &format!("url.{}.insteadOf", upstream.to_str().unwrap()),
+                url,
+            )
+            .unwrap();
+    }
+
     /// Build an "upstream" repo with `root -> a` on `cmod-support`, and clone
     /// it into the resolver's deps dir so `fetch_repo` fetches from the local
     /// upstream instead of the network.
@@ -2069,12 +2497,7 @@ mod tests {
         let a = commit_to_branch(&upstream, "cmod-support", Some(root), "a");
         upstream.set_head("refs/heads/cmod-support").unwrap();
 
-        let upstream_path = tmp.join("upstream");
-        git2::Repository::clone(
-            upstream_path.to_str().unwrap(),
-            resolver.dep_repo_dir(BRANCH_DEP),
-        )
-        .unwrap();
+        clone_as(&tmp.join("upstream"), resolver, BRANCH_DEP);
         (upstream, root, a)
     }
 
@@ -2308,7 +2731,7 @@ mod tests {
             .join("upstream")
             .join(cmod_core::types::sanitize_package_name_for_path(name));
         commit_tagged(&upstream, files, "v1.0.0");
-        git2::Repository::clone(upstream.to_str().unwrap(), resolver.dep_repo_dir(name)).unwrap();
+        clone_as(&upstream, resolver, name);
         upstream
     }
 
@@ -2468,5 +2891,150 @@ mod tests {
             locked(&mut resolver, &rejected),
             Err(CmodError::LockfileOutdated)
         ));
+    }
+
+    // ---- One name, one package ----
+
+    const EVIL: &str = "https://github.com/cmod-test/evil";
+
+    /// `root -> {a, zz from good}`, `a -> zz from evil`: `a` is resolved
+    /// first, and its `zz` used to win, so the lock had `zz` from evil.
+    /// Two repositories under one name now fail, naming both declarers;
+    /// the same repository written another way is one package.
+    #[test]
+    fn test_resolve_rejects_one_name_from_two_repositories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        let evil = tmp.path().join("upstream/evil");
+        commit_tagged(&evil, &[("cmod.toml", &package_toml("zz", ""))], "v1.0.0");
+        clone_from(&evil, &resolver.dep_repo_dir("zz"), EVIL);
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_A,
+            &[(
+                "cmod.toml",
+                &package_toml(
+                    "a",
+                    &format!("[dependencies]\nzz = {{ git = \"{EVIL}\", version = \"^1\" }}\n"),
+                ),
+            )],
+        );
+        let root = |zz_url: &str| {
+            Manifest::from_str(&format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+                 \"{DEP_A}\" = \"^1\"\nzz = {{ git = \"{zz_url}\", version = \"^1\" }}\n"
+            ))
+            .unwrap()
+        };
+
+        let good = "https://github.com/cmod-test/good";
+        let err = resolver
+            .resolve(&root(good), None, false, false)
+            .unwrap_err();
+        assert!(
+            matches!(&err, CmodError::UnresolvableConstraints { name, .. } if name == "zz"),
+            "{err}"
+        );
+        let err = err.to_string();
+        for part in [
+            &format!("'{DEP_A}'"),
+            EVIL,
+            ROOT_DECLARER,
+            good,
+            "one package",
+        ] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+
+        // The same repository, by SSH: one package, locked from the first
+        // declaration's URL.
+        let lock = resolver
+            .resolve(
+                &root("git@github.com:cmod-test/evil.git"),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(lock.find_package("zz").unwrap().repo.as_deref(), Some(EVIL));
+    }
+
+    /// `root -> {a, b}`, `a -> b`, where `b` has `v1.0.0` and `v1.1.0`.
+    /// `a_b` is `a`'s declaration of `b`, `root_b` the root's.
+    fn diamond(a_b: &str, root_b: &str) -> Result<(Lockfile, Lockfile), CmodError> {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        let b = upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_B,
+            &[("cmod.toml", &package_toml("b", ""))],
+        );
+        commit_tagged(
+            &b,
+            &[("cmod.toml", &package_toml("b", "# 1.1\n"))],
+            "v1.1.0",
+        );
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_A,
+            &[(
+                "cmod.toml",
+                &package_toml("a", &format!("[dependencies]\n\"{DEP_B}\" = {a_b}\n")),
+            )],
+        );
+        let manifest = Manifest::from_str(&format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+             \"{DEP_A}\" = \"^1\"\n\"{DEP_B}\" = {root_b}\n"
+        ))
+        .unwrap();
+        let lock = resolver.resolve(&manifest, None, false, false)?;
+        let again = resolver.resolve(&manifest, Some(&lock), false, false)?;
+        assert!(resolver
+            .resolve(&manifest, Some(&lock), true, false)
+            .is_ok());
+        Ok((lock, again))
+    }
+
+    /// Every declaration of a name must accept the version chosen for it,
+    /// and the root's requirement bounds the choice wherever it is made.
+    #[test]
+    fn test_resolve_checks_every_declaration_accepts_the_version() {
+        // Agreeing declarations: the newest version, the same lock again.
+        let (lock, again) = diamond("\"^1\"", "\"^1\"").unwrap();
+        assert_eq!(lock.find_package(DEP_B).unwrap().version, "1.1.0");
+        assert_eq!(lock_text(&again), lock_text(&lock));
+
+        // `a` is resolved first, within the root's requirement.
+        let (lock, again) = diamond("\"^1\"", "\"=1.0.0\"").unwrap();
+        assert_eq!(lock.find_package(DEP_B).unwrap().version, "1.0.0");
+        assert_eq!(lock_text(&again), lock_text(&lock));
+
+        // No version both accept.
+        let err = diamond("\"~1.1\"", "\"=1.0.0\"").unwrap_err().to_string();
+        assert!(
+            err.contains("no version matches both") && err.contains("'~1.1'"),
+            "{err}"
+        );
+
+        // `a` pins the version the root's requirement rejects.
+        let err = diamond("{ tag = \"v1.1.0\" }", "\"=1.0.0\"")
+            .unwrap_err()
+            .to_string();
+        for part in [
+            ROOT_DECLARER,
+            "does not accept 1.1.0",
+            &format!("'{DEP_A}'"),
+            "tag v1.1.0",
+            "Constrain",
+        ] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+
+        // The root pins what `a` accepts.
+        let (lock, _) = diamond("\"^1\"", "{ tag = \"v1.0.0\" }").unwrap();
+        assert_eq!(lock.find_package(DEP_B).unwrap().version, "1.0.0");
     }
 }

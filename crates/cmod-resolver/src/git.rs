@@ -4,6 +4,7 @@ use git2::{Oid, Repository};
 use semver::Version;
 
 use cmod_core::error::CmodError;
+use cmod_core::types::normalize_repo_url;
 
 /// Allowed Git URL schemes for security.
 const ALLOWED_SCHEMES: &[&str] = &["https://", "ssh://git@", "git@"];
@@ -83,6 +84,18 @@ pub fn fetch_repo(url: &str, dest: &Path) -> Result<Repository, CmodError> {
         let repo = Repository::open(dest).map_err(|e| CmodError::GitError {
             reason: format!("failed to open repo at {}: {}", dest.display(), e),
         })?;
+        // A checkout of another repository (the same name, declared with
+        // another URL before) is cloned again from `url`: fetching its own
+        // origin would resolve `url`'s tags in the other repository.
+        let origin = repo
+            .config()
+            .and_then(|config| config.get_string("remote.origin.url"))
+            .ok();
+        if origin.is_some_and(|origin| normalize_repo_url(&origin) != normalize_repo_url(url)) {
+            drop(repo);
+            std::fs::remove_dir_all(dest)?;
+            return clone_repo(url, dest);
+        }
         fetch_remote(&repo, "origin")?;
         Ok(repo)
     } else if dest.exists() {

@@ -135,6 +135,55 @@ pub fn sanitize_package_name_for_path(name: &str) -> String {
     name.replace(['/', '\\'], "_")
 }
 
+/// The repository a git URL names, for comparing URLs: without the scheme
+/// (`https`, `http`, `ssh`, `git`, `file`) or a user, `git@host:path` as
+/// `host/path`, the host lower-cased, and no trailing `/` or `.git`.
+///
+/// `https://GitHub.com/fmtlib/fmt.git`, `git@github.com:fmtlib/fmt` and
+/// `ssh://git@github.com/fmtlib/fmt/` are all `github.com/fmtlib/fmt`. A
+/// local repository (`file:///srv/Repo`, `/srv/Repo`, `C:/Repo`) keeps its
+/// case. The resolver tells packages apart with it, and `[security]
+/// trusted_sources` matches it.
+pub fn normalize_repo_url(url: &str) -> String {
+    let url = url.trim();
+    let (rest, scheme) = match url.split_once("://") {
+        Some((scheme, rest))
+            if ["https", "http", "ssh", "git", "file"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s)) =>
+        {
+            (rest, Some(scheme.to_ascii_lowercase()))
+        }
+        _ => (url, None),
+    };
+    let trim = |s: &str| -> String {
+        let s = s.trim_end_matches('/');
+        let s = s.strip_suffix(".git").unwrap_or(s);
+        s.trim_end_matches('/').to_string()
+    };
+    // A local path: `file://`, absolute, relative, or a drive (`C:/`).
+    let bytes = rest.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if scheme.as_deref() == Some("file")
+        || (scheme.is_none() && (rest.starts_with(['/', '.', '\\']) || drive))
+    {
+        return trim(rest);
+    }
+    let first_slash = rest.find('/').unwrap_or(rest.len());
+    let rest = match rest[..first_slash].rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    // `host:path` without a scheme is scp-like: `host/path`.
+    let first_slash = rest.find('/').unwrap_or(rest.len());
+    let rest = match (scheme.is_none(), rest[..first_slash].find(':')) {
+        (true, Some(colon)) => format!("{}/{}", &rest[..colon], &rest[colon + 1..]),
+        _ => rest.to_string(),
+    };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    trim(&format!("{}{}", host.to_ascii_lowercase(), path))
+}
+
 /// The kind of C++ module unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,6 +500,49 @@ pub fn is_usable_cpp_identifier(ident: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ─── normalize_repo_url ─────────────────────────────────────
+
+    #[test]
+    fn normalize_repo_url_names_one_repository_one_way() {
+        for url in [
+            "https://github.com/fmtlib/fmt",
+            "https://GitHub.com/fmtlib/fmt.git",
+            "http://github.com/fmtlib/fmt/",
+            "ssh://git@github.com/fmtlib/fmt.git",
+            "git://github.com/fmtlib/fmt",
+            "git@github.com:fmtlib/fmt.git",
+            "github.com/fmtlib/fmt",
+            "HTTPS://user@GITHUB.COM/fmtlib/fmt.git/",
+        ] {
+            assert_eq!(normalize_repo_url(url), "github.com/fmtlib/fmt", "{url}");
+        }
+        // The path keeps its case; a port stays.
+        assert_eq!(
+            normalize_repo_url("https://GitHub.com/FmtLib/Fmt"),
+            "github.com/FmtLib/Fmt"
+        );
+        assert_eq!(
+            normalize_repo_url("ssh://git@host:2222/a/b.git"),
+            "host:2222/a/b"
+        );
+    }
+
+    #[test]
+    fn normalize_repo_url_keeps_local_paths() {
+        assert_eq!(
+            normalize_repo_url("file:///srv/Repos/a.git"),
+            "/srv/Repos/a"
+        );
+        assert_eq!(normalize_repo_url("file:///C:/Repos/A/"), "/C:/Repos/A");
+        assert_eq!(normalize_repo_url("/srv/Repos/a/"), "/srv/Repos/a");
+        assert_eq!(normalize_repo_url("C:/Repos/A"), "C:/Repos/A");
+        assert_eq!(normalize_repo_url("./Repo"), "./Repo");
+        assert_ne!(
+            normalize_repo_url("file:///tmp/good"),
+            normalize_repo_url("file:///tmp/evil")
+        );
+    }
 
     // ─── ModuleId ───────────────────────────────────────────────
 
