@@ -2743,7 +2743,13 @@ exclude = ["w_skip.cpp", "*_posix.cpp", "b_*.cpp"]
         let found: Vec<String> = discover_all_sources(root, &manifest)
             .unwrap()
             .iter()
-            .map(|p| p.strip_prefix(root).unwrap().display().to_string())
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            })
             .collect();
         assert_eq!(
             found,
