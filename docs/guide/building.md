@@ -221,8 +221,27 @@ shell and a cleared environment, and installs `calc/ops.inc` under
 `build/debug/gen/include/`, where sources include it as
 `#include "calc/ops.inc"`. The step runs again only when something it
 depends on changed. `cmod build --dry-run` shows the tool's host build and
-why each step would run. Only local packages' steps run in this version.
-See [Generator steps](configuration.md#generator-steps) for the rules.
+why each step would run. A fetched package's steps and tools run only
+when your `[security] build_tools` lists its repository. See [Generator
+steps](configuration.md#generator-steps) for the rules.
+
+### Cross builds with code generators
+
+A cross build runs its tools on the machine that builds, so it builds them
+for the host and everything else for the target:
+
+```bash
+cmod build --target aarch64-unknown-linux-gnu   # on an x86-64 Linux host
+```
+
+`mkinc` is built into `../mkinc/build/host/x86_64-pc-linux-gnu-clang/` and runs there;
+`calc` compiles for AArch64 with the table it wrote. With Clang nothing
+more is needed: the same `clang++` builds the tools with
+`--target=<host triple>`. `HOST_CXX` names another compiler for the tools
+(required for a GCC cross build, whose `CXX` builds for the target only),
+and `HOST_TARGET` the host triple when the compiler's own is not the one
+you want. MSVC cross builds with steps are not supported. See [Cross
+builds](configuration.md#generator-steps) under Generator steps.
 
 ## Build Plan
 
@@ -257,6 +276,19 @@ cmake --build cmake-build
 ```
 
 It needs CMake 3.28+ and a generator that supports C++20 modules (Ninja). Each package gets its own target: the package itself, or every member of a workspace, plus its path dependencies and its git dependencies checked out at their locked commits (run `cmod build` first), under the same `[security] signature_policy` as `cmod build`. Module interfaces and partitions go in a `CXX_MODULES` file set, include directories and `[build] extra_flags` carry over, and each target links the targets of the dependencies its manifest declares.
+
+[Code generator steps](#code-generators) are exported too, the way LLVM exports `llvm-tblgen`:
+
+- Every tool a step runs is an `add_executable` target, never linked, with a cache variable named after it: `MKINC_EXECUTABLE` for `mkinc` (upper-cased, other characters `_`, so `llvm-tblgen` is `LLVM_TBLGEN_EXECUTABLE`).
+- Each step is an `add_custom_command` (`VERBATIM`, no shell) whose outputs go to the package's generated include directory in the build tree, which the package's target gets as an include directory and builds after. Placeholders become CMake paths: `{root}` and inputs under the exported tree are `${CMAKE_CURRENT_SOURCE_DIR}`-relative, `{output}` and `{gen}` are in the build tree, and a `depfile = true` step's `{depfile}` is the command's `DEPFILE`.
+- Natively, steps run `$<TARGET_FILE:mkinc>` and depend on `mkinc`. Set `-DMKINC_EXECUTABLE=/path/to/mkinc` to run a tool built elsewhere instead; the `mkinc` target then leaves `all`. A cross build (`CMAKE_CROSSCOMPILING`) without it fails at configure time, naming the variable: build the tool for the host first (a native CMake or cmod build) and pass it.
+
+```bash
+cmake -S . -B cross -G Ninja -DCMAKE_TOOLCHAIN_FILE=aarch64.cmake \
+  -DMKINC_EXECUTABLE=$PWD/native/mkinc
+```
+
+A fetched package's steps and tools are exported only when your `[security] build_tools` lists its repository, as `cmod build` runs them; otherwise `cmod emit-cmake` fails with the same list. Steps run in CMake's environment, without the `CMOD_*` variables `cmod build` sets, and tools build in the tree's build type.
 
 ### LSP Server
 
