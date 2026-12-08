@@ -1,4 +1,5 @@
 version = 1
+integrity = "sha256:0aaba9be494af0bbde0cfbfb9bbabf15d491de1b49f67ad7a1f23a78c5837ae4"
 
 [[package]]
 name = "formatter"
@@ -7,6 +8,21 @@ source = "git"
 repo = "path:libs/formatter"
 commit = "local"
 hash = "local"
+deps = ["github.com/cmod-ecosystem/fmt"]
+features = []
+
+[package.toolchain]
+compiler = "clang"
+
+[package.targets]
+
+[[package]]
+name = "github.com/cmod-ecosystem/fmt"
+version = "0.0.0-20260930-83341561"
+source = "git"
+repo = "https://github.com/cmod-ecosystem/fmt"
+commit = "83341561ea05927715cad62cbdb0eaf3bcd143e3"
+hash = "sha256:c04ce3c4779a073860c173c0f1478ae0736158d9223617aa3f6eec5c97bdcf22"
 deps = []
 features = []
 
