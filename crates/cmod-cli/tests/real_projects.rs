@@ -2560,6 +2560,56 @@ fn test_real_git_package_path_dependency_stays_in_checkout() {
     }
 }
 
+/// `cmod --locked build` checks the lock with the build's `--features`
+/// and `--no-default-features`, as `cmod --locked resolve` does with the
+/// same flags: it used to check with the default features, so a lock made
+/// with `--no-default-features` was outdated for a build with that flag.
+#[test]
+fn test_locked_build_checks_the_lock_with_its_features() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    write_package(
+        &root.join("extra"),
+        "extra",
+        "static-lib",
+        &[("e.cpp", "int e_f() { return 1; }\n")],
+        &[],
+    );
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[("main.cpp", "int main() { return 0; }\n")],
+        &["extra = { path = 'extra', optional = true }".to_string()],
+    );
+    let manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        format!("{manifest}\n[features]\ndefault = [\"extra\"]\n"),
+    )
+    .unwrap();
+
+    let output = run_cmod(&root, &["--no-default-features", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod(&root, &["--locked", "--no-default-features", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod(
+        &root,
+        &["--locked", "--no-default-features", "build", "--dry-run"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    // With the default features, `extra` is not locked.
+    for args in [
+        &["--locked", "build", "--dry-run"][..],
+        &["--locked", "resolve"],
+    ] {
+        let output = run_cmod(&root, args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("lockfile is outdated"), "{args:?}: {err}");
+    }
+}
+
 // ─── Group F (Network): Real GitHub Repos ────────────────────────────────────
 
 #[test]

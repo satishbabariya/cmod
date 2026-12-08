@@ -58,6 +58,10 @@ pub fn run(
     if let Some(t) = target_override {
         config.target = Some(t);
     }
+    // `--locked` checks the lock with these, as `cmod --locked resolve`
+    // does with the same flags (see `ensure_resolved`).
+    config.enabled_features = features.to_vec();
+    config.no_default_features = no_default_features;
 
     // Resolve remote cache URL: CLI flag > manifest [cache].shared_url
     let effective_remote_url = remote_cache_url.or_else(|| {
@@ -2002,16 +2006,16 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
         let lockfile = Lockfile::load(&config.lockfile_path)?;
         if config.locked {
             // `--locked`: the lockfile must cover the whole graph, as `cmod
-            // --locked resolve` checks it, or the build fails at link time.
-            // Nothing is fetched to check it.
+            // --locked resolve` checks it with the build's features, or the
+            // build fails at link time. Nothing is fetched to check it.
             let manifest = super::resolve::resolution_manifest(config)?;
             Resolver::new(config.deps_dir()).resolve_with_features(
                 &manifest,
                 Some(&lockfile),
                 true,
                 config.offline,
-                &[],
-                false,
+                &config.enabled_features,
+                config.no_default_features,
             )?;
         }
         Ok(lockfile)
