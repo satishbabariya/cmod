@@ -11,6 +11,7 @@ pub mod emit_cmake;
 pub mod explain;
 pub mod fmt;
 pub mod graph;
+pub mod host;
 pub mod init;
 pub mod lint;
 pub mod migrate;

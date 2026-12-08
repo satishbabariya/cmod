@@ -198,6 +198,32 @@ Generate a graph image:
 cmod graph --format dot | dot -Tpng -o graph.png
 ```
 
+## Code Generators
+
+A package can run a program it builds to write headers, as LLVM runs
+`llvm-tblgen`: declare the program's package in `[build-dependencies]`
+and add a `[[generate]]` step with `tool`:
+
+```toml
+[build-dependencies]
+mkinc = { path = "../mkinc" }
+
+[[generate]]
+tool = "mkinc"
+args = ["{input}", "{output}"]
+inputs = ["ops.def"]
+outputs = ["calc/ops.inc"]
+```
+
+`cmod build` builds `mkinc` for the host into
+`../mkinc/build/host/<triple>-<compiler>/`, runs it on `ops.def` with no
+shell and a cleared environment, and installs `calc/ops.inc` under
+`build/debug/gen/include/`, where sources include it as
+`#include "calc/ops.inc"`. The step runs again only when something it
+depends on changed. `cmod build --dry-run` shows the tool's host build and
+why each step would run. Only local packages' steps run in this version.
+See [Generator steps](configuration.md#generator-steps) for the rules.
+
 ## Build Plan
 
 Export the build plan as JSON without executing it:
@@ -206,7 +232,7 @@ Export the build plan as JSON without executing it:
 cmod plan
 ```
 
-This outputs the full build DAG with node kinds (interface, implementation, object, link), dependencies, and commands.
+This outputs the full build DAG with node kinds (interface, implementation, object, link), dependencies, and commands. When your package has [generator steps](#code-generators), the output is an object with the nodes in `nodes` and the steps in `generate`.
 
 ## IDE Integration
 

@@ -12,8 +12,8 @@ use cmod_core::shell::Shell;
 use cmod_workspace::WorkspaceManager;
 
 use super::build::{
-    build_module_graph, generate_package_headers, member_build, resolve_build_features,
-    root_package, setup_compiler, SourceScan,
+    build_module_graph, build_triple, generate_package_headers, member_build,
+    resolve_build_features, root_package, setup_compiler, Generation, SourceScan,
 };
 use super::common::PackageCfg;
 
@@ -39,10 +39,27 @@ pub fn run(
     // The `-D` defines `cmod build` gives the root's active features.
     let defines = resolve_build_features(&config.manifest, features, no_default_features);
 
+    // Headers are generated as `cmod build` generates them, except that a
+    // tool step runs only when its tool is already built and up to date:
+    // this command never builds a tool (ADR 0006 section 10).
+    let triple = build_triple(&config);
+    let gen = Generation {
+        host: &root.host,
+        opts: super::host::HostBuildOptions {
+            jobs: 0,
+            force: false,
+            remote_url: &None,
+            no_cache: false,
+            dry_run: &None,
+        },
+        build_tools: false,
+        target: &triple,
+        profile: config.profile,
+    };
     let commands = if config.manifest.is_workspace() {
-        workspace_commands(&config, &root, shell)?
+        workspace_commands(&config, &root, shell, &gen)?
     } else {
-        match package_commands(&config, &root, &defines, shell)? {
+        match package_commands(&config, &root, &defines, shell, &gen)? {
             Some(commands) => commands,
             None => return Ok(()),
         }
@@ -74,17 +91,18 @@ fn package_commands(
     root: &PackageCfg,
     defines: &[String],
     shell: &Shell,
+    gen: &Generation<'_>,
 ) -> Result<Option<Vec<CompileCommand>>, CmodError> {
     // The generated headers the commands include, as `cmod build` writes
     // them: clangd needs them on disk, and so does the scan below.
     generate_package_headers(
         &config.manifest,
         &config.root,
-        config.profile,
+        &config.generated_include_dir(),
         &root.cfg,
         PackageOrigin::Local,
         shell,
-        &None,
+        gen,
     )?;
 
     let src_dirs = root.build.source_dirs(&config.root);
@@ -118,7 +136,7 @@ fn package_commands(
             config, root, &lockfile, bmi_ext,
         )?);
     }
-    generate_dependency_headers(config, &dep_artifacts, shell)?;
+    generate_dependency_headers(config, &dep_artifacts, shell, gen)?;
     // The dependencies' BMIs are not flags here: each unit gets them, with
     // its own, where the build passes them (`BuildPlan::unit_bmis`).
     for inc_dir in &dep_artifacts.include_dirs {
@@ -163,16 +181,17 @@ fn generate_dependency_headers(
     config: &Config,
     deps: &super::common::DepArtifacts,
     shell: &Shell,
+    gen: &Generation<'_>,
 ) -> Result<(), CmodError> {
     for dep in &deps.generators {
         generate_package_headers(
             &dep.manifest,
             &dep.root,
-            config.profile,
+            &cmod_core::manifest::generated_include_dir(&dep.root, config.profile),
             &dep.cfg,
             dep.origin,
             shell,
-            &None,
+            gen,
         )?;
     }
     Ok(())
@@ -185,6 +204,7 @@ fn workspace_commands(
     config: &Config,
     root: &PackageCfg,
     shell: &Shell,
+    gen: &Generation<'_>,
 ) -> Result<Vec<CompileCommand>, CmodError> {
     let ws = WorkspaceManager::load(&config.root)?;
     let (root_cfg, root_compiler, _) = setup_compiler(config, &root.build, &[]);
@@ -193,7 +213,7 @@ fn workspace_commands(
         Ok(lockfile) => super::common::collect_dep_artifacts(config, root, &lockfile, bmi_ext)?,
         Err(_) => Default::default(),
     };
-    generate_dependency_headers(config, &git_deps, shell)?;
+    generate_dependency_headers(config, &git_deps, shell, gen)?;
 
     // The root's generated headers reach every member, as in `cmod build`;
     // a member generates its own in `member_build`.
@@ -201,11 +221,11 @@ fn workspace_commands(
         generate_package_headers(
             &config.manifest,
             &config.root,
-            config.profile,
+            &config.generated_include_dir(),
             &root.cfg,
             PackageOrigin::Local,
             shell,
-            &None,
+            gen,
         )?;
     }
 
@@ -221,7 +241,7 @@ fn workspace_commands(
             &git_deps.include_dirs,
             &member_include_dirs,
             shell,
-            &None,
+            gen,
         )?
         else {
             continue;

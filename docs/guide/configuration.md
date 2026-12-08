@@ -128,8 +128,9 @@ mkinc = { path = "../mkinc" }
   target or linked in. `cmod sbom` marks it `"scope": "excluded"`, and
   `cmod deps --tree` marks the edge `(build)`.
 
-This version locks build-dependencies but does not build or run them yet;
-see [Generator steps](#generator-steps).
+A tool is built for the host, not for your target, when a generator step
+of a local package runs it; see [Generator steps](#generator-steps). A
+fetched one is refused for now.
 
 ## `[features]`
 
@@ -671,8 +672,57 @@ depfile = true
 - An entry has either `template` or `tool`, never both. Errors name the
   step by its place among the `[[generate]]` entries and its first output.
 
-**Not run yet.** This version checks and locks generator steps, but cannot
-run them: `cmod build`, `test`, `run`, `plan`, `compile-commands` and
-`build --dry-run` fail before building anything, naming the package and
-the step, and `cmod emit-cmake` fails too. A package with
-`[build-dependencies]` and no generator step builds as before.
+**How a step runs.** Before a package's headers are generated, the tools
+its steps run are built for the host; then its templates are rendered,
+then its steps run, then its sources are scanned:
+
+- **The tool** is built in `release` with your compiler family, for the
+  host compiler's own triple (`HOST_TARGET` overrides it), into
+  `<tool package>/build/host/<triple>-<compiler>/`, never into
+  `build/debug` or `build/release`. Its own settings apply (as a
+  dependency's do); your `--target`, `--features`, sysroot and PIC do
+  not. Its dependencies are built for the host likewise, each into its
+  own host directory, and a package used both ways is built twice. cmod
+  records the hash of the executable it links: one that was replaced is
+  relinked before a step runs it.
+- **The step** runs the tool with `args`, no shell, in an empty
+  `build/<profile>/gen/.steps/<n>/` with a `tmp/` inside (where `{gen}`
+  and `{output}` point), stdin from the null device, its output shown when
+  it fails and with `--verbose`. The environment is cleared to `PATH`
+  (and on Windows `SystemRoot`, `windir`, `PATHEXT`, `COMSPEC`), `TMPDIR`,
+  `TMP` and `TEMP` (its `tmp/`), `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`,
+  `CMOD_HOST`, `CMOD_TARGET`, `CMOD_PROFILE`, `CMOD_COMPILER` and
+  `CMOD_PACKAGE`. Steps of one package run in parallel within `-j`.
+- **Afterwards** each declared output must exist as a file; any other file
+  left in the staging directory (but the depfile and what is under
+  `tmp/`) is an undeclared output. Either fails the build, as does a
+  non-zero exit (its stderr shown) or, with `depfile = true`, no depfile.
+  Nothing of a failed run is installed: the previous outputs stay. Each
+  output is then installed in `build/<profile>/gen/include/` only when
+  its content changed, so an unchanged output rebuilds nothing.
+- **A step runs again** when an output is missing or was edited, the
+  tool's executable, the arguments or the environment changed, an input
+  changed (a declared one, or one its depfile names; `touch` alone does
+  not count), the step is new, or with `--force`. Step outputs never go
+  into the artifact cache.
+- `cmod build --dry-run` builds and runs nothing; it lists the tool's host
+  build marked `host`, and each step with why it would run (`outputs
+  missing`, `tool changed`, `input changed: <path>`, `args changed`,
+  `environment changed`, `new step`, `forced`).
+- `cmod compile-commands` runs a step only when its tool is already built
+  and up to date, and otherwise warns, naming `cmod build`. `cmod plan`
+  lists your package's steps in a `generate` array (the plan is then an
+  object with `nodes` and `generate`). `cmod emit-cmake` cannot export
+  steps yet and fails naming the step.
+
+**Local packages only, for now.** Steps run for local packages: the root,
+workspace members, and path dependencies reached only through them. A
+fetched package (reached through a git or vendored package, even by
+`path`, or inside a git checkout or vendored copy, even when your own
+package names it by `path`) that has a step, is a tool, or is something
+a tool needs stops the build before anything is built: its code would
+run on your machine during the build, which will need your consent in
+the root manifest (`[security] build_tools`) in a later version. Cross
+builds (`--target` or `[toolchain] target` for another platform) with
+steps are not supported yet either, and fail before anything is built;
+under MSVC they stay unsupported.

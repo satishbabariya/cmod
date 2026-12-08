@@ -10,7 +10,7 @@ use cmod_core::cfg::CfgContext;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, Lockfile};
-use cmod_core::manifest::Build;
+use cmod_core::manifest::{Build, ToolStep};
 use cmod_core::shell::{Shell, Verbosity};
 use cmod_core::types::{Compiler, Profile};
 use cmod_resolver::Resolver;
@@ -249,6 +249,19 @@ pub fn print_dry_run(report: &DryRunReport) {
             headers.len()
         );
     }
+    // Tool steps run after the templates (ADR 0006).
+    let steps = report.steps();
+    for step in &steps {
+        let what = format!("{} ({}, tool {})", step.label, step.package, step.tool);
+        match &step.reason {
+            Some(reason) => println!("run         {}: {}", what, reason),
+            None => println!("up-to-date  {}", what),
+        }
+    }
+    if !steps.is_empty() {
+        let stale = steps.iter().filter(|s| s.reason.is_some()).count();
+        println!("{} of {} tool steps would run", stale, steps.len());
+    }
     let entries = report.entries();
     for entry in &entries {
         let what = match (&entry.source, entry.kind, entry.outputs.first()) {
@@ -268,6 +281,12 @@ pub fn print_dry_run(report: &DryRunReport) {
             }
             _ => entry.node_id.clone(),
         };
+        // A unit of a tool's host build (ADR 0006).
+        let what = if entry.host {
+            format!("host {}", what)
+        } else {
+            what
+        };
         match &entry.reason {
             Some(reason) => println!("rebuild     {}: {}", what, reason),
             None => println!("up-to-date  {}", what),
@@ -277,14 +296,44 @@ pub fn print_dry_run(report: &DryRunReport) {
     println!("{} of {} build steps would run", stale, entries.len());
 }
 
-/// Render the `[[generate]]` headers of the package at `root` (whose
-/// manifest is `manifest`) for a build in `cfg` and `profile`, into its
-/// generated include directory (ADR 0003). Runs before the package's
-/// sources are scanned: the scan preprocesses them, so the headers must
-/// exist. Only a header whose content changed is written.
+/// How a command runs a package's `[[generate]]` entries (ADR 0003 and
+/// 0006): the build's host side, which builds the tools tool steps run, and
+/// the options of the build.
+#[derive(Clone, Copy)]
+pub(crate) struct Generation<'a> {
+    /// The build's host side ([`super::common::PackageCfg::host`]).
+    pub host: &'a Arc<super::host::HostBuilds>,
+    /// The build's options; a dry run (`opts.dry_run`) builds, runs and
+    /// writes nothing.
+    pub opts: super::host::HostBuildOptions<'a>,
+    /// Whether tools may be built. `cmod compile-commands` never builds
+    /// one: it runs a step only when its tool is built and up to date, and
+    /// warns naming `cmod build` otherwise.
+    pub build_tools: bool,
+    /// The triple the outputs are for: steps see it as `CMOD_TARGET`.
+    pub target: &'a str,
+    /// The build's profile: steps see it as `CMOD_PROFILE`.
+    pub profile: Profile,
+}
+
+/// Generate the `[[generate]]` headers of the package at `root` (whose
+/// manifest is `manifest`) for a build in `cfg`, into `gen_dir`, its
+/// generated include directory for the build: for a target build
+/// [`cmod_core::manifest::generated_include_dir`], for a host build the one
+/// under its host directory ([`Config::generated_include_dir`]). Runs
+/// before the package's sources are scanned: the scan preprocesses them,
+/// so the headers must exist.
 ///
-/// A dry run writes nothing: it adds each header and why it would be
-/// written to the report, which also marks the units that last included it.
+/// In order (ADR 0006 section 4): the tools its tool steps run are built
+/// for the host ([`super::host::HostBuilds::tools_for`]), and relinked if
+/// their executable is not the one cmod linked; its templates are rendered
+/// (ADR 0003); its tool steps run
+/// ([`cmod_build::generate::run_tool_steps`]). Only a header whose content
+/// changed is written.
+///
+/// A dry run builds, runs and writes nothing: it adds the host builds'
+/// units, each header and each step, with why it would be written or run,
+/// to the report, which also marks the units that last included one.
 ///
 /// `origin` says whether the package is the user's own or a git
 /// dependency's checkout, whose `build/` may not be a link at all
@@ -292,16 +341,38 @@ pub fn print_dry_run(report: &DryRunReport) {
 pub(crate) fn generate_package_headers(
     manifest: &cmod_core::manifest::Manifest,
     root: &std::path::Path,
-    profile: Profile,
+    gen_dir: &std::path::Path,
     cfg: &CfgContext,
     origin: PackageOrigin,
     shell: &Shell,
-    dry_run: &Option<Arc<DryRunReport>>,
+    gen: &Generation<'_>,
 ) -> Result<(), CmodError> {
     if manifest.generate.is_empty() {
         return Ok(());
     }
+    let dry_run = gen.opts.dry_run;
     let name = &manifest.package.name;
+
+    // The tools first, built for the host.
+    let mut steps: Vec<(usize, ToolStep)> =
+        manifest.tool_steps().map(|(i, s)| (i, s.clone())).collect();
+    if !steps.is_empty() {
+        // Fail closed here, where the steps would run, whatever the walk
+        // before the build found (ADR 0006 section 9).
+        if origin == PackageOrigin::Fetched {
+            return Err(CmodError::SecurityViolation {
+                reason: format!(
+                    "{} is a fetched package and may not run [[generate]] tool steps \
+                     without consent ([security] build_tools), which arrives in a later \
+                     version of cmod",
+                    name
+                ),
+            });
+        }
+        gen.host.check_may_run(name, root, false)?;
+    }
+    let tools = step_tools(manifest, root, &mut steps, shell, gen)?;
+
     for key in manifest.matched_configure_blocks(cfg)? {
         shell.verbose(
             "Matched",
@@ -309,17 +380,21 @@ pub(crate) fn generate_package_headers(
         );
     }
     let vars = manifest.effective_configure(cfg)?;
-    let gen_dir = cmod_core::manifest::generated_include_dir(root, profile);
+    let step_outputs: Vec<String> = manifest
+        .generate
+        .iter()
+        .filter(|g| matches!(g, cmod_core::manifest::GenerateStep::Tool(_)))
+        .flat_map(|g| g.normalized_outputs())
+        .collect();
     let statuses = cmod_build::generate::generate_headers(
         &cmod_build::generate::GenerateInput {
             package: name,
             origin,
             root,
-            gen_dir: &gen_dir,
-            // Only templates: a graph with tool steps is refused before
-            // anything is generated (`common::reject_tool_steps`).
+            gen_dir,
             entries: &manifest.templates(),
             vars: &vars,
+            step_outputs: &step_outputs,
         },
         dry_run.is_none(),
     )?;
@@ -340,7 +415,217 @@ pub(crate) fn generate_package_headers(
             None => shell.verbose("Fresh", format!("{} ({})", status.output, name)),
         }
     }
+
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let deps = step_dep_roots(manifest, root, &steps, gen.host)?;
+    let env = cmod_build::generate::StepEnv {
+        // Both normalised alike (`arm64-apple-darwin27.2.0` and
+        // `arm64-apple-darwin` are one platform), so a native build sees
+        // equal triples, and an OS update does not change the step's
+        // environment and rerun it.
+        host: cmod_core::cfg::normalize_triple(&gen.host.context()?.triple),
+        target: cmod_core::cfg::normalize_triple(gen.target),
+        profile: match gen.profile {
+            Profile::Debug => "debug",
+            Profile::Release => "release",
+        }
+        .to_string(),
+        compiler: gen.host.compiler().to_string(),
+    };
+    let statuses = cmod_build::generate::run_tool_steps(
+        &cmod_build::generate::StepsInput {
+            package: name,
+            origin,
+            root,
+            gen_dir,
+            steps: &steps,
+            tools: &tools,
+            deps: &deps,
+            env: &env,
+            force: gen.opts.force,
+            jobs: gen.opts.jobs,
+        },
+        dry_run.is_none(),
+    )?;
+    for status in statuses {
+        if let Some(report) = dry_run {
+            report.push_step(status);
+            continue;
+        }
+        let Some(reason) = &status.reason else {
+            shell.verbose("Fresh", format!("{} ({})", status.label, name));
+            continue;
+        };
+        shell.status(
+            "Ran",
+            format!(
+                "{} {} ({}: {}){}",
+                status.tool,
+                status.label,
+                name,
+                reason,
+                if status.written.is_empty() {
+                    "; outputs unchanged".to_string()
+                } else {
+                    format!("; wrote {}", status.written.join(", "))
+                }
+            ),
+        );
+        for line in status.log.lines() {
+            shell.verbose("Output", line);
+        }
+    }
     Ok(())
+}
+
+/// The tools the steps of `manifest` (the package in `root`) run, by
+/// `[build-dependencies]` key, each built for the host and current
+/// (relinked when its executable is not the one cmod linked). In a dry
+/// run nothing is built: each tool has the hash of what is on disk, if cmod
+/// linked it. Without [`Generation::build_tools`], only tools already built
+/// and up to date are used: a step whose tool is not is dropped from
+/// `steps`, with a warning naming `cmod build`.
+fn step_tools(
+    manifest: &cmod_core::manifest::Manifest,
+    root: &std::path::Path,
+    steps: &mut Vec<(usize, ToolStep)>,
+    shell: &Shell,
+    gen: &Generation<'_>,
+) -> Result<std::collections::BTreeMap<String, cmod_build::generate::StepTool>, CmodError> {
+    use cmod_build::generate::StepTool;
+    let mut tools = std::collections::BTreeMap::new();
+    if steps.is_empty() {
+        return Ok(tools);
+    }
+    if !gen.build_tools {
+        let mut missing = std::collections::BTreeSet::new();
+        for (_, step) in steps.iter() {
+            if tools.contains_key(&step.tool) || missing.contains(&step.tool) {
+                continue;
+            }
+            match gen.host.built_tool(manifest, root, &step.tool) {
+                Ok(Some(tool)) => {
+                    tools.insert(
+                        step.tool.clone(),
+                        StepTool {
+                            path: tool.path,
+                            hash: tool.hash,
+                        },
+                    );
+                }
+                Ok(None) | Err(_) => {
+                    missing.insert(step.tool.clone());
+                }
+            }
+        }
+        steps.retain(|(index, step)| {
+            if !missing.contains(&step.tool) {
+                return true;
+            }
+            shell.warn(format!(
+                "{}: {} not run: its tool `{}` is not built or not up to date; run `cmod \
+                 build` first",
+                manifest.package.name,
+                step.label(*index),
+                step.tool
+            ));
+            false
+        });
+        return Ok(tools);
+    }
+    for (key, tool) in gen.host.tools_for(manifest, root, shell, gen.opts)? {
+        let tool = if let Some(report) = gen.opts.dry_run {
+            // What is on disk, if cmod linked it and the host build would
+            // not link it again; otherwise none, which a step's record
+            // reads as a changed tool.
+            let host_dir = tool
+                .host_dir
+                .canonicalize()
+                .unwrap_or(tool.host_dir.clone());
+            let relinked = report.entries().iter().any(|e| {
+                e.host
+                    && e.reason.is_some()
+                    && e.kind == cmod_core::types::NodeKind::Link
+                    && e.outputs.iter().any(|o| {
+                        o.parent()
+                            .map(|p| p.canonicalize().unwrap_or(p.to_path_buf()))
+                            .as_ref()
+                            == Some(&host_dir)
+                    })
+            });
+            let hash = match cmod_build::host::tool_state(&tool.path)? {
+                cmod_build::host::ToolState::Linked(hash) if !relinked => Some(hash),
+                _ => None,
+            };
+            StepTool {
+                path: tool.path,
+                hash,
+            }
+        } else {
+            let tool = gen.host.ensure_current(&tool, shell, gen.opts)?;
+            StepTool {
+                path: tool.path,
+                hash: tool.hash,
+            }
+        };
+        tools.insert(key, tool);
+    }
+    Ok(tools)
+}
+
+/// The roots `{dep:<name>}` names in `steps` of `manifest` (the package in
+/// `root`): a path dependency or build-dependency's directory, or a git
+/// dependency's checkout as the build's walk found it.
+fn step_dep_roots(
+    manifest: &cmod_core::manifest::Manifest,
+    root: &std::path::Path,
+    steps: &[(usize, ToolStep)],
+    host: &super::host::HostBuilds,
+) -> Result<std::collections::BTreeMap<String, std::path::PathBuf>, CmodError> {
+    let mut names = std::collections::BTreeSet::new();
+    for (_, step) in steps {
+        for arg in &step.args {
+            let _ = cmod_core::manifest::expand_placeholders(arg, |name| {
+                if let Some(dep) = name.strip_prefix("dep:") {
+                    names.insert(dep.to_string());
+                }
+                Ok(String::new())
+            });
+        }
+        for input in &step.inputs {
+            if let Some((dep, _)) = input.strip_prefix("{dep:").and_then(|r| r.split_once('}')) {
+                names.insert(dep.to_string());
+            }
+        }
+    }
+    let mut roots = std::collections::BTreeMap::new();
+    for dep in names {
+        let declared = manifest
+            .dependencies
+            .get(&dep)
+            .or_else(|| manifest.build_dependencies.get(&dep));
+        let dir = match declared.and_then(|d| d.path()) {
+            Some(path) => Some(root.join(path)),
+            None => host.checkout_of(&dep),
+        };
+        match dir {
+            Some(dir) if dir.is_dir() => {
+                roots.insert(dep, dir);
+            }
+            _ => {
+                return Err(CmodError::BuildFailed {
+                    reason: format!(
+                        "{}: a [[generate]] step reads `{{dep:{}}}`, which is not on disk; \
+                         run `cmod build` to fetch it",
+                        manifest.package.name, dep
+                    ),
+                })
+            }
+        }
+    }
+    Ok(roots)
 }
 
 /// Under `--verbose`, name the `.S`, `.s` and `.asm` files of the package
@@ -414,7 +699,7 @@ fn make_remote_cache(
 /// `[build]`; its dependencies are evaluated in the same context with their
 /// own features.
 #[allow(clippy::too_many_arguments)]
-fn build_module(
+pub(crate) fn build_module(
     config: &Config,
     pkg: &super::common::PackageCfg,
     shell: &Shell,
@@ -434,8 +719,10 @@ fn build_module(
         config, pkg, shell, jobs, force, remote_url, no_cache, dry_run,
     )?;
 
-    // Build vendored/resolved git dependencies and collect their artifacts
-    if let Some(lockfile) = lockfile {
+    // Build vendored/resolved git dependencies and collect their artifacts.
+    // A host build has none: a fetched package in a tool's host closure is
+    // refused before the build starts (ADR 0006).
+    if let Some(lockfile) = lockfile.filter(|_| config.host.is_none()) {
         let ven_artifacts = build_vendored_dependencies(
             config, pkg, lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
         )?;
@@ -443,15 +730,29 @@ fn build_module(
     }
 
     // Generated headers, before anything scans the sources (the root or a
-    // path dependency: git dependencies are built elsewhere)
+    // path dependency: git dependencies are built elsewhere): the tools its
+    // steps run are built for the host first (ADR 0006).
+    let target_triple = build_triple(config);
     generate_package_headers(
         &config.manifest,
         &config.root,
-        config.profile,
+        &config.generated_include_dir(),
         &pkg.cfg,
         PackageOrigin::Local,
         shell,
-        dry_run,
+        &Generation {
+            host: &pkg.host,
+            opts: super::host::HostBuildOptions {
+                jobs,
+                force,
+                remote_url,
+                no_cache,
+                dry_run,
+            },
+            build_tools: true,
+            target: &target_triple,
+            profile: config.profile,
+        },
     )?;
 
     // Discover source files
@@ -535,7 +836,9 @@ fn build_module(
         .with_extra_obj_paths(dep_artifacts.objs)
         .with_assembly(assembly)
         .with_shell(Arc::new(Shell::new(shell.verbosity())))
-        .with_dry_run(dry_run.clone());
+        .with_dry_run(dry_run.clone())
+        .with_host(config.host.is_some())
+        .with_relink(pkg.relink.clone());
 
     if let Some(remote) = make_remote_cache(config, remote_url, shell) {
         runner = runner.with_remote_cache(remote);
@@ -651,6 +954,9 @@ fn build_path_dependencies(
         // `[toolchain] target`): the dependency compiles for it, and picks
         // its own target dependencies with it, as the root's walk does.
         dep_config.target = Some(build_triple(config));
+        // A host tool's dependencies are built for the host too, each into
+        // its own host directory (ADR 0006).
+        dep_config.host = config.host.clone();
         use_root_compiler(&mut dep_config, config, dep_name, shell);
         let dep_pkg = dependency_package(&dep_config, config, consumer, dep_name, shell)?;
 
@@ -659,10 +965,8 @@ fn build_path_dependencies(
         artifacts
             .include_dirs
             .extend(super::common::exported_include_dirs(
-                &dep_path,
-                &dep_config.manifest,
+                &dep_config,
                 &dep_pkg.build,
-                dep_config.profile,
             ));
 
         // Load the path dep's own lockfile so its git dependencies get built
@@ -703,14 +1007,27 @@ fn build_path_dependencies(
         } else {
             // A header-only package can still generate headers (build_module
             // generates those of the others).
+            let dep_triple = build_triple(&dep_config);
             generate_package_headers(
                 &dep_config.manifest,
                 &dep_config.root,
-                dep_config.profile,
+                &dep_config.generated_include_dir(),
                 &dep_pkg.cfg,
                 PackageOrigin::Local,
                 shell,
-                dry_run,
+                &Generation {
+                    host: &dep_pkg.host,
+                    opts: super::host::HostBuildOptions {
+                        jobs,
+                        force,
+                        remote_url,
+                        no_cache,
+                        dry_run,
+                    },
+                    build_tools: true,
+                    target: &dep_triple,
+                    profile: dep_config.profile,
+                },
             )?;
             shell.verbose(
                 "Skipping",
@@ -803,6 +1120,7 @@ fn build_vendored_dependencies(
                         source: None,
                         outputs: vec![],
                         reason: Some(cmod_build::incremental::RebuildReason::DependencyNotFetched),
+                        host: config.host.is_some(),
                     });
                     continue;
                 }
@@ -840,14 +1158,29 @@ fn build_vendored_dependencies(
 
         // Generated headers, before anything scans the sources (a package
         // without sources can still generate headers its consumers use).
+        // A fetched package's tool steps were refused before the build
+        // started (ADR 0006 section 9).
+        let dep_triple = build_triple(&dep_config);
         generate_package_headers(
             &dep_config.manifest,
             &dep_config.root,
-            dep_config.profile,
+            &dep_config.generated_include_dir(),
             &dep_pkg.cfg,
             PackageOrigin::Fetched,
             shell,
-            dry_run,
+            &Generation {
+                host: &dep_pkg.host,
+                opts: super::host::HostBuildOptions {
+                    jobs,
+                    force,
+                    remote_url,
+                    no_cache,
+                    dry_run,
+                },
+                build_tools: true,
+                target: &dep_triple,
+                profile: dep_config.profile,
+            },
         )?;
 
         // Discover source files in the dependency
@@ -1035,17 +1368,17 @@ pub(crate) fn member_build(
     git_include_dirs: &[std::path::PathBuf],
     upstream_include_dirs: &std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     shell: &Shell,
-    dry_run: &Option<Arc<DryRunReport>>,
+    gen: &Generation<'_>,
 ) -> Result<Option<MemberBuild>, CmodError> {
     let member_cfg = root.member_cfg(&member.path, &member.manifest);
     generate_package_headers(
         &member.manifest,
         &member.path,
-        config.profile,
+        &cmod_core::manifest::generated_include_dir(&member.path, config.profile),
         &member_cfg,
         PackageOrigin::Local,
         shell,
-        dry_run,
+        gen,
     )?;
     let build = super::common::package_build(&member.manifest, &member_cfg, shell)?;
     let sources = runner::discover_build_sources(&member.path, &build)?;
@@ -1205,6 +1538,23 @@ fn build_workspace(
     // Build members in topological order so dependencies are built first
     let ordered_members = ws.build_order()?;
 
+    // How members and the root generate headers: the tools their steps
+    // run are built for the host first (ADR 0006).
+    let triple = build_triple(config);
+    let gen = Generation {
+        host: &root.host,
+        opts: super::host::HostBuildOptions {
+            jobs,
+            force,
+            remote_url,
+            no_cache,
+            dry_run,
+        },
+        build_tools: true,
+        target: &triple,
+        profile: config.profile,
+    };
+
     // The root's `[build]` reaches every member (`setup_compiler`), and so
     // does its generated include directory: generate the root's headers
     // here unless it is a member, which generates its own.
@@ -1212,11 +1562,11 @@ fn build_workspace(
         generate_package_headers(
             &config.manifest,
             &config.root,
-            config.profile,
+            &config.generated_include_dir(),
             &root.cfg,
             PackageOrigin::Local,
             shell,
-            dry_run,
+            &gen,
         )?;
     }
 
@@ -1261,7 +1611,7 @@ fn build_workspace(
             &git_dep_artifacts.include_dirs,
             &member_include_dirs,
             shell,
-            dry_run,
+            &gen,
         )?
         else {
             shell.verbose("Skipping", format!("{} (no source files)", member.name));
@@ -1698,7 +2048,19 @@ pub(crate) fn manifest_compiler(config: &Config) -> Compiler {
 /// the whole graph. The dependency's own `compiler` is only reported. See
 /// `docs/adr/0002-build-dependencies-with-the-root-compiler.md`.
 fn use_root_compiler(dep_config: &mut Config, root: &Config, dep_name: &str, shell: &Shell) {
-    let root_compiler = manifest_compiler(root);
+    use_compiler(dep_config, &manifest_compiler(root), dep_name, shell);
+}
+
+/// Make the package of `dep_config` build with `root_compiler`, the root
+/// package's (see [`use_root_compiler`]); a host tool's build uses it too
+/// (ADR 0006).
+pub(crate) fn use_compiler(
+    dep_config: &mut Config,
+    root_compiler: &Compiler,
+    dep_name: &str,
+    shell: &Shell,
+) {
+    let root_compiler = root_compiler.clone();
     match dep_config.manifest.toolchain.as_mut() {
         Some(tc) => {
             if let Some(declared) = tc.compiler.as_ref().filter(|c| **c != root_compiler) {
@@ -1834,6 +2196,8 @@ fn dependency_package(
         build,
         packages: consumer.packages.clone(),
         features: consumer.features.clone(),
+        host: consumer.host.clone(),
+        relink: None,
     })
 }
 
@@ -1918,9 +2282,8 @@ pub(crate) fn setup_compiler(
 
     // Generated headers first, so a stale checked-in copy under an include
     // directory cannot shadow them (ADR 0003)
-    if let Some(gen) =
-        super::common::generated_include(&config.root, &config.manifest, config.profile)
-    {
+    if !config.manifest.generate.is_empty() {
+        let gen = config.generated_include_dir();
         backend_cfg.extra_flags.push(format!("-I{}", gen.display()));
     }
 
@@ -2322,6 +2685,40 @@ pub(crate) fn enforce_signature_policy(
     Ok(())
 }
 
+/// The root package's `[[generate]]` tool steps, as `cmod plan` lists
+/// them: per step, its tool (key, package directory and the executable its
+/// host build links), arguments, inputs and depfile as the manifest writes
+/// them, the outputs where they are installed, and the staging directory.
+fn plan_tool_steps(
+    config: &Config,
+    root: &super::common::PackageCfg,
+) -> Result<Vec<serde_json::Value>, CmodError> {
+    let gen_dir = config.generated_include_dir();
+    let mut steps = Vec::new();
+    for (index, step) in config.manifest.tool_steps() {
+        let tool = root
+            .host
+            .tool_path(&config.manifest, &config.root, &step.tool)?;
+        steps.push(serde_json::json!({
+            "package": config.manifest.package.name,
+            "step": step.label(index),
+            "tool": step.tool,
+            "tool_package": tool.0,
+            "tool_path": tool.1,
+            "args": step.args,
+            "inputs": step.inputs,
+            "outputs": step
+                .outputs
+                .iter()
+                .map(|o| gen_dir.join(o))
+                .collect::<Vec<_>>(),
+            "depfile": step.depfile,
+            "staging": cmod_build::generate::step_staging_dir(&gen_dir, index),
+        }));
+    }
+    Ok(steps)
+}
+
 /// Output the build plan as JSON without executing a build.
 pub fn plan(
     shell: &Shell,
@@ -2453,10 +2850,21 @@ pub fn plan(
     )?;
     all_plan_nodes.extend(plan.nodes);
 
-    let json =
-        serde_json::to_string_pretty(&all_plan_nodes).map_err(|e| CmodError::BuildFailed {
-            reason: format!("failed to serialize build plan: {}", e),
-        })?;
+    // The root's tool steps (ADR 0006): with any, the plan is an object
+    // with the nodes and a `generate` array; without, the array of nodes
+    // it always was.
+    let generate = plan_tool_steps(&config, &root)?;
+    let json = if generate.is_empty() {
+        serde_json::to_string_pretty(&all_plan_nodes)
+    } else {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "nodes": all_plan_nodes,
+            "generate": generate,
+        }))
+    }
+    .map_err(|e| CmodError::BuildFailed {
+        reason: format!("failed to serialize build plan: {}", e),
+    })?;
 
     println!("{}", json);
 

@@ -3479,11 +3479,11 @@ fn calc_with_tool(dir: &Path, step: Option<&str>) -> std::path::PathBuf {
     dir.join("calc")
 }
 
-/// ADR 0006, until tool steps run: a tool step is parsed and locked, and
-/// every command that would build, describe or export the graph fails up
-/// front, naming the package and the step, and builds nothing.
+/// ADR 0006: a local package's tool step is locked, and run by `cmod
+/// build` (see `real_projects`); `cmod emit-cmake` cannot export one yet,
+/// and fails up front naming the package and the step, writing nothing.
 #[test]
-fn test_tool_steps_fail_up_front_until_they_run() {
+fn test_tool_steps_are_locked_and_refused_by_emit_cmake() {
     let tmp = TempDir::new().unwrap();
     let calc = calc_with_tool(
         tmp.path(),
@@ -3492,31 +3492,23 @@ fn test_tool_steps_fail_up_front_until_they_run() {
              outputs = [\"calc/ops.inc\"]",
         ),
     );
-    for args in [
-        &["build"][..],
-        &["build", "--dry-run"],
-        &["plan"],
-        &["compile-commands"],
-        &["test"],
-        &["run"],
-        &["explain", "calc"],
-        &["emit-cmake"],
-    ] {
-        let output = run_cmod(&calc, args);
-        let err = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{args:?} succeeded");
-        assert!(
-            err.contains("calc: [[generate]] step 1 (`calc/ops.inc`) runs the tool `mkinc`")
-                && err.contains("not supported by this version yet (ADR 0006)"),
-            "{args:?}: {err}"
-        );
-        assert!(!calc.join("build").exists(), "{args:?} built calc");
-        assert!(
-            !tmp.path().join("mkinc/build").exists(),
-            "{args:?} built mkinc"
-        );
-        assert!(!calc.join("CMakeLists.txt").exists(), "{args:?}");
-    }
+    // A host triple, so that nothing asks a compiler for one.
+    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .arg("emit-cmake")
+        .current_dir(&calc)
+        .env("HOST_TARGET", "x86_64-unknown-linux-gnu")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "emit-cmake succeeded");
+    assert!(
+        err.contains("calc: [[generate]] step 1 (`calc/ops.inc`) runs the tool `mkinc`")
+            && err.contains("`cmod emit-cmake` cannot export [[generate]] steps with `tool` yet"),
+        "{err}"
+    );
+    assert!(!calc.join("CMakeLists.txt").exists());
+    assert!(!calc.join("build").exists());
+    assert!(!tmp.path().join("mkinc/build").exists());
     // `cmod resolve` locks the tool.
     let output = run_cmod(&calc, &["resolve"]);
     assert!(output.status.success(), "{:?}", output);

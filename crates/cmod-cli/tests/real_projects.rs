@@ -3180,23 +3180,24 @@ fn test_real_git_build_dependencies_are_locked() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
 
-    // The target build builds `calc` and never `mkinc` (no host builds yet).
-    if has_llvm_clang() {
-        let llvm = format!(
-            "/opt/homebrew/opt/llvm/bin:{}",
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
-            .args(["build", "--untrusted", "--no-cache"])
-            .current_dir(&app)
-            .env("CMOD_ALLOW_LOCAL_GIT_URLS", "1")
-            .env("PATH", llvm)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", stderr(&output));
-        assert!(app.join("build/deps/calc/build").exists());
-        assert!(!app.join("build/deps/mkinc/build").exists());
-    }
+    // A fetched package that uses a tool, and the fetched tool, would run
+    // at build time: refused until consent arrives, before anything is
+    // built (ADR 0006 section 9), whatever the compiler.
+    let output = run_cmod_with_local_git(&app, &["build", "--untrusted", "--no-cache"]);
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(
+        err.contains("calc (file://") && err.contains("declares [build-dependencies]"),
+        "{err}"
+    );
+    assert!(
+        err.contains("mkinc (file://") && err.contains("is a tool of calc"),
+        "{err}"
+    );
+    assert!(err.contains("[security] build_tools"), "{err}");
+    assert!(!app.join("build/deps/calc/build").exists());
+    // (resolving checked `mkinc` out; nothing built it)
+    assert!(!app.join("build/deps/mkinc/build").exists());
 }
 
 /// ADR 0006 in a workspace: a member's build-dependency is locked under
@@ -3299,4 +3300,441 @@ fn test_real_git_workspace_member_build_dependencies_are_tools() {
     assert_eq!(scope("mkinc"), "excluded");
     assert_eq!(scope("support"), "excluded");
     assert!(scope("lib").is_null());
+}
+
+// ─── ADR 0006: tool steps of local packages ──────────────────────────────────
+
+/// Copy the directory `from` to `to`, recursively.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The `mkinc` + `calc` fixture of ADR 0006 copied into `dir`; returns
+/// `calc`'s directory.
+fn generators_fixture(dir: &Path) -> PathBuf {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators");
+    copy_tree(&fixtures.join("mkinc"), &dir.join("mkinc"));
+    copy_tree(&fixtures.join("calc"), &dir.join("calc"));
+    dir.join("calc")
+}
+
+/// Set `path`'s mtime a minute ahead, keeping its content: an edit (or a
+/// touch) that the mtime alone shows, whatever the filesystem's
+/// granularity.
+fn bump_mtime(path: &Path) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+}
+
+/// Write `content` to `path` and bump its mtime.
+fn edit_file(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    bump_mtime(path);
+}
+
+/// The status lines of `output` (stderr) whose verb is `verb`.
+fn status_lines(output: &std::process::Output, verb: &str) -> Vec<String> {
+    stderr(output)
+        .lines()
+        .filter(|l| l.trim_start().starts_with(&format!("{} ", verb)))
+        .map(|l| l.trim().to_string())
+        .collect()
+}
+
+/// Build in `dir` with LLVM, asserting success; the output.
+fn build_ok(dir: &Path, args: &[&str]) -> std::process::Output {
+    let mut all = vec!["build"];
+    all.extend_from_slice(args);
+    let output = run_cmod_with_llvm(dir, &all);
+    assert!(
+        output.status.success(),
+        "cmod {:?} failed:\n{}",
+        all,
+        stderr(&output)
+    );
+    output
+}
+
+/// What `calc` prints, one line.
+fn run_calc(calc: &Path) -> String {
+    let out = Command::new(calc.join("build/debug/calc"))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .replace('\r', "")
+        .trim_end()
+        .replace('\n', " ")
+}
+
+/// The host directory `mkinc` was built into: the only one under
+/// `mkinc/build/host/`, named `<triple>-clang`.
+fn mkinc_host_dir(top: &Path) -> PathBuf {
+    let dirs: Vec<PathBuf> = fs::read_dir(top.join("mkinc/build/host"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    let name = dirs[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.ends_with("-clang"), "{name}");
+    dirs[0].clone()
+}
+
+/// ADR 0006, acceptance 1: `calc` runs its tool step with `mkinc`, built
+/// for the host into `mkinc/build/host/<triple>-clang/`, and prints the
+/// table; `cmod.lock` lists `mkinc` as `calc`'s build edge, and nothing
+/// of `mkinc` is built for the target.
+#[test]
+fn test_real_generator_builds_its_tool_for_the_host_and_runs_it() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let calc = generators_fixture(tmp.path());
+    let output = build_ok(&calc, &[]);
+    assert_eq!(
+        status_lines(&output, "Ran"),
+        ["Ran mkinc [[generate]] step 1 (`calc/ops.inc`) (calc: outputs missing); wrote calc/ops.inc"]
+    );
+    assert_eq!(run_calc(&calc), "add=0 sub=1 mul=2");
+
+    let lock = fs::read_to_string(calc.join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"mkinc\""), "{lock}");
+    assert!(lock.contains("repo = \"path:../mkinc\""), "{lock}");
+    let tree = stdout(&run_cmod(&calc, &["deps", "--tree"]));
+    assert!(tree.contains("└── mkinc v0.0.0 (build)"), "{tree}");
+
+    let host = mkinc_host_dir(tmp.path());
+    assert!(host.join("mkinc").is_file());
+    assert!(host.join("obj").is_dir());
+    assert!(!tmp.path().join("mkinc/build/debug").exists());
+    assert!(!tmp.path().join("mkinc/build/release").exists());
+    // The output is installed; the staging directory is gone.
+    assert_eq!(
+        fs::read_to_string(calc.join("build/debug/gen/include/calc/ops.inc")).unwrap(),
+        "// generated by mkinc\nOP(add, 0)\nOP(sub, 1)\nOP(mul, 2)\n"
+    );
+    assert!(!calc.join("build/debug/gen/.steps/1").exists());
+}
+
+/// ADR 0006, acceptance 3: a second build compiles nothing; editing
+/// `ops.def` reruns the step and recompiles only `main.cpp`; `touch` reruns
+/// nothing; a `mkinc` change that writes the same table rebuilds `mkinc`
+/// and reruns the step, recompiling nothing; a tool replaced after linking
+/// is relinked before it runs, never run; `--force` reruns the step.
+#[test]
+fn test_real_generator_reruns_steps_only_when_needed() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let calc = generators_fixture(tmp.path());
+    let ops = calc.join("ops.def");
+    build_ok(&calc, &[]);
+
+    // Nothing changed: nothing compiles, links or runs.
+    let output = build_ok(&calc, &[]);
+    for verb in ["Compiled", "Linked", "Ran", "Relinking"] {
+        assert_eq!(status_lines(&output, verb), Vec::<String>::new(), "{verb}");
+    }
+
+    // touch: nothing.
+    bump_mtime(&ops);
+    let output = build_ok(&calc, &[]);
+    for verb in ["Compiled", "Linked", "Ran"] {
+        assert_eq!(status_lines(&output, verb), Vec::<String>::new(), "{verb}");
+    }
+
+    // An edit: the step reruns, and only calc's main.cpp recompiles.
+    edit_file(&ops, "add\nsub\nmul\ndiv\n");
+    let output = build_ok(&calc, &[]);
+    assert_eq!(
+        status_lines(&output, "Ran"),
+        ["Ran mkinc [[generate]] step 1 (`calc/ops.inc`) (calc: input changed: ops.def); wrote calc/ops.inc"]
+    );
+    let compiled = status_lines(&output, "Compiled");
+    assert_eq!(compiled.len(), 1, "{compiled:?}");
+    assert!(
+        compiled[0].ends_with(&format!(
+            "calc{}src{}main.cpp",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        )) || compiled[0].ends_with("calc/src/main.cpp"),
+        "{compiled:?}"
+    );
+    assert_eq!(run_calc(&calc), "add=0 sub=1 mul=2 div=3");
+
+    // mkinc changes, and writes the same table: mkinc is rebuilt, the step
+    // reruns, its output is not rewritten, and nothing of calc compiles.
+    let mkinc_main = tmp.path().join("mkinc/src/main.cpp");
+    let source = fs::read_to_string(&mkinc_main).unwrap();
+    edit_file(
+        &mkinc_main,
+        &source.replace("usage: mkinc", "usage: mkinc (v2)"),
+    );
+    // A dry run first: mkinc would be rebuilt, so the step would run.
+    let dry = stdout(&build_ok(&calc, &["--dry-run"]));
+    assert!(
+        dry.contains(
+            "run         [[generate]] step 1 (`calc/ops.inc`) (calc, tool mkinc): tool changed"
+        ),
+        "{dry}"
+    );
+    let output = build_ok(&calc, &[]);
+    let compiled = status_lines(&output, "Compiled");
+    assert_eq!(compiled.len(), 1, "{compiled:?}");
+    assert!(compiled[0].contains("mkinc"), "{compiled:?}");
+    assert_eq!(
+        status_lines(&output, "Ran"),
+        ["Ran mkinc [[generate]] step 1 (`calc/ops.inc`) (calc: tool changed); outputs unchanged"]
+    );
+    let linked = status_lines(&output, "Linked");
+    assert!(
+        linked
+            .iter()
+            .all(|l| l.contains("build/host") || l.contains("build\\host")),
+        "{linked:?}"
+    );
+
+    // The tool is replaced after linking: it is relinked before the step
+    // runs, and what was put there never runs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = mkinc_host_dir(tmp.path()).join("mkinc");
+        let marker = tmp.path().join("replaced-tool-ran");
+        fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho 'OP(bad, 9)' > \"$2\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        edit_file(&ops, "add\nsub\nmul\n");
+        let output = build_ok(&calc, &[]);
+        let relinking = status_lines(&output, "Relinking");
+        assert_eq!(relinking.len(), 1, "{}", stderr(&output));
+        assert!(
+            relinking[0].contains("is not the executable cmod linked"),
+            "{relinking:?}"
+        );
+        assert!(!marker.exists(), "the replaced tool ran");
+        assert_eq!(run_calc(&calc), "add=0 sub=1 mul=2");
+    }
+
+    // --force reruns the step.
+    let output = build_ok(&calc, &["--force"]);
+    assert_eq!(
+        status_lines(&output, "Ran"),
+        ["Ran mkinc [[generate]] step 1 (`calc/ops.inc`) (calc: forced); outputs unchanged"]
+    );
+    assert_eq!(run_calc(&calc), "add=0 sub=1 mul=2");
+}
+
+/// ADR 0006, acceptance 4: a dry run on a clean tree reports `mkinc`'s
+/// host build, marked `host`, and the step (`outputs missing`), and builds
+/// and writes nothing.
+#[test]
+fn test_real_generator_dry_run_builds_and_writes_nothing() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let calc = generators_fixture(tmp.path());
+    let output = build_ok(&calc, &["--dry-run"]);
+    let out = stdout(&output);
+    assert!(
+        out.contains(
+            "run         [[generate]] step 1 (`calc/ops.inc`) (calc, tool mkinc): outputs missing"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("1 of 1 tool steps would run"), "{out}");
+    let host: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("rebuild     host "))
+        .collect();
+    assert_eq!(host.len(), 2, "{out}");
+    assert!(
+        host.iter()
+            .any(|l| l.contains("mkinc") && l.contains("main.cpp")),
+        "{out}"
+    );
+    assert!(host.iter().any(|l| l.contains("host link")), "{out}");
+    assert!(!calc.join("build").exists());
+    assert!(!tmp.path().join("mkinc/build").exists());
+    assert!(!calc.join("cmod.lock").exists());
+}
+
+/// ADR 0006 section 8: a step runs with no shell, in an environment
+/// cleared to PATH, the temporary directories, LC_ALL, SOURCE_DATE_EPOCH
+/// and the CMOD_* values. The tool here is a compiled program that writes
+/// every variable it was given.
+#[cfg(unix)]
+#[test]
+fn test_real_generator_step_environment_is_cleared() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let package = |name: &str, rest: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[toolchain]\n\
+             compiler = \"clang\"\ncxx_standard = \"20\"\n\n[build]\ntype = \"binary\"\n{rest}"
+        )
+    };
+    let envdump = tmp.path().join("envdump");
+    fs::create_dir_all(envdump.join("src")).unwrap();
+    fs::write(envdump.join("cmod.toml"), package("envdump", "")).unwrap();
+    fs::write(
+        envdump.join("src/main.cpp"),
+        "#include <fstream>\nextern char **environ;\n\
+         int main(int argc, char **argv) {\n  std::ofstream out(argv[1]);\n\
+         for (char **e = environ; *e; ++e) out << *e << '\\n';\n  return 0;\n}\n",
+    )
+    .unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        package(
+            "app",
+            "\n[build-dependencies]\nenvdump = { path = \"../envdump\" }\n\n\
+             [[generate]]\ntool = \"envdump\"\nargs = [\"{output}\"]\noutputs = [\"env.txt\"]\n",
+        ),
+    )
+    .unwrap();
+    fs::write(app.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .args(["build", "--no-cache"])
+        .current_dir(&app)
+        .env(
+            "PATH",
+            format!(
+                "/opt/homebrew/opt/llvm/bin:{}",
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("CMOD_SECRET_FOR_TEST", "hunter2")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let dump = fs::read_to_string(app.join("build/debug/gen/include/env.txt")).unwrap();
+    let mut names: Vec<&str> = dump
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "CMOD_COMPILER",
+            "CMOD_HOST",
+            "CMOD_PACKAGE",
+            "CMOD_PROFILE",
+            "CMOD_TARGET",
+            "LC_ALL",
+            "PATH",
+            "SOURCE_DATE_EPOCH",
+            "TEMP",
+            "TMP",
+            "TMPDIR"
+        ],
+        "{dump}"
+    );
+    for line in [
+        "CMOD_PACKAGE=app",
+        "CMOD_PROFILE=debug",
+        "CMOD_COMPILER=clang",
+        "LC_ALL=C",
+        "SOURCE_DATE_EPOCH=0",
+    ] {
+        assert!(dump.lines().any(|l| l == line), "{line} not in {dump}");
+    }
+    let tmpdir = dump
+        .lines()
+        .find_map(|l| l.strip_prefix("TMPDIR="))
+        .unwrap();
+    assert!(tmpdir.ends_with("build/debug/gen/.steps/1/tmp"), "{dump}");
+}
+
+/// ADR 0006 section 9, through `cmod build`: a git package that moves its
+/// step's tool into a path sub-package of its own checkout does not make it
+/// local. The build is refused up front, before anything is built, naming
+/// the repository, and consent arrives in a later version. No compiler is
+/// needed: nothing gets that far.
+#[test]
+fn test_real_generator_tool_in_a_git_package_sub_package_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let package = |name: &str, ty: &str, rest: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n[toolchain]\n\
+             compiler = \"clang\"\ncxx_standard = \"20\"\n\n[build]\ntype = \"{ty}\"\n{rest}"
+        )
+    };
+    let g = tmp.path().join("g");
+    let g_toml = package(
+        "g",
+        "static-lib",
+        "\n[build-dependencies]\ngen = { path = \"tools/gen\" }\n\n\
+         [[generate]]\ntool = \"gen\"\nargs = [\"{input}\", \"{output}\"]\n\
+         inputs = [\"ops.def\"]\noutputs = [\"g/ops.inc\"]\n",
+    );
+    create_local_git_repo(
+        &g,
+        &[
+            ("cmod.toml", &g_toml),
+            ("ops.def", "add\n"),
+            ("src/g.cpp", "int g() { return 1; }\n"),
+            ("tools/gen/cmod.toml", &package("gen", "binary", "")),
+            ("tools/gen/src/main.cpp", "int main() { return 0; }\n"),
+        ],
+        &[("v1.0.0", &[])],
+    );
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        package(
+            "app",
+            "binary",
+            &format!(
+                "\n[dependencies]\ng = {{ git = \"{}\", version = \"^1\" }}\n",
+                local_file_url(&g)
+            ),
+        ),
+    )
+    .unwrap();
+    fs::write(app.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+
+    let output = run_cmod_with_local_git(&app, &["build", "--untrusted", "--no-cache"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("g (file://") && err.contains("runs [[generate]] step 1 (`g/ops.inc`)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("gen (file://") && err.contains("inside g") && err.contains("is a tool of g"),
+        "{err}"
+    );
+    assert!(err.contains("[security] build_tools"), "{err}");
+    assert!(!app.join("build/deps/g/build").exists());
+    assert!(!app.join("build/deps/g/tools/gen/build").exists());
+    assert!(!app.join("build/debug").exists());
 }

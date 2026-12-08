@@ -443,6 +443,7 @@ mod tests {
             enabled_features: vec![],
             no_default_features: false,
             no_cache: false,
+            host: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);
@@ -470,6 +471,7 @@ mod tests {
             enabled_features: vec![],
             no_default_features: false,
             no_cache: false,
+            host: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);
@@ -507,6 +509,7 @@ mod tests {
             enabled_features: vec![],
             no_default_features: false,
             no_cache: false,
+            host: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);

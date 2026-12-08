@@ -46,6 +46,12 @@ pub struct PackageCfg {
     pub build: Build,
     pub packages: Arc<BuildPackages>,
     pub features: Arc<FeaturePlan>,
+    /// The build's host side (ADR 0006): which packages run at build
+    /// time, and the host builds of the tools their steps run.
+    pub host: Arc<super::host::HostBuilds>,
+    /// Why this package's link must run whatever its inputs: set for a
+    /// host tool whose executable is not the one cmod linked (ADR 0006).
+    pub relink: Option<cmod_build::incremental::RebuildReason>,
 }
 
 impl PackageCfg {
@@ -54,6 +60,10 @@ impl PackageCfg {
     /// [`BuildPackages::new`], asking `checkout` for the git packages it
     /// reaches) and their features, worked out from `cfg`'s over those
     /// packages (see [`FeaturePlan::new`]).
+    ///
+    /// Before anything is built or generated, the build is refused when a
+    /// fetched package would run code at build time, or a cross build has
+    /// tool steps (ADR 0006, [`super::host::HostBuilds`]).
     pub fn root(
         config: &Config,
         cfg: CfgContext,
@@ -62,16 +72,21 @@ impl PackageCfg {
         shell: &Shell,
     ) -> Result<Self, CmodError> {
         let build = package_build(&config.manifest, &cfg, shell)?;
-        let packages = BuildPackages::new(config, &cfg, lockfile, checkout)?;
-        // Before anything is built or generated: this version cannot run
-        // a tool step, and a build without its outputs would fail later.
-        packages.reject_tool_steps()?;
+        let packages = Arc::new(BuildPackages::new(config, &cfg, lockfile, checkout)?);
+        let host = super::host::HostBuilds::new(config, &cfg, packages.clone(), lockfile)?;
+        // Before anything is built or generated: a fetched package may not
+        // run code at build time yet (consent comes later), nor may a cross
+        // build run tools.
+        host.refuse_fetched()?;
+        host.check_native(config)?;
         let features = FeaturePlan::new(config, &cfg, &packages)?;
         Ok(PackageCfg {
             cfg,
             build,
-            packages: Arc::new(packages),
+            packages,
             features: Arc::new(features),
+            host: Arc::new(host),
+            relink: None,
         })
     }
 
@@ -297,13 +312,30 @@ pub fn dependency_cfg_context(
 /// and the workspace member it points at are one package; git
 /// dependencies by name, as `cmod.lock` holds one package per name,
 /// wherever it is checked out.
-#[derive(Debug, Default)]
+///
+/// Each package is planned per [`Side`] (ADR 0006): a host tool and what
+/// it needs are built for the host, apart from the target build, so the
+/// features one side asks for never reach the other, as Cargo's resolver
+/// v2 keeps host and target features apart. The host side is planned
+/// only when the host's context is known ([`FeaturePlan::with_host`]).
+#[derive(Debug, Default, Clone)]
 pub struct FeaturePlan {
-    requests: HashMap<PlanKey, FeatureRequest>,
+    requests: HashMap<(Side, PlanKey), FeatureRequest>,
     /// The canonical checkout directory of each git package the plan
     /// reached, so a reader that knows a package by its directory alone
     /// (`cmod emit-cmake`) finds it too.
     checkouts: HashMap<PathBuf, PlanKey>,
+    /// The side [`FeaturePlan::features_of`] reads.
+    side: Side,
+}
+
+/// Which build of a package a plan entry is for (ADR 0006): the build's
+/// target, or the host, for tools and what they need.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Side {
+    #[default]
+    Target,
+    Host,
 }
 
 /// How the plan names a package: by its directory (path dependencies and
@@ -341,16 +373,33 @@ impl FeaturePlan {
         cfg: &CfgContext,
         packages: &BuildPackages,
     ) -> Result<Self, CmodError> {
+        Self::with_host(config, cfg, None, packages)
+    }
+
+    /// [`FeaturePlan::new`], and with `host`, the host's context (its
+    /// triple, `release`, the root's compiler), the host side too: each
+    /// `[build-dependencies]` declaration of a package either side plans
+    /// asks the host side for features, as a `[dependencies]` one asks its
+    /// own side, and a host package's dependencies are those it has in
+    /// `host`.
+    pub fn with_host(
+        config: &Config,
+        cfg: &CfgContext,
+        host: Option<&CfgContext>,
+        packages: &BuildPackages,
+    ) -> Result<Self, CmodError> {
         let mut plan = FeaturePlan::default();
         let mut manifests: HashMap<PlanKey, (Manifest, PathBuf)> = HashMap::new();
-        let mut todo: Vec<PlanKey> = Vec::new();
+        let mut todo: Vec<(Side, PlanKey)> = Vec::new();
+        let contexts = Contexts { target: cfg, host };
 
         let root_active = cfg.features().cloned().unwrap_or_default();
         plan.request(
             &config.manifest,
             &config.root,
             &root_active,
-            cfg,
+            Side::Target,
+            &contexts,
             packages,
             &mut manifests,
             &mut todo,
@@ -366,7 +415,7 @@ impl FeaturePlan {
                 }
                 let key = PlanKey::Dir(dir);
                 plan.requests
-                    .entry(key.clone())
+                    .entry((Side::Target, key.clone()))
                     .or_default()
                     .merge(&FeatureRequest {
                         features: BTreeSet::new(),
@@ -375,22 +424,23 @@ impl FeaturePlan {
                 manifests
                     .entry(key.clone())
                     .or_insert((member.manifest, member.path));
-                todo.push(key);
+                todo.push((Side::Target, key));
             }
         }
 
-        while let Some(key) = todo.pop() {
+        while let Some((side, key)) = todo.pop() {
             let Some((manifest, dir)) = manifests.get(&key).cloned() else {
                 continue;
             };
-            let request = plan.requests.get(&key).cloned().unwrap_or_default();
+            let request = plan.requests.get(&(side, key)).cloned().unwrap_or_default();
             let requested: Vec<String> = request.features.into_iter().collect();
             let active = manifest.activated_features(&requested, request.default_features);
             plan.request(
                 &manifest,
                 &dir,
                 &active,
-                cfg,
+                side,
+                &contexts,
                 packages,
                 &mut manifests,
                 &mut todo,
@@ -399,10 +449,22 @@ impl FeaturePlan {
         Ok(plan)
     }
 
+    /// This plan, read for `side`: [`FeaturePlan::features_of`] of the
+    /// copy answers for that side's builds. A host package's
+    /// [`PackageCfg`] carries the host view, so its dependencies get their
+    /// host features from code that knows nothing of sides.
+    pub fn view(&self, side: Side) -> FeaturePlan {
+        FeaturePlan {
+            side,
+            ..self.clone()
+        }
+    }
+
     /// The active features of the package `name` in `dir` (whose manifest
-    /// is `manifest`), or `None` when the plan did not reach it. A git
-    /// package is found by its locked name or by the checkout the build's
-    /// walk found it in.
+    /// is `manifest`) on this plan's side (the target's, unless this is a
+    /// [`FeaturePlan::view`]), or `None` when the plan did not reach it
+    /// there. A git package is found by its locked name or by the checkout
+    /// the build's walk found it in.
     pub fn features_of(
         &self,
         dir: &Path,
@@ -410,34 +472,73 @@ impl FeaturePlan {
         manifest: &Manifest,
     ) -> Option<BTreeSet<String>> {
         let dir = canonical(dir);
+        let side = self.side;
         self.requests
-            .get(&PlanKey::Dir(dir.clone()))
-            .or_else(|| self.requests.get(self.checkouts.get(&dir)?))
-            .or_else(|| self.requests.get(&PlanKey::Locked(name.to_string())))
+            .get(&(side, PlanKey::Dir(dir.clone())))
+            .or_else(|| {
+                self.requests
+                    .get(&(side, self.checkouts.get(&dir)?.clone()))
+            })
+            .or_else(|| {
+                self.requests
+                    .get(&(side, PlanKey::Locked(name.to_string())))
+            })
             .map(|request| {
                 let requested: Vec<String> = request.features.iter().cloned().collect();
                 manifest.activated_features(&requested, request.default_features)
             })
     }
 
-    /// Record what `manifest` (the package in `dir`, with `active`
-    /// features) asks of each dependency it has in `cfg`, and queue every
-    /// dependency whose request that changed. A git dependency is found
-    /// where the build's walk found it, and only there.
+    /// Record what `manifest` (the package in `dir`, planned on `side`
+    /// with `active` features) asks of each dependency it has in that
+    /// side's context, and, when the host side is planned, of each of its
+    /// build-dependencies on the host side; queue every package whose
+    /// request that changed. A git dependency is found where the build's
+    /// walk found it, and only there.
     #[allow(clippy::too_many_arguments)]
     fn request(
         &mut self,
         manifest: &Manifest,
         dir: &Path,
         active: &BTreeSet<String>,
-        cfg: &CfgContext,
+        side: Side,
+        contexts: &Contexts<'_>,
         packages: &BuildPackages,
         manifests: &mut HashMap<PlanKey, (Manifest, PathBuf)>,
-        todo: &mut Vec<PlanKey>,
+        todo: &mut Vec<(Side, PlanKey)>,
     ) -> Result<(), CmodError> {
-        let deps = manifest.dependencies_for(cfg);
+        let cfg = match side {
+            Side::Target => contexts.target,
+            Side::Host => contexts.host.unwrap_or(contexts.target),
+        };
+        let mut tables = vec![(side, manifest.dependencies_for(cfg))];
+        if contexts.host.is_some() && !manifest.build_dependencies.is_empty() {
+            tables.push((Side::Host, manifest.build_dependencies.clone()));
+        }
+        for (dep_side, deps) in &tables {
+            self.request_table(
+                manifest, dir, active, *dep_side, deps, packages, manifests, todo,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// [`FeaturePlan::request`] for one of `manifest`'s tables, `deps`,
+    /// whose packages are planned on `side`.
+    #[allow(clippy::too_many_arguments)]
+    fn request_table(
+        &mut self,
+        manifest: &Manifest,
+        dir: &Path,
+        active: &BTreeSet<String>,
+        side: Side,
+        deps: &BTreeMap<String, Dependency>,
+        packages: &BuildPackages,
+        manifests: &mut HashMap<PlanKey, (Manifest, PathBuf)>,
+        todo: &mut Vec<(Side, PlanKey)>,
+    ) -> Result<(), CmodError> {
         let mut requests: BTreeMap<&str, FeatureRequest> = BTreeMap::new();
-        for (name, dep) in &deps {
+        for (name, dep) in deps {
             let request = requests.entry(name.as_str()).or_default();
             match dep {
                 Dependency::Detailed(d) => {
@@ -479,7 +580,7 @@ impl FeaturePlan {
                 }
                 manifests.insert(key.clone(), (dep_manifest, dep_dir));
             }
-            let changed = match self.requests.entry(key.clone()) {
+            let changed = match self.requests.entry((side, key.clone())) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(request);
                     true
@@ -489,11 +590,18 @@ impl FeaturePlan {
                 }
             };
             if changed {
-                todo.push(key);
+                todo.push((side, key));
             }
         }
         Ok(())
     }
+}
+
+/// The contexts a [`FeaturePlan`] evaluates `[target.*.dependencies]`
+/// blocks in: the build's, and the host's when the host side is planned.
+struct Contexts<'a> {
+    target: &'a CfgContext,
+    host: Option<&'a CfgContext>,
 }
 
 /// `path` with symlinks and `..` resolved, or as given when it does not
@@ -883,7 +991,7 @@ fn not_fetched_offline(pkg: &LockedPackage) -> CmodError {
 
 /// The manifests a build of `config` starts from, with their directories:
 /// the package, or for a workspace the root and every member.
-fn build_roots(config: &Config) -> Result<Vec<(Manifest, PathBuf)>, CmodError> {
+pub(crate) fn build_roots(config: &Config) -> Result<Vec<(Manifest, PathBuf)>, CmodError> {
     let mut roots = vec![(config.manifest.clone(), config.root.clone())];
     if config.manifest.is_workspace() {
         let ws = cmod_workspace::WorkspaceManager::load(&config.root)?;
@@ -1238,25 +1346,23 @@ impl BuildPackages {
         })
     }
 
-    /// Fail, naming the package and the step, when a package the build
-    /// uses has a `[[generate]]` step that runs a tool (ADR 0006): this
-    /// version parses and locks them, and does not run them yet. Packages
-    /// are checked in name order, so the error does not depend on the walk.
-    pub fn reject_tool_steps(&self) -> Result<(), CmodError> {
-        let mut manifests: Vec<&Manifest> = self.walk.manifests.values().collect();
-        manifests.sort_by(|a, b| a.package.name.cmp(&b.package.name));
-        manifests.into_iter().try_for_each(reject_tool_steps)
+    /// Whether any manifest the walk read, or any package of `lockfile`,
+    /// has build-dependencies (ADR 0006): without one, nothing in the
+    /// build runs code at build time.
+    pub(crate) fn has_build_dependencies(&self, lockfile: Option<&Lockfile>) -> bool {
+        !self.walk.tools.is_empty()
+            || lockfile.is_some_and(|l| l.packages.iter().any(|p| !p.build_deps.is_empty()))
     }
 
     /// The directory the walk found for the locked package `name`, if it
     /// asked for one and got one.
-    fn checkout_of(&self, name: &str) -> Option<&Path> {
+    pub(crate) fn checkout_of(&self, name: &str) -> Option<&Path> {
         self.checkouts.get(name)?.as_deref()
     }
 
     /// The manifest in `dir`, as the walk read it, or read now when the
     /// walk did not (a path dependency); `None` when there is none.
-    fn manifest(&self, dir: &Path) -> Result<Option<Manifest>, CmodError> {
+    pub(crate) fn manifest(&self, dir: &Path) -> Result<Option<Manifest>, CmodError> {
         if let Some(manifest) = self.walk.manifests.get(&canonical(dir)) {
             return Ok(Some(manifest.clone()));
         }
@@ -1266,22 +1372,6 @@ impl BuildPackages {
         } else {
             Ok(None)
         }
-    }
-}
-
-/// The error for the first `[[generate]]` step of `manifest` that runs a
-/// tool, if it has one: this version parses and locks them (ADR 0006), and
-/// does not run them yet.
-pub fn reject_tool_steps(manifest: &Manifest) -> Result<(), CmodError> {
-    match manifest.tool_steps().next() {
-        None => Ok(()),
-        Some((index, step)) => Err(CmodError::Other(format!(
-            "{}: {} runs the tool `{}`: [[generate]] steps with `tool` are not supported by \
-             this version yet (ADR 0006); they are parsed and locked, but not run",
-            manifest.package.name,
-            step.label(index),
-            step.tool
-        ))),
     }
 }
 
@@ -1336,19 +1426,17 @@ pub fn generated_include(dir: &Path, manifest: &Manifest, profile: Profile) -> O
         .then(|| cmod_core::manifest::generated_include_dir(dir, profile))
 }
 
-/// The include directories the package in `dir` offers its consumers: its
-/// generated include directory first (see [`generated_include`]), then
-/// [`detect_include_dirs`]. The generated one is listed whether or not it
-/// exists yet, so a consumer's flags do not change once it does.
-pub fn exported_include_dirs(
-    dir: &Path,
-    manifest: &Manifest,
-    build: &Build,
-    profile: Profile,
-) -> Vec<PathBuf> {
-    generated_include(dir, manifest, profile)
+/// The include directories the package of `config` offers its consumers,
+/// `build` being its `[build]` folded for the build: its generated include
+/// directory first ([`Config::generated_include_dir`], when it has
+/// `[[generate]]` entries), then [`detect_include_dirs`]. The generated one
+/// is listed whether or not it exists yet, so a consumer's flags do not
+/// change once it does.
+pub fn exported_include_dirs(config: &Config, build: &Build) -> Vec<PathBuf> {
+    (!config.manifest.generate.is_empty())
+        .then(|| config.generated_include_dir())
         .into_iter()
-        .chain(detect_include_dirs(dir, build))
+        .chain(detect_include_dirs(&config.root, build))
         .collect()
 }
 
@@ -1426,12 +1514,9 @@ pub fn collect_path_dep_artifacts(
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
         // Include directories, generated headers' first
-        result.include_dirs.extend(exported_include_dirs(
-            &dep_path,
-            &dep_config.manifest,
-            &dep_build,
-            config.profile,
-        ));
+        result
+            .include_dirs
+            .extend(exported_include_dirs(&dep_config, &dep_build));
         if !dep_config.manifest.generate.is_empty() {
             result.generators.push(DepGenerator {
                 root: dep_path.clone(),
@@ -1504,12 +1589,9 @@ pub fn collect_dep_artifacts(
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
         // Collect include directories, generated headers' first
-        result.include_dirs.extend(exported_include_dirs(
-            &dep_dir,
-            &dep_config.manifest,
-            &dep_build,
-            config.profile,
-        ));
+        result
+            .include_dirs
+            .extend(exported_include_dirs(&dep_config, &dep_build));
         if !dep_config.manifest.generate.is_empty() {
             result.generators.push(DepGenerator {
                 root: dep_dir.clone(),
@@ -1870,11 +1952,17 @@ mod tests {
     /// The root package in the default context, with an empty feature plan
     /// (dependencies get what the root's declarations ask for).
     fn default_pkg(config: &Config) -> PackageCfg {
+        let cfg = config.manifest.default_cfg_context();
+        let packages: Arc<BuildPackages> = Default::default();
         PackageCfg {
-            cfg: config.manifest.default_cfg_context(),
+            host: Arc::new(
+                super::super::host::HostBuilds::new(config, &cfg, packages.clone(), None).unwrap(),
+            ),
+            cfg,
             build: config.default_build().unwrap(),
-            packages: Default::default(),
+            packages,
             features: Default::default(),
+            relink: None,
         }
     }
 
@@ -2176,10 +2264,11 @@ mod tests {
         assert!(inactive.is_empty(), "{:?}", inactive);
     }
 
-    /// ADR 0006: until tool steps run, a build whose graph has one fails
-    /// before anything is built, naming the package and the step.
+    /// ADR 0006: a local package's tool steps run, so a graph with one is
+    /// no longer refused up front (a fetched one is, by origin: see
+    /// `host::tests`); neither is a [build-dependencies] table without one.
     #[test]
-    fn tool_steps_are_refused_up_front() {
+    fn local_tool_steps_are_not_refused_up_front() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("calc");
         manifest(
@@ -2191,20 +2280,15 @@ mod tests {
         );
         let config = Config::load(&dir).unwrap();
         let cfg = CfgContext::platform(LINUX);
-        let err = PackageCfg::root(
+        let root = PackageCfg::root(
             &config,
             cfg.clone(),
             None,
             |_| Ok(None),
             &Shell::new(cmod_core::shell::Verbosity::Quiet),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("p: [[generate]] step 2 (`calc/ops.inc`) runs the tool `mkinc`")
-                && err.contains("not supported by this version yet (ADR 0006)"),
-            "{err}"
-        );
+        .unwrap();
+        assert_eq!(root.host.first_with_steps().unwrap().name, "p");
 
         // A [build-dependencies] table without a tool step builds as before.
         manifest(
@@ -2555,5 +2639,82 @@ mod tests {
         let w = deps.join("github.com_acme_w");
         let w_manifest = Manifest::load(&w.join("cmod.toml")).unwrap();
         assert_eq!(plan.features_of(&w, "github.com/acme/w", &w_manifest), None);
+    }
+
+    fn features(plan: &FeaturePlan, dir: &Path) -> Option<Vec<String>> {
+        let manifest = Manifest::load(&dir.join("cmod.toml")).unwrap();
+        plan.features_of(dir, "", &manifest)
+            .map(|f| f.into_iter().collect())
+    }
+
+    /// ADR 0006: `app` links `shared` with `big`, and its tool `gen` uses
+    /// `shared` with `small` (and, on a macOS host only, `mac`, through a
+    /// target block): one package, planned once per side, each side with
+    /// what that side asks for. Without the host's context there is no
+    /// host side.
+    #[test]
+    fn feature_plan_keeps_host_and_target_features_apart() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write_manifest(
+            &t.join("app"),
+            "app",
+            "[dependencies]\nshared = { path = \"../shared\", features = [\"big\"] }\n\n\
+             [build-dependencies]\ngen = { path = \"../gen\", features = [\"fast\"] }\n",
+        );
+        write_manifest(
+            &t.join("gen"),
+            "gen",
+            "[build]\ntype = \"binary\"\n\n[features]\nfast = [\"shared/small\"]\n\n\
+             [dependencies]\nshared = { path = \"../shared\", default_features = false }\n\n\
+             [target.'cfg(target_os = \"macos\")'.dependencies]\n\
+             mac = { path = \"../mac\" }\n",
+        );
+        write_manifest(
+            &t.join("shared"),
+            "shared",
+            "[features]\ndefault = [\"std\"]\nstd = []\nbig = []\nsmall = []\n",
+        );
+        write_manifest(
+            &t.join("mac"),
+            "mac",
+            "[features]\ndefault = [\"m\"]\nm = []\n",
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        let cfg = CfgContext::platform(LINUX);
+        let packages = BuildPackages::on_disk(&config, &cfg, None).unwrap();
+
+        let target_only = FeaturePlan::new(&config, &cfg, &packages).unwrap();
+        assert_eq!(
+            features(&target_only, &t.join("shared")).unwrap(),
+            ["big", "default", "std"]
+        );
+        assert_eq!(
+            features(&target_only.view(Side::Host), &t.join("gen")),
+            None
+        );
+
+        let host = CfgContext::platform("arm64-apple-darwin27.2.0");
+        let plan = FeaturePlan::with_host(&config, &cfg, Some(&host), &packages).unwrap();
+        // The target side is what it was without the host's.
+        assert_eq!(
+            features(&plan, &t.join("shared")).unwrap(),
+            ["big", "default", "std"]
+        );
+        assert_eq!(features(&plan, &t.join("gen")), None);
+        assert_eq!(features(&plan, &t.join("mac")), None);
+        // The host side: the tool with what `app` asks of it, and its
+        // dependencies with what the tool asks, in the host's context.
+        let host_view = plan.view(Side::Host);
+        assert_eq!(features(&host_view, &t.join("gen")).unwrap(), ["fast"]);
+        assert_eq!(features(&host_view, &t.join("shared")).unwrap(), ["small"]);
+        assert_eq!(
+            features(&host_view, &t.join("mac")).unwrap(),
+            ["default", "m"]
+        );
+        // A Linux host has no `mac`.
+        let linux = CfgContext::platform("x86_64-pc-linux-gnu");
+        let plan = FeaturePlan::with_host(&config, &cfg, Some(&linux), &packages).unwrap();
+        assert_eq!(features(&plan.view(Side::Host), &t.join("mac")), None);
     }
 }
