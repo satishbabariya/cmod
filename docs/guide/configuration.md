@@ -674,5 +674,11 @@ depfile = true
 **Not run yet.** This version checks and locks generator steps, but cannot
 run them: `cmod build`, `test`, `run`, `plan`, `compile-commands` and
 `build --dry-run` fail before building anything, naming the package and
-the step, and `cmod emit-cmake` fails too. A package with
-`[build-dependencies]` and no generator step builds as before.
+the step, and `cmod emit-cmake` fails too. A local package (the root, a
+workspace member, or a path dependency reached only through them) with
+`[build-dependencies]` and no generator step builds as before. A fetched
+package (reached through a git or vendored package, even by `path`) that
+declares `[build-dependencies]`, is a tool, or is something a tool needs
+stops the build before anything is built: its code would run on your
+machine during the build, which will need your consent in the root
+manifest (`[security] build_tools`) in a later version.

@@ -668,8 +668,15 @@ entries, counted from 1, and its first output, with the offending value:
 `cmod build`, `test`, `run`, `plan`, `compile-commands`, `explain` and
 `build --dry-run` fail before building anything when a package of the
 build has one, naming the package and the step; `cmod emit-cmake` fails
-the same way. A package with `[build-dependencies]` and no tool step
-builds as before.
+the same way. A local package (the root, a workspace member, or a path
+dependency reached only through them) with `[build-dependencies]` and no
+tool step builds as before. A fetched package, one reached through a git
+or vendored package whatever its own declaration, that declares
+`[build-dependencies]`, is one, or is in a tool's host closure stops the
+build before anything is built: running its code at build time will need
+the root's consent (`[security] build_tools`), which a later version adds.
+The error lists each such package with its repository, commit and why it
+runs at build time.
 
 ## Validation Rules
 
