@@ -101,6 +101,148 @@ pub fn package_build(
     manifest.effective_build(cfg)
 }
 
+/// The assembly files a build of the package in `root` (whose manifest is
+/// `manifest`) assembles with `compiler`, `build` being its `[build]`
+/// folded for the build (ADR 0005). Fails, naming the package, the
+/// manifest and each pattern or file, when:
+///
+/// - an `assembly` pattern, in `[build]` or in any `[target.*.build]`
+///   block whether or not it matches this build, matches no file under the
+///   source directories of every context, so a typo in another platform's
+///   pattern fails here too;
+/// - such a pattern matches a file that is not `.S`, `.s` or `.asm`;
+/// - this build would assemble a `.asm` file with Clang or GCC, or a `.S`
+///   or `.s` file with MSVC.
+pub fn package_assembly(
+    root: &Path,
+    manifest: &Manifest,
+    build: &Build,
+    compiler: &cmod_core::types::Compiler,
+) -> Result<Vec<PathBuf>, CmodError> {
+    let patterns = manifest.assembly_patterns();
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shown = |path: &Path| {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let dirs = manifest.all_contexts_build().source_dirs(root);
+    let mut errors = Vec::new();
+    for (place, pattern) in &patterns {
+        let matched = match runner::files_matching_assembly_pattern(&dirs, pattern) {
+            Ok(matched) => matched,
+            Err(e) => {
+                errors.push(format!("`{}` in {}: {}", pattern, place, e));
+                continue;
+            }
+        };
+        if matched.is_empty() {
+            errors.push(format!(
+                "assembly pattern `{}` in {} matches no file under {}",
+                pattern,
+                place,
+                dirs.iter().map(|d| shown(d)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        for file in matched.iter().filter(|f| !runner::is_assembly_source(f)) {
+            errors.push(format!(
+                "assembly pattern `{}` in {} matches {}, which is not an assembly source \
+                 (.S, .s or .asm)",
+                pattern,
+                place,
+                shown(file)
+            ));
+        }
+    }
+    let files = if errors.is_empty() {
+        runner::discover_assembly(root, build)?
+    } else {
+        Vec::new()
+    };
+    let msvc = *compiler == cmod_core::types::Compiler::Msvc;
+    for file in &files {
+        let masm = file.extension().and_then(|e| e.to_str()) == Some("asm");
+        if masm != msvc {
+            errors.push(format!(
+                "{} cannot be assembled with compiler = \"{}\": {} (list `.asm` files in a \
+                 [target.'cfg(compiler = \"msvc\")'.build] block and `.S` files in a \
+                 [target.'cfg(not(compiler = \"msvc\"))'.build] block)",
+                shown(file),
+                compiler,
+                if masm {
+                    "`.asm` files are MASM, which only MSVC's ml64 assembles"
+                } else {
+                    "MSVC assembles only `.asm` (MASM) files"
+                }
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(files)
+    } else {
+        Err(CmodError::InvalidManifest {
+            reason: format!(
+                "{}: package `{}`: {}",
+                root.join("cmod.toml").display(),
+                manifest.package.name,
+                errors.join("; ")
+            ),
+        })
+    }
+}
+
+/// Check, before anything is built, that `backend` can assemble each of
+/// `assembly`, the files [`package_assembly`] listed for the package in
+/// `root`: under MSVC, that `ml64.exe` is next to `cl.exe` (ADR 0005). The
+/// error names the package, its manifest, the file and the reason.
+pub fn check_assembler(
+    root: &Path,
+    manifest: &Manifest,
+    backend: &dyn cmod_build::compiler::CompilerBackend,
+    assembly: &[PathBuf],
+) -> Result<(), CmodError> {
+    for file in assembly {
+        let unit = cmod_build::compiler::CompileUnit {
+            source: file,
+            kind: cmod_build::compiler::UnitKind::Assembly,
+            obj: Path::new("assembly.o"),
+            bmis: &[],
+        };
+        if let Err(e) = backend.unit_commands(&unit) {
+            let reason = match e {
+                CmodError::BuildFailed { reason } => reason,
+                other => other.to_string(),
+            };
+            return Err(CmodError::BuildFailed {
+                reason: format!(
+                    "{}: package `{}`: {}",
+                    root.join("cmod.toml").display(),
+                    manifest.package.name,
+                    reason
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The `.S`, `.s` and `.asm` files under the source directories of every
+/// context of the package in `root` that no `assembly` pattern names, in
+/// `[build]` or in any `[target.*.build]` block: cmod ignores them (ADR
+/// 0005), and `cmod build --verbose` and `cmod check` say so. A file listed
+/// only for another platform is not among them.
+pub fn unlisted_assembly(root: &Path, manifest: &Manifest) -> Result<Vec<PathBuf>, CmodError> {
+    let patterns: Vec<String> = manifest
+        .assembly_patterns()
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    runner::unmatched_assembly(&manifest.all_contexts_build().source_dirs(root), &patterns)
+}
+
 /// The context a dependency's `[target.*]` blocks are evaluated in: the
 /// consuming build's triple, profile and compiler (`cfg`), with the
 /// dependency's own active features from the build's `plan`. The
@@ -1242,6 +1384,136 @@ pub fn collect_dep_artifacts(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    // --- assembly (ADR 0005) ---
+
+    /// A package `asmpkg` whose `src/` holds `files` (paths relative to it),
+    /// with `tables` after `[package]`.
+    fn asm_package(files: &[&str], tables: &str) -> (TempDir, Manifest) {
+        let tmp = TempDir::new().unwrap();
+        for file in files {
+            let path = tmp.path().join("src").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+        }
+        let text = format!("[package]\nname = \"asmpkg\"\nversion = \"0.1.0\"\n\n{tables}");
+        std::fs::write(tmp.path().join("cmod.toml"), &text).unwrap();
+        (tmp, Manifest::from_str(&text).unwrap())
+    }
+
+    fn assemble(
+        tmp: &TempDir,
+        manifest: &Manifest,
+        triple: &str,
+        compiler: cmod_core::types::Compiler,
+    ) -> Result<Vec<String>, String> {
+        let ctx = CfgContext::new(
+            triple,
+            Profile::Debug,
+            compiler.clone(),
+            Vec::<String>::new(),
+        );
+        let build = manifest.effective_build(&ctx).unwrap();
+        package_assembly(tmp.path(), manifest, &build, &compiler)
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|f| {
+                        f.strip_prefix(tmp.path())
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Patterns match relative paths and file names, `exclude` removes,
+    /// and only the listed files are assembled.
+    #[test]
+    fn test_package_assembly_lists_what_patterns_name() {
+        use cmod_core::types::Compiler::Clang;
+        let (tmp, manifest) = asm_package(
+            &["a.S", "x86/b.S", "x86/skip.S", "stray.s", "main.c"],
+            "[build]\nassembly = [\"a.S\", \"x86/*.S\"]\nexclude = [\"skip.S\"]\n",
+        );
+        assert_eq!(
+            assemble(&tmp, &manifest, LINUX, Clang).unwrap(),
+            ["src/a.S", "src/x86/b.S"]
+        );
+        // `stray.s` is listed by no pattern: named as unlisted, not built.
+        let unlisted: Vec<String> = unlisted_assembly(tmp.path(), &manifest)
+            .unwrap()
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(unlisted, ["stray.s"]);
+    }
+
+    /// Acceptance 9: each error names the package, the manifest and the
+    /// pattern or file.
+    #[test]
+    fn test_package_assembly_errors() {
+        use cmod_core::types::Compiler::{Clang, Msvc};
+        // A pattern in a block that does not apply still has to match.
+        let (tmp, manifest) = asm_package(
+            &["f_unix.S"],
+            "[target.'cfg(unix)'.build]\nassembly = [\"f_unix.S\"]\n\n\
+             [target.'cfg(windows)'.build]\nassembly = [\"f_windwos.asm\"]\n",
+        );
+        let err = assemble(&tmp, &manifest, LINUX, Clang).unwrap_err();
+        for part in [
+            "package `asmpkg`",
+            "cmod.toml",
+            "`f_windwos.asm`",
+            "[target.'cfg(windows)'.build]",
+            "matches no file",
+        ] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+
+        // A listed file that is not assembly.
+        let (tmp, manifest) = asm_package(&["f.c"], "[build]\nassembly = [\"f.*\"]\n");
+        let err = assemble(&tmp, &manifest, LINUX, Clang).unwrap_err();
+        assert!(
+            err.contains("asmpkg") && err.contains("src/f.c") && err.contains("not an assembly"),
+            "{err}"
+        );
+
+        // MASM under Clang, and `.S` under MSVC, with the predicates to use.
+        let (tmp, manifest) = asm_package(
+            &["f.asm", "g.S"],
+            "[build]\nassembly = [\"f.asm\", \"g.S\"]\n",
+        );
+        let err = assemble(&tmp, &manifest, LINUX, Clang).unwrap_err();
+        assert!(err.contains("asmpkg") && err.contains("src/f.asm"), "{err}");
+        assert!(!err.contains("src/g.S"), "{err}");
+        assert!(err.contains("cfg(compiler = \"msvc\")"), "{err}");
+        let err = assemble(&tmp, &manifest, "x86_64-pc-windows-msvc", Msvc).unwrap_err();
+        assert!(
+            err.contains("src/g.S") && !err.contains("src/f.asm"),
+            "{err}"
+        );
+        assert!(err.contains("cfg(not(compiler = \"msvc\"))"), "{err}");
+    }
+
+    /// A file only a non-matching block lists is neither built nor named as
+    /// unlisted.
+    #[test]
+    fn test_assembly_listed_for_another_platform_is_not_unlisted() {
+        use cmod_core::types::Compiler::Clang;
+        let (tmp, manifest) = asm_package(
+            &["f_unix.S", "f_win.asm"],
+            "[target.'cfg(unix)'.build]\nassembly = [\"f_unix.S\"]\n\n\
+             [target.'cfg(windows)'.build]\nassembly = [\"f_win.asm\"]\n",
+        );
+        assert_eq!(
+            assemble(&tmp, &manifest, LINUX, Clang).unwrap(),
+            ["src/f_unix.S"]
+        );
+        assert!(unlisted_assembly(tmp.path(), &manifest).unwrap().is_empty());
+    }
 
     fn git_package(commit: &str) -> LockedPackage {
         serde_json::from_value(serde_json::json!({

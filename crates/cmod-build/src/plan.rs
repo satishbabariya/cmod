@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use cmod_core::error::CmodError;
 use cmod_core::types::{BuildType, NodeKind, Profile};
 
-use crate::compiler::CompilerBackend;
+use crate::compiler::{AsmLanguage, CompileUnit, CompilerBackend, UnitCommand, UnitKind};
 use crate::graph::ModuleGraph;
 
 /// A single step in the build plan.
@@ -28,6 +28,40 @@ pub struct BuildNode {
     /// git, path and workspace dependencies). Their BMIs are inputs too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_imports: Vec<String>,
+    /// The language of an assembly unit (ADR 0005), `"asm"` or `"masm"`:
+    /// an object node that is never cached and is assembled on every
+    /// build. `None` (and left out of `cmod plan`'s JSON) for C and C++.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<AsmLanguage>,
+}
+
+impl BuildNode {
+    /// Whether this node assembles an assembly source (ADR 0005).
+    pub fn is_assembly(&self) -> bool {
+        self.language.is_some()
+    }
+
+    /// What the backend compiles for this node, with no BMIs, or `None` for
+    /// a link node. Interface nodes output `[BMI, object]`, the others
+    /// `[object]`.
+    pub fn compile_unit(&self) -> Option<CompileUnit<'_>> {
+        let source = self.source.as_deref()?;
+        let obj = self.outputs.last()?;
+        let kind = match self.kind {
+            NodeKind::Interface => UnitKind::Interface {
+                bmi: self.outputs.first()?,
+            },
+            NodeKind::Implementation | NodeKind::Object if self.is_assembly() => UnitKind::Assembly,
+            NodeKind::Implementation | NodeKind::Object => UnitKind::Implementation,
+            NodeKind::Link => return None,
+        };
+        Some(CompileUnit {
+            source,
+            kind,
+            obj,
+            bmis: &[],
+        })
+    }
 }
 
 /// A complete build plan — an ordered sequence of build nodes.
@@ -58,6 +92,34 @@ impl BuildPlan {
         build_type: BuildType,
         package_name: Option<&str>,
         bmi_ext: &str,
+    ) -> Result<Self, CmodError> {
+        Self::from_graph_with_assembly(
+            graph,
+            build_dir,
+            target,
+            profile,
+            build_type,
+            package_name,
+            bmi_ext,
+            &[],
+        )
+    }
+
+    /// [`BuildPlan::from_graph`], plus an object node for each of the
+    /// package's assembly sources (ADR 0005), after the graph's nodes and
+    /// before the link. Assembly is not part of the module graph: it is
+    /// never classified or scanned, has no imports, and its file stems never
+    /// become module names. A package with only assembly still links.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_graph_with_assembly(
+        graph: &ModuleGraph,
+        build_dir: &Path,
+        target: &str,
+        profile: Profile,
+        build_type: BuildType,
+        package_name: Option<&str>,
+        bmi_ext: &str,
+        assembly: &[PathBuf],
     ) -> Result<Self, CmodError> {
         let order = graph.topological_order()?;
         let mut nodes = Vec::new();
@@ -100,6 +162,7 @@ impl BuildPlan {
                             .get(node_id)
                             .cloned()
                             .unwrap_or_default(),
+                        language: None,
                     };
 
                     pcm_paths.insert(module_name.clone(), pcm_path);
@@ -139,6 +202,7 @@ impl BuildPlan {
                             .get(node_id)
                             .cloned()
                             .unwrap_or_default(),
+                        language: None,
                     };
 
                     obj_paths.push(obj_path);
@@ -168,12 +232,37 @@ impl BuildPlan {
                             .get(node_id)
                             .cloned()
                             .unwrap_or_default(),
+                        language: None,
                     };
 
                     obj_paths.push(obj_path);
                     nodes.push(node);
                 }
             }
+        }
+
+        for source in assembly {
+            let Some(language) = AsmLanguage::of(source) else {
+                return Err(CmodError::BuildFailed {
+                    reason: format!(
+                        "{} is not an assembly source (.S, .s or .asm)",
+                        source.display()
+                    ),
+                });
+            };
+            let sanitized_source = sanitize_name(&source.display().to_string());
+            let obj_path = obj_dir.join(format!("{}.o", sanitized_source));
+            nodes.push(BuildNode {
+                id: format!("asm:{}", sanitized_source),
+                kind: NodeKind::Object,
+                module_name: None,
+                source: Some(source.clone()),
+                dependencies: Vec::new(),
+                outputs: vec![obj_path.clone()],
+                external_imports: Vec::new(),
+                language: Some(language),
+            });
+            obj_paths.push(obj_path);
         }
 
         // Add the link node only when there are objects to link.
@@ -206,6 +295,7 @@ impl BuildPlan {
                 dependencies: link_deps,
                 outputs: vec![link_output],
                 external_imports: Vec::new(),
+                language: None,
             });
         }
 
@@ -324,60 +414,84 @@ impl BuildPlan {
         names
     }
 
+    /// The BMIs `node` is compiled against, sorted by module name: those of
+    /// the interfaces of this plan it depends on, directly or through one
+    /// (importing a module that re-exports another, `export import :part;`,
+    /// needs that one's BMI too), and every BMI in `external`, those of the
+    /// dependencies, which are built before this plan runs. An external BMI
+    /// replaces one of this plan's of the same name. An assembly unit gets
+    /// none.
+    ///
+    /// The build and [`BuildPlan::compile_commands`] both take a unit's BMIs
+    /// from here, so the database lists the command the build runs
+    /// (ADR 0005, section 5). The set does not depend on which BMIs happen
+    /// to be on disk when the unit compiles.
+    pub fn unit_bmis(
+        &self,
+        node: &BuildNode,
+        external: &HashMap<String, PathBuf>,
+    ) -> Vec<(String, PathBuf)> {
+        if node.is_assembly() {
+            return Vec::new();
+        }
+        let pcm_paths = self.pcm_paths();
+        let mut bmis: BTreeMap<String, PathBuf> = self
+            .interface_closure(node)
+            .into_iter()
+            .filter_map(|name| {
+                let path = pcm_paths.get(&name)?.clone();
+                Some((name, path))
+            })
+            .collect();
+        bmis.extend(
+            external
+                .iter()
+                .map(|(name, path)| (name.clone(), path.clone())),
+        );
+        bmis.into_iter().collect()
+    }
+
     /// Generate a compile_commands.json-compatible list from this build plan.
     ///
-    /// Each entry corresponds to a compilation step (interface, implementation,
-    /// or object node) and includes the full clang++ invocation arguments.
+    /// Each entry corresponds to a compilation step (interface,
+    /// implementation, object or assembly node). Its arguments are the
+    /// command the build runs for that unit, from the backend's
+    /// [`CompilerBackend::unit_commands`] (ADR 0005): for a module
+    /// interface under Clang, the first of its two commands, the one that
+    /// reads the source. `external` holds the dependencies' BMIs, as the
+    /// build's runner is given them; each unit gets the BMIs of
+    /// [`BuildPlan::unit_bmis`], as in the build. Fails when the backend
+    /// cannot build a unit (assembly for another compiler, MSVC without
+    /// ml64).
     pub fn compile_commands(
         &self,
         backend: &dyn CompilerBackend,
         project_root: &Path,
-    ) -> Vec<CompileCommand> {
-        let pcm_paths = self.pcm_paths();
+        external: &HashMap<String, PathBuf>,
+    ) -> Result<Vec<CompileCommand>, CmodError> {
         let mut commands = Vec::new();
 
         for node in &self.nodes {
-            let source = match node.source.as_ref() {
-                Some(s) => s,
-                None => continue, // skip link nodes
+            let Some(source) = node.source.as_ref() else {
+                continue; // link nodes
             };
-
-            if node.kind == NodeKind::Link {
+            let Some(unit) = node.compile_unit() else {
                 continue;
-            }
-
-            let mut arguments = vec![backend.compiler_path().display().to_string()];
-            arguments.extend(backend.common_flags());
-
-            // Add the BMIs of every interface the node depends on, directly
-            // or through one: importing a module that re-exports another
-            // (`export import :part;`) needs that one's BMI too.
-            for name in self.interface_closure(node) {
-                if let Some(pcm_path) = pcm_paths.get(&name) {
-                    arguments.push(format!("-fmodule-file={}={}", name, pcm_path.display()));
-                }
-            }
-
-            match node.kind {
-                NodeKind::Interface => {
-                    // For compile_commands, represent the PCM→object step
-                    arguments.push("--precompile".to_string());
-                    arguments.push("-o".to_string());
-                    if let Some(pcm) = node.outputs.first() {
-                        arguments.push(pcm.display().to_string());
-                    }
-                    arguments.push(source.display().to_string());
-                }
-                NodeKind::Implementation | NodeKind::Object => {
-                    arguments.push("-c".to_string());
-                    arguments.push("-o".to_string());
-                    if let Some(obj) = node.outputs.first() {
-                        arguments.push(obj.display().to_string());
-                    }
-                    arguments.push(source.display().to_string());
-                }
-                NodeKind::Link => unreachable!(),
-            }
+            };
+            let owned = self.unit_bmis(node, external);
+            let bmis: Vec<(&str, &Path)> = owned
+                .iter()
+                .map(|(name, path)| (name.as_str(), path.as_path()))
+                .collect();
+            let unit = CompileUnit {
+                bmis: &bmis,
+                ..unit
+            };
+            let arguments = backend
+                .unit_commands(&unit)?
+                .first()
+                .map(UnitCommand::argv)
+                .unwrap_or_default();
 
             let output = node.outputs.first().cloned().unwrap_or_default();
 
@@ -389,7 +503,7 @@ impl BuildPlan {
             });
         }
 
-        commands
+        Ok(commands)
     }
 }
 
@@ -774,6 +888,130 @@ mod tests {
         assert!(plan.nodes[0].dependencies.is_empty());
     }
 
+    /// Assembly units (ADR 0005) are object nodes after the graph's, with no
+    /// dependencies or module name, linked like any object; `cmod plan`'s
+    /// JSON gives them a `language` and leaves it out for C and C++.
+    #[test]
+    fn test_build_plan_assembly_nodes() {
+        let mut graph = ModuleGraph::new();
+        graph.add_node(ModuleNode {
+            id: "main".to_string(),
+            name: "main".to_string(),
+            kind: ModuleUnitKind::LegacyUnit,
+            source: PathBuf::from("src/main.c"),
+            package: "test".to_string(),
+            imports: vec![],
+            partition_of: None,
+        });
+        let plan = BuildPlan::from_graph_with_assembly(
+            &graph,
+            &PathBuf::from("/tmp/build"),
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::Binary,
+            Some("test"),
+            "pcm",
+            &[PathBuf::from("src/f.S"), PathBuf::from("src/g.asm")],
+        )
+        .unwrap();
+        let ids: Vec<&str> = plan.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "object:main:src_main_c",
+                "asm:src_f_S",
+                "asm:src_g_asm",
+                "link"
+            ]
+        );
+        let asm = &plan.nodes[1];
+        assert_eq!(asm.kind, NodeKind::Object);
+        assert_eq!(asm.language, Some(AsmLanguage::Asm));
+        assert_eq!(plan.nodes[2].language, Some(AsmLanguage::Masm));
+        assert!(asm.module_name.is_none() && asm.dependencies.is_empty());
+        assert_eq!(
+            plan.object_paths(),
+            [
+                PathBuf::from("/tmp/build/obj/src_main_c.o"),
+                PathBuf::from("/tmp/build/obj/src_f_S.o"),
+                PathBuf::from("/tmp/build/obj/src_g_asm.o"),
+            ]
+        );
+        assert_eq!(plan.nodes[3].dependencies.len(), 3);
+
+        let json = serde_json::to_value(&plan.nodes).unwrap();
+        assert_eq!(json[1]["language"], "asm");
+        assert_eq!(json[2]["language"], "masm");
+        assert!(json[0].get("language").is_none(), "{}", json[0]);
+    }
+
+    /// A package with only assembly still links.
+    #[test]
+    fn test_build_plan_assembly_only_links() {
+        let plan = BuildPlan::from_graph_with_assembly(
+            &ModuleGraph::new(),
+            &PathBuf::from("/tmp/build"),
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::StaticLib,
+            Some("asm-only"),
+            "pcm",
+            &[PathBuf::from("src/f.s")],
+        )
+        .unwrap();
+        assert_eq!(plan.nodes.len(), 2);
+        assert_eq!(
+            plan.nodes[1].outputs,
+            [PathBuf::from("/tmp/build/libasm-only.a")]
+        );
+    }
+
+    /// `compile_commands.json` lists the command the build runs for every
+    /// unit (ADR 0005, section 5): `-std=c17 -x c` for a C unit, the
+    /// driver line for assembly.
+    #[test]
+    fn test_compile_commands_are_the_build_commands() {
+        let mut graph = ModuleGraph::new();
+        graph.add_node(ModuleNode {
+            id: "main".to_string(),
+            name: "main".to_string(),
+            kind: ModuleUnitKind::LegacyUnit,
+            source: PathBuf::from("src/main.c"),
+            package: "test".to_string(),
+            imports: vec![],
+            partition_of: None,
+        });
+        let plan = BuildPlan::from_graph_with_assembly(
+            &graph,
+            &PathBuf::from("build"),
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::Binary,
+            Some("test"),
+            "pcm",
+            &[PathBuf::from("src/f.s")],
+        )
+        .unwrap();
+        let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
+        let commands = plan
+            .compile_commands(&backend, Path::new("/p"), &HashMap::new())
+            .unwrap();
+        assert_eq!(commands.len(), 2);
+        for (command, node) in commands.iter().zip(&plan.nodes) {
+            let expected = backend
+                .unit_commands(&node.compile_unit().unwrap())
+                .unwrap();
+            assert_eq!(command.arguments, expected[0].argv());
+        }
+        assert!(commands[0]
+            .arguments
+            .windows(3)
+            .any(|w| w == ["-std=c17", "-x", "c"]));
+        assert!(commands[1]
+            .arguments
+            .contains(&"-Wno-unused-command-line-argument".to_string()));
+    }
+
     #[test]
     fn test_build_plan_legacy_unit_with_module_import() {
         let mut graph = ModuleGraph::new();
@@ -958,7 +1196,9 @@ mod tests {
         .unwrap();
 
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
-        let commands = plan.compile_commands(&backend, Path::new("/project"));
+        let commands = plan
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
+            .unwrap();
 
         // Should have 2 entries (interface + implementation), not the link node
         assert_eq!(commands.len(), 2);
@@ -1004,7 +1244,9 @@ mod tests {
         )
         .unwrap();
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
-        let commands = plan.compile_commands(&backend, Path::new("/project"));
+        let commands = plan
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
+            .unwrap();
         let app = commands.iter().find(|c| c.file == "src/app.cppm").unwrap();
         let module_files: Vec<&String> = app
             .arguments
@@ -1014,6 +1256,79 @@ mod tests {
         assert_eq!(module_files.len(), 2, "{:?}", app.arguments);
         assert!(module_files[0].starts_with("-fmodule-file=base="));
         assert!(module_files[1].starts_with("-fmodule-file=mid="));
+    }
+
+    /// A unit's BMIs are its interface closure and every dependency BMI,
+    /// sorted by name, and nothing else of the plan's: an interface that
+    /// imports nothing of the package gets none of its BMIs, whatever is
+    /// on disk. The database lists the same set.
+    #[test]
+    fn test_unit_bmis_are_the_closure_and_the_dependencies() {
+        let mut graph = ModuleGraph::new();
+        for (name, kind, imports) in [
+            ("m", ModuleUnitKind::InterfaceUnit, vec![]),
+            ("n", ModuleUnitKind::InterfaceUnit, vec![]),
+            (
+                "use_m",
+                ModuleUnitKind::LegacyUnit,
+                vec!["m".to_string(), "dep".to_string()],
+            ),
+        ] {
+            graph.add_node(ModuleNode {
+                id: name.to_string(),
+                name: name.to_string(),
+                kind,
+                source: PathBuf::from(format!("src/{}.cpp", name)),
+                package: "test".to_string(),
+                imports,
+                partition_of: None,
+            });
+        }
+        let plan = BuildPlan::from_graph(
+            &graph,
+            &PathBuf::from("/tmp/build"),
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::Binary,
+            None,
+            "pcm",
+        )
+        .unwrap();
+        let external = HashMap::from([
+            ("zdep".to_string(), PathBuf::from("/d/zdep.pcm")),
+            ("dep".to_string(), PathBuf::from("/d/dep.pcm")),
+        ]);
+        let names = |file: &str| -> Vec<String> {
+            let node = plan
+                .nodes
+                .iter()
+                .find(|n| n.source.as_deref() == Some(Path::new(file)))
+                .unwrap();
+            plan.unit_bmis(node, &external)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(names("src/n.cpp"), ["dep", "zdep"]);
+        assert_eq!(names("src/use_m.cpp"), ["dep", "m", "zdep"]);
+
+        let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
+        let commands = plan
+            .compile_commands(&backend, Path::new("/project"), &external)
+            .unwrap();
+        let n = commands.iter().find(|c| c.file == "src/n.cpp").unwrap();
+        let module_files: Vec<&String> = n
+            .arguments
+            .iter()
+            .filter(|a| a.starts_with("-fmodule-file="))
+            .collect();
+        assert_eq!(
+            module_files,
+            [
+                "-fmodule-file=dep=/d/dep.pcm",
+                "-fmodule-file=zdep=/d/zdep.pcm"
+            ]
+        );
     }
 
     #[test]
@@ -1041,7 +1356,9 @@ mod tests {
         .unwrap();
 
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
-        let commands = plan.compile_commands(&backend, Path::new("/project"));
+        let commands = plan
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
+            .unwrap();
 
         let json = serde_json::to_string_pretty(&commands).unwrap();
         let parsed: Vec<CompileCommand> = serde_json::from_str(&json).unwrap();
@@ -1077,7 +1394,9 @@ mod tests {
         assert_eq!(plan.nodes.len(), 2);
 
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
-        let commands = plan.compile_commands(&backend, Path::new("/project"));
+        let commands = plan
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
+            .unwrap();
 
         // Should only have 1 entry (the object node, not the link)
         assert_eq!(commands.len(), 1);
@@ -1152,7 +1471,9 @@ mod tests {
         .unwrap();
 
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
-        let commands = plan.compile_commands(&backend, Path::new("/project"));
+        let commands = plan
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
+            .unwrap();
 
         assert_eq!(commands.len(), 2);
         // The derived module command should have a -fmodule-file reference to base

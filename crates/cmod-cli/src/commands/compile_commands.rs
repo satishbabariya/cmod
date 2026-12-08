@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use cmod_build::compiler::{make_backend, BackendConfig};
+use cmod_build::compiler::make_backend;
 use cmod_build::generate::PackageOrigin;
 use cmod_build::plan::{BuildPlan, CompileCommand};
 use cmod_build::runner;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::shell::Shell;
-use cmod_core::types::Compiler;
 
 use cmod_workspace::WorkspaceManager;
 
@@ -91,7 +90,17 @@ fn package_commands(
     let src_dirs = root.build.source_dirs(&config.root);
     let sources = runner::discover_build_sources(&config.root, &root.build)?;
 
-    if sources.is_empty() {
+    // The build's own flags: the database must describe the commands
+    // `cmod build` runs, or clangd sees different headers and macros.
+    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, defines);
+    let assembly = super::common::package_assembly(
+        &config.root,
+        &config.manifest,
+        &root.build,
+        &compiler_kind,
+    )?;
+
+    if sources.is_empty() && assembly.is_empty() {
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
         shell.warn(format!("no source files found in {}", dirs.join(", ")));
         return Ok(None);
@@ -99,10 +108,6 @@ fn package_commands(
 
     let build_dir = config.build_dir();
     let build_type = root.build.build_type.unwrap_or_default();
-
-    // The build's own flags: the database must describe the commands
-    // `cmod build` runs, or clangd sees different headers and macros.
-    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, defines);
     let bmi_ext = make_backend(compiler_kind.clone(), &backend_cfg)?.bmi_extension();
 
     // Dependencies as the build sees them (without building them): path
@@ -114,19 +119,23 @@ fn package_commands(
         )?);
     }
     generate_dependency_headers(config, &dep_artifacts, shell)?;
-    add_module_files(&mut backend_cfg, &compiler_kind, &dep_artifacts.pcms);
+    // The dependencies' BMIs are not flags here: each unit gets them, with
+    // its own, where the build passes them (`BuildPlan::unit_bmis`).
     for inc_dir in &dep_artifacts.include_dirs {
         backend_cfg
             .extra_flags
             .push(format!("-I{}", inc_dir.display()));
     }
     let backend = make_backend(compiler_kind, &backend_cfg)?;
+    // As `cmod build` does: an assembly file this compiler cannot assemble
+    // is reported with the package and its manifest.
+    super::common::check_assembler(&config.root, &config.manifest, backend.as_ref(), &assembly)?;
 
     let scan = SourceScan::for_backend(backend.as_ref(), &build_dir, true);
     let graph = build_module_graph(&sources, &config.manifest.package.name, scan.as_ref())?;
     graph.validate()?;
 
-    let plan = BuildPlan::from_graph(
+    let plan = BuildPlan::from_graph_with_assembly(
         &graph,
         &build_dir,
         &target,
@@ -134,9 +143,14 @@ fn package_commands(
         build_type,
         Some(&config.manifest.package.name),
         backend.bmi_extension(),
+        &assembly,
     )?;
 
-    Ok(Some(plan.compile_commands(backend.as_ref(), &config.root)))
+    Ok(Some(plan.compile_commands(
+        backend.as_ref(),
+        &config.root,
+        &dep_artifacts.pcms,
+    )?))
 }
 
 /// Generate the headers of the dependencies in `deps` that have
@@ -216,14 +230,18 @@ fn workspace_commands(
         for dep in &mb.transitive_deps {
             pcms.extend(member_pcms.get(dep).cloned().unwrap_or_default());
         }
-        let mut backend_cfg = mb.backend_cfg;
-        add_module_files(&mut backend_cfg, &mb.compiler_kind, &pcms);
-        let backend = make_backend(mb.compiler_kind, &backend_cfg)?;
+        let backend = make_backend(mb.compiler_kind, &mb.backend_cfg)?;
+        super::common::check_assembler(
+            &member.path,
+            &member.manifest,
+            backend.as_ref(),
+            &mb.assembly,
+        )?;
 
         let scan = SourceScan::for_backend(backend.as_ref(), &mb.build_dir, true);
         let graph = build_module_graph(&mb.sources, &member.name, scan.as_ref())?;
         graph.validate()?;
-        let plan = BuildPlan::from_graph(
+        let plan = BuildPlan::from_graph_with_assembly(
             &graph,
             &mb.build_dir,
             &mb.target,
@@ -231,8 +249,9 @@ fn workspace_commands(
             mb.build_type,
             Some(&member.name),
             backend.bmi_extension(),
+            &mb.assembly,
         )?;
-        commands.extend(plan.compile_commands(backend.as_ref(), &config.root));
+        commands.extend(plan.compile_commands(backend.as_ref(), &config.root, &pcms)?);
 
         // Where the member's BMIs go, from its plan: a database written
         // before the first build must name them too.
@@ -240,23 +259,4 @@ fn workspace_commands(
         member_include_dirs.insert(member.name.clone(), mb.include_dirs);
     }
     Ok(commands)
-}
-
-/// Dependency BMIs as `-fmodule-file=` flags, sorted. That flag and the
-/// `.pcm` format are clang's; clangd cannot read a `.gcm` or `.ifc`.
-fn add_module_files(
-    backend_cfg: &mut BackendConfig,
-    compiler: &Compiler,
-    pcms: &HashMap<String, PathBuf>,
-) {
-    if *compiler != Compiler::Clang {
-        return;
-    }
-    let mut pcms: Vec<_> = pcms.iter().collect();
-    pcms.sort();
-    for (mod_name, pcm_path) in pcms {
-        backend_cfg
-            .extra_flags
-            .push(format!("-fmodule-file={}={}", mod_name, pcm_path.display()));
-    }
 }

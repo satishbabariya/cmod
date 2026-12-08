@@ -204,6 +204,10 @@ pub enum RebuildReason {
     /// The source last included a generated header that the build's
     /// generation step would rewrite (dry runs).
     GeneratedHeaderWillChange(PathBuf),
+    /// An assembly unit, which is assembled on every build: no tool cmod
+    /// drives lists every file an assembler reads (ADR 0005, section 3).
+    /// It never makes the link run by itself.
+    Reassembled,
 }
 
 impl std::fmt::Display for RebuildReason {
@@ -236,6 +240,7 @@ impl std::fmt::Display for RebuildReason {
                     path.display()
                 )
             }
+            RebuildReason::Reassembled => write!(f, "assembly is reassembled on every build"),
         }
     }
 }
@@ -449,7 +454,12 @@ impl BuildState {
                 .and_then(|f| f.to_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let hash = match hash_file(output) {
+            let hashed = if node.language == Some(crate::compiler::AsmLanguage::Masm) {
+                hash_coff_object(output)
+            } else {
+                hash_file(output)
+            };
+            let hash = match hashed {
                 Ok(h) => h,
                 Err(e) => {
                     // Log warning - hash failure means this node will rebuild next time
@@ -530,6 +540,22 @@ impl HeaderState {
     }
 }
 
+/// The content hash of the COFF object at `path` with its header's
+/// `TimeDateStamp` (bytes 4 to 8) taken as zero.
+///
+/// ml64, which assembles `.asm` units on every build (ADR 0005), has no
+/// `/Brepro`, and may write the time there. The link key reads objects by
+/// the hashes recorded here, so an object reassembled from the same source
+/// does not make the package re-archive or relink, nor its consumers
+/// relink, for the timestamp alone (ADR 0005, open question 1).
+pub fn hash_coff_object(path: &Path) -> Result<String, std::io::Error> {
+    let mut bytes = std::fs::read(path)?;
+    if bytes.len() >= 8 {
+        bytes[4..8].fill(0);
+    }
+    Ok(cmod_cache::key::hash_bytes(&bytes))
+}
+
 /// Get the mtime of a file as epoch milliseconds for sub-second granularity.
 pub fn file_mtime(path: &Path) -> Option<u64> {
     std::fs::metadata(path)
@@ -554,6 +580,7 @@ mod tests {
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
             outputs: vec![],
             external_imports: vec![],
+            language: None,
         }
     }
 
@@ -988,5 +1015,33 @@ mod tests {
             format!("{}", RebuildReason::HeaderChanged(PathBuf::from("a/b.h"))),
             format!("included header changed: {}", Path::new("a/b.h").display())
         );
+        assert_eq!(
+            RebuildReason::Reassembled.to_string(),
+            "assembly is reassembled on every build"
+        );
+    }
+
+    /// ml64 objects that differ only in the COFF header's TimeDateStamp
+    /// record the same output hash (ADR 0005, open question 1), so the link
+    /// key does not change; other objects are hashed as they are.
+    #[test]
+    fn test_masm_objects_are_hashed_without_their_timestamp() {
+        let tmp = TempDir::new().unwrap();
+        let obj = tmp.path().join("f_asm.o");
+        let mut node = make_node("asm:f", None, &[]);
+        node.outputs = vec![obj.clone()];
+        let mut record = |language, stamp: u8| {
+            let mut bytes = vec![0x64, 0x86, 1, 0, stamp, stamp, stamp, stamp, 9, 9];
+            bytes.extend_from_slice(b"text");
+            std::fs::write(&obj, &bytes).unwrap();
+            let mut state = BuildState::default();
+            node.language = Some(language);
+            state.record_node(&node, "f", &[], None);
+            state.nodes["asm:f"].output_hashes[0].1.clone()
+        };
+        let masm = crate::compiler::AsmLanguage::Masm;
+        let asm = crate::compiler::AsmLanguage::Asm;
+        assert_eq!(record(masm, 1), record(masm, 2));
+        assert_ne!(record(asm, 1), record(asm, 2));
     }
 }

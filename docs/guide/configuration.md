@@ -164,11 +164,46 @@ sources = ["src/"]       # Source directories (default: ["src"])
 exclude = ["*_test.cc"]  # Glob patterns to exclude from source discovery
 include_dirs = ["include/", "third_party/"]  # Additional include directories
 extra_flags = ["-Wall", "-Wextra"]           # Extra compiler flags
+assembly = ["arch/*.S"]  # Assembly files to build (default: none)
 ```
 
-`sources`, `exclude`, `include_dirs` and `extra_flags` can also depend on
-the platform, the profile, the compiler or a feature: see
+`sources`, `exclude`, `include_dirs`, `extra_flags` and `assembly` can also
+depend on the platform, the profile, the compiler or a feature: see
 [Conditional build settings](#conditional-build-settings).
+
+### Assembly sources
+
+cmod builds the assembly files `assembly` names, and no others: unlike C
+and C++ sources, they are never discovered, so stray `.S` files, and a
+dependency's files for other platforms, are never assembled.
+
+```toml
+[build]
+assembly = ["arch/*.S", "crc32_arm.s"]
+exclude = ["arch/old_*.S"]
+```
+
+- Each pattern is matched, like `exclude`, against a file's path relative
+  to a source directory and against its name; `exclude` still applies.
+- `.S` and `.s` files are built by Clang or GCC, with your include
+  directories, defines and `extra_flags` (not `-std=` or `-stdlib=`).
+  `.asm` files are MASM, built under `compiler = "msvc"` by the `ml64.exe`
+  next to `cl.exe`, with your include directories and defines only.
+- Choose files per compiler or platform with `[target.*.build]` blocks,
+  as LLVM chooses BLAKE3's:
+  `cfg(compiler = "msvc")` for `.asm`, `cfg(not(compiler = "msvc"))` for
+  `.S`.
+- It is an error, naming the package and the pattern or file, when a
+  pattern matches no file (a pattern in a block for another platform is
+  checked too, so a typo fails everywhere), a pattern matches a file that
+  is not `.S`, `.s` or `.asm`, or a build would assemble `.asm` with Clang
+  or GCC, or `.S`/`.s` with MSVC.
+- Assembly is assembled on every build and never cached: no assembler
+  reports every file it reads. A build that reassembles the same bytes does
+  not relink. `cmod build --verbose` prints an `Assembled` line per file,
+  and `--dry-run` lists them as "assembly is reassembled on every build".
+- `cmod check` and `cmod build --verbose` name `.S`, `.s` and `.asm` files
+  no pattern lists. `cmod fmt`, `lint` and `tidy` never read assembly.
 
 ### `[build.distributed]`
 
@@ -449,8 +484,8 @@ exclude = ["*_posix.cpp"]
 extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
 ```
 
-- A block may set only `sources`, `exclude`, `include_dirs` and
-  `extra_flags`. `type`, `optimization`, `lto` and the other `[build]` keys
+- A block may set only `sources`, `exclude`, `include_dirs`, `extra_flags`
+  and `assembly`. `type`, `optimization`, `lto` and the other `[build]` keys
   are an error in a block, so a condition never changes what kind of
   artifact the package is.
 - Besides the platform keys above, a build block can test `profile`

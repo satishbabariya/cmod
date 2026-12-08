@@ -171,6 +171,35 @@ jobs:
       - name: Header edits rebuild (GCC)
         run: CXX=g++-14 ./scripts/header-rebuild-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" gcc
 
+      # ADR 0005, acceptance 2, as far as GCC can build it: BLAKE3's four
+      # _unix.S files assembled by g++-14 with no -mavx512vl, and their
+      # functions defined. The rest of llvm-blake3-asm needs GCC to compile
+      # .c as C, which cmod does not do yet. Also reports whether a .s unit
+      # builds under -Werror (ADR 0005, open question 2).
+      - name: Assembly sources (GCC)
+        run: |
+          set -ex
+          CMOD=$GITHUB_WORKSPACE/target/debug/cmod
+          FIX=$GITHUB_WORKSPACE/crates/cmod-cli/tests/fixtures/llvm/llvm-blake3-asm
+          mkdir -p /tmp/gccasm/src && cd /tmp/gccasm
+          cp "$FIX"/src/blake3_*_x86-64_unix.S "$FIX"/src/llvm_blake3_prefix.h src/
+          printf '[package]\nname = "blake3-asm"\nversion = "0.1.0"\n\n[toolchain]\ncompiler = "gcc"\n\n[build]\ntype = "static-lib"\nassembly = ["blake3_*_x86-64_unix.S"]\n' > cmod.toml
+          CXX=g++-14 $CMOD build --verbose
+          nm --defined-only build/debug/libblake3-asm.a | tee symbols.txt
+          for f in hash_many_sse2 hash_many_sse41 hash_many_avx2 hash_many_avx512 \
+                   compress_in_place_sse2 compress_in_place_sse41 compress_in_place_avx512 \
+                   compress_xof_sse2 compress_xof_sse41 compress_xof_avx512; do
+            grep -q " T llvm_blake3_$f\$" symbols.txt
+          done
+          mkdir -p /tmp/gccs/src && cd /tmp/gccs
+          printf '.text\n.globl f\nf:\n  ret\n' > src/f.s
+          printf '[package]\nname = "gccs"\nversion = "0.1.0"\n\n[toolchain]\ncompiler = "gcc"\n\n[build]\ntype = "static-lib"\nassembly = ["f.s"]\nextra_flags = ["-Werror", "-DUNUSED=1"]\n' > cmod.toml
+          for profile in debug release; do
+            flag=; [ $profile = release ] && flag=--release
+            if CXX=g++-14 $CMOD build $flag; then r=builds; else r=FAILS; echo "::warning::a .s unit with -Werror fails in $profile under GCC 14"; fi
+            echo "| GCC 14: .s unit with -Werror, $profile | $r |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
       # Real-world ecosystem ports as GCC consumers (#98). Every consumer
       # runs even if an earlier one fails, so one run yields the full table.
       - name: Real-world consumers (GCC)
@@ -247,6 +276,36 @@ jobs:
       - name: Header edits rebuild (MSVC)
         shell: bash
         run: ./scripts/header-rebuild-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" msvc
+
+      # ADR 0005, acceptance 4: llvm-blake3-asm with MSVC, its four .asm
+      # files assembled by ml64, and the driver's hashes checked. The driver
+      # is built into the fixture itself, as the ADR's reproduction does. A
+      # second build reports whether ml64's objects came out byte for byte
+      # the same, and whether anything was linked again (open question 1);
+      # cmod hashes ml64 objects with the COFF timestamp zeroed.
+      - name: Assembly sources (MSVC)
+        shell: bash
+        run: |
+          set -ex
+          CMOD=$GITHUB_WORKSPACE/target/debug/cmod
+          FIX=$GITHUB_WORKSPACE/crates/cmod-cli/tests/fixtures/llvm/llvm-blake3-asm
+          cp -r "$FIX" /c/b3 && cd /c/b3
+          sed -i 's/^compiler = "clang"/compiler = "msvc"/; s/^type = "static-lib"/type = "binary"/' cmod.toml
+          cp driver/src/b3sum.c src/
+          $CMOD build --verbose 2>&1 | tee build1.log
+          test "$(grep -c 'Assembled.*_windows_msvc\.asm' build1.log)" -eq 4
+          ./build/debug/llvm-blake3 | tr -d '\r' | tee out.txt
+          grep '^hash ' out.txt | diff driver/expected-hashes.txt -
+          # Objects may be in subdirectories of obj/ (Windows paths).
+          find build/debug/obj -name '*_asm.o' -exec sha256sum {} + | sort > asm1.sha
+          test "$(wc -l < asm1.sha)" -eq 4
+          $CMOD build --verbose 2>&1 | tee build2.log
+          find build/debug/obj -name '*_asm.o' -exec sha256sum {} + | sort > asm2.sha
+          if cmp -s asm1.sha asm2.sha; then same=yes; else same=no; fi
+          linked=$(grep -E '^ *Linked' build2.log || true)
+          echo "| ml64 objects byte-identical across builds | $same |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| second build with no changes linked | ${linked:-nothing} |" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$linked" ]; then echo "::warning::second MSVC build with no changes: $linked"; fi
 
       # Real-world header-only ecosystem ports as MSVC consumers (#99).
       # Static-lib ports are excluded for now: their manifests carry
