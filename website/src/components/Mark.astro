@@ -1,0 +1,6 @@
+---
+// cmod's mark: one isometric block, lit in cobalt, drawn like the blocks in every figure.
+export interface Props { size?: number }
+const { size = 18 } = Astro.props;
+---
+<svg class="mark" width={size} height={Math.round(size * 18 / 16)} viewBox="0 0 16 18" aria-hidden="true" focusable="false"><path d="M8 1 15 5 8 9 1 5z" fill="#657de9" /><path d="M1 5 8 9v8L1 13z" fill="#2346e0" /><path d="M8 9 15 5v8l-7 4z" fill="#1a34a8" /></svg>
