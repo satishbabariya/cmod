@@ -73,6 +73,25 @@ enum Source {
     LockedPath,
 }
 
+/// Where a declaring manifest is: its path dependencies are relative to
+/// `dir`, and those of a fetched package must stay inside its `checkout`.
+#[derive(Debug, Clone, Copy)]
+struct Place<'a> {
+    dir: &'a Path,
+    checkout: Option<&'a Path>,
+}
+
+impl Place<'_> {
+    /// The root manifest's: its path dependencies are relative to the
+    /// directory cmod runs in.
+    fn root() -> Place<'static> {
+        Place {
+            dir: Path::new(""),
+            checkout: None,
+        }
+    }
+}
+
 /// The result of resolving a single dependency.
 #[derive(Debug, Clone)]
 pub struct ResolvedDep {
@@ -210,6 +229,7 @@ impl Resolver {
                 dep,
                 manifest,
                 ROOT_DECLARER,
+                Place::root(),
                 existing_lock,
                 offline,
                 &mut state,
@@ -281,7 +301,7 @@ impl Resolver {
     }
 
     /// Resolve a single dependency, which `from` (`the root manifest`,
-    /// `'a'`) declares in `_manifest`.
+    /// `'a'`) declares in `_manifest`, found `at` its place.
     ///
     /// A name is one package: once resolved, every other declaration of it
     /// must name the same repository or path, and accept the version
@@ -293,6 +313,7 @@ impl Resolver {
         dep: &Dependency,
         _manifest: &Manifest,
         from: &str,
+        at: Place<'_>,
         existing_lock: Option<&Lockfile>,
         offline: bool,
         state: &mut Resolution,
@@ -300,7 +321,7 @@ impl Resolver {
         // Already resolved (a diamond, or a cycle): check this declaration
         // against the package it was resolved to.
         if let Some(claim) = state.claims.get(name) {
-            return check_claim(name, dep, from, claim);
+            return check_claim(name, dep, from, at, claim);
         }
 
         // Check if this is a path dependency
@@ -310,6 +331,7 @@ impl Resolver {
                 dep,
                 _manifest,
                 from,
+                at,
                 existing_lock,
                 offline,
                 state,
@@ -333,12 +355,13 @@ impl Resolver {
                     &pinned,
                     _manifest,
                     ROOT_DECLARER,
+                    at,
                     existing_lock,
                     offline,
                     state,
                 )?;
                 return match state.claims.get(name) {
-                    Some(claim) => check_claim(name, dep, from, claim),
+                    Some(claim) => check_claim(name, dep, from, at, claim),
                     None => Ok(()),
                 };
             }
@@ -652,6 +675,11 @@ impl Resolver {
             let dep_manifest = Manifest::load(&manifest_path)?;
             check_dep_compat(name, &dep_manifest, declarer)?;
             let from = format!("'{}'", name);
+            // Its path dependencies are in its checkout.
+            let at = Place {
+                dir,
+                checkout: Some(dir),
+            };
             for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
                 deps.push(trans_name.clone());
                 self.resolve_dep(
@@ -659,6 +687,7 @@ impl Resolver {
                     trans_dep,
                     &dep_manifest,
                     &from,
+                    at,
                     existing_lock,
                     offline,
                     state,
@@ -671,7 +700,10 @@ impl Resolver {
     /// Resolve a path dependency (local, no Git).
     ///
     /// Loads the path dep's manifest and recursively resolves its own
-    /// dependencies so that transitive git deps are discovered.
+    /// dependencies so that transitive git deps are discovered. The path is
+    /// relative to the declaring manifest's directory, and one a fetched
+    /// package declares must stay inside its checkout
+    /// ([`path_dependency_dir`]). The lock records it as declared.
     #[allow(clippy::too_many_arguments)]
     fn resolve_path_dep(
         &mut self,
@@ -679,14 +711,16 @@ impl Resolver {
         dep: &Dependency,
         _manifest: &Manifest,
         from: &str,
+        at: Place<'_>,
         existing_lock: Option<&Lockfile>,
         offline: bool,
         state: &mut Resolution,
     ) -> Result<(), CmodError> {
-        let path = match dep {
+        let declared = match dep {
             Dependency::Detailed(d) => d.path.as_ref().unwrap().clone(),
             _ => unreachable!(),
         };
+        let path = path_dependency_dir(at.checkout, at.dir, name, &declared)?;
 
         let version_str = dep.version_req().unwrap_or("0.0.0");
         let version = version::parse_version(version_str).unwrap_or(Version::new(0, 0, 0));
@@ -717,6 +751,10 @@ impl Resolver {
             };
 
             let from = format!("'{}'", name);
+            let at = Place {
+                dir: &path,
+                checkout: at.checkout,
+            };
             for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
                 transitive_deps.push(trans_name.clone());
                 self.resolve_dep(
@@ -724,6 +762,7 @@ impl Resolver {
                     trans_dep,
                     &dep_manifest,
                     &from,
+                    at,
                     dep_lock.as_ref().or(existing_lock),
                     offline,
                     state,
@@ -736,7 +775,7 @@ impl Resolver {
             ResolvedDep {
                 name: name.to_string(),
                 version,
-                repo_url: format!("path:{}", path.display()),
+                repo_url: format!("path:{}", declared.display()),
                 commit: "local".to_string(),
                 hash: "local".to_string(),
                 local_path: path,
@@ -769,27 +808,31 @@ impl Resolver {
         no_default_features: bool,
     ) -> Result<(), CmodError> {
         let features = resolve_features(manifest, requested_features, no_default_features)?;
-        // (name, directory of a path dependency), popped in key order.
-        let mut todo: Vec<(String, Option<PathBuf>)> = Vec::new();
+        // (name, directory of a path dependency, the fetched checkout that
+        // directory is in), popped in key order.
+        let mut todo: Vec<(String, Option<PathBuf>, Option<PathBuf>)> = Vec::new();
         for (name, dep) in manifest.all_dependencies().iter().rev() {
             if !should_include_dep(name, dep, &features) {
                 continue;
             }
             check_locked_declaration(name, dep, lockfile)?;
-            todo.push((name.clone(), dep.path().map(Path::to_path_buf)));
+            todo.push((name.clone(), dep.path().map(Path::to_path_buf), None));
         }
 
         let mut seen = BTreeSet::new();
-        while let Some((name, path_dir)) = todo.pop() {
+        while let Some((name, path_dir, checkout)) = todo.pop() {
             if !seen.insert(name.clone()) {
                 continue;
             }
             let locked = lockfile
                 .find_package(&name)
                 .ok_or(CmodError::LockfileOutdated)?;
-            let dir = match path_dir {
-                Some(dir) => Some(dir),
-                None => self.locked_checkout_on_disk(&name, locked),
+            let (dir, checkout) = match path_dir {
+                Some(dir) => (Some(dir), checkout),
+                None => {
+                    let dir = self.locked_checkout_on_disk(&name, locked);
+                    (dir.clone(), dir)
+                }
             };
             let manifest_path = dir.as_ref().map(|d| d.join("cmod.toml"));
             match (dir, manifest_path) {
@@ -802,12 +845,18 @@ impl Resolver {
                     }
                     for (dep_name, dep) in declared.iter().rev() {
                         check_locked_declaration(dep_name, dep, lockfile)?;
-                        todo.push((dep_name.clone(), dep.path().map(|p| dir.join(p))));
+                        let path_dir = match dep.path() {
+                            Some(p) => {
+                                Some(path_dependency_dir(checkout.as_deref(), &dir, dep_name, p)?)
+                            }
+                            None => None,
+                        };
+                        todo.push((dep_name.clone(), path_dir, checkout.clone()));
                     }
                 }
                 _ => {
                     for dep_name in locked.deps.iter().rev() {
-                        todo.push((dep_name.clone(), None));
+                        todo.push((dep_name.clone(), None, None));
                     }
                 }
             }
@@ -1220,6 +1269,64 @@ fn check_locked_declaration(
     Ok(())
 }
 
+/// The directory of the path dependency `name`, declared as `path` by the
+/// manifest in `declarer_dir`: `path` relative to that directory.
+///
+/// In a fetched package (`checkout` is its checkout, which holds
+/// `declarer_dir`) the directory must stay inside the checkout: `path` is
+/// not absolute, its `..` do not climb out of it, and no link in the
+/// checkout leads out of it. A package from a repository builds from that
+/// repository's files only.
+pub fn path_dependency_dir(
+    checkout: Option<&Path>,
+    declarer_dir: &Path,
+    name: &str,
+    path: &Path,
+) -> Result<PathBuf, CmodError> {
+    let Some(checkout) = checkout else {
+        return Ok(declarer_dir.join(path));
+    };
+    let outside = |why: &str| CmodError::SecurityViolation {
+        reason: format!(
+            "path dependency '{}' ({}) of a fetched package {}: a fetched package's \
+             path dependencies must stay inside its checkout ({})",
+            name,
+            path.display(),
+            why,
+            checkout.display()
+        ),
+    };
+    use std::path::Component;
+    if path.has_root() || path.components().any(|c| matches!(c, Component::Prefix(_))) {
+        return Err(outside("is absolute"));
+    }
+    let within = declarer_dir
+        .strip_prefix(checkout)
+        .map_err(|_| outside("is declared outside the checkout"))?;
+    let mut parts = Vec::new();
+    for component in within.components().chain(path.components()) {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(outside("leaves the checkout"));
+                }
+            }
+            Component::Normal(part) => parts.push(part),
+            Component::RootDir | Component::Prefix(_) => return Err(outside("is absolute")),
+        }
+    }
+    let dir = parts
+        .iter()
+        .fold(checkout.to_path_buf(), |dir, p| dir.join(p));
+    if let (Ok(real), Ok(root)) = (dir.canonicalize(), checkout.canonicalize()) {
+        if !real.starts_with(&root) {
+            return Err(outside("leads out of it through a symbolic link"));
+        }
+    }
+    Ok(dir)
+}
+
 /// A declaration of `name` as errors show it: its repository and pin or
 /// version requirement, or its path.
 fn describe_declaration(name: &str, dep: &Dependency) -> String {
@@ -1288,9 +1395,20 @@ fn canonical_dir(path: &Path) -> PathBuf {
 /// Check a declaration of `name` by `from` against the package `name` was
 /// already resolved to: the same repository or path, and a pin or version
 /// requirement that accepts the commit chosen.
-fn check_claim(name: &str, dep: &Dependency, from: &str, claim: &Claim) -> Result<(), CmodError> {
+fn check_claim(
+    name: &str,
+    dep: &Dependency,
+    from: &str,
+    at: Place<'_>,
+    claim: &Claim,
+) -> Result<(), CmodError> {
     let source = match dep.path() {
-        Some(path) => Source::Path(canonical_dir(path)),
+        Some(path) => Source::Path(canonical_dir(&path_dependency_dir(
+            at.checkout,
+            at.dir,
+            name,
+            path,
+        )?)),
         None => Source::Git(normalize_repo_url(&Manifest::resolve_dep_url(name, dep))),
     };
     let same_source = match (&claim.source, &source) {
@@ -3036,5 +3154,108 @@ mod tests {
         // The root pins what `a` accepts.
         let (lock, _) = diamond("\"^1\"", "{ tag = \"v1.0.0\" }").unwrap();
         assert_eq!(lock.find_package(DEP_B).unwrap().version, "1.0.0");
+    }
+
+    // ---- Path dependencies of fetched packages ----
+
+    /// `root -> a (git) -> sub (path, in a's repository) -> b (git)`: `sub`
+    /// is resolved in `a`'s checkout, not the directory cmod runs in, so
+    /// `b` is locked; the lock records `sub` as declared, and is written
+    /// again the same, and passes `--locked`.
+    #[test]
+    fn test_resolve_path_dependency_of_a_git_package_in_its_checkout() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_B,
+            &[("cmod.toml", &package_toml("b", ""))],
+        );
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_A,
+            &[
+                (
+                    "cmod.toml",
+                    &package_toml("a", "[dependencies]\nsub = { path = 'sub' }\n"),
+                ),
+                (
+                    "sub/cmod.toml",
+                    &package_toml("sub", &format!("[dependencies]\n\"{DEP_B}\" = \"^1\"\n")),
+                ),
+            ],
+        );
+        let mut manifest = minimal_manifest();
+        manifest
+            .dependencies
+            .insert(DEP_A.to_string(), Dependency::Simple("^1".to_string()));
+
+        let lock = resolver.resolve(&manifest, None, false, false).unwrap();
+        assert_eq!(lock_names(&lock), [DEP_A, DEP_B, "sub"]);
+        let sub = lock.find_package("sub").unwrap();
+        assert_eq!(sub.repo.as_deref(), Some("path:sub"));
+        assert_eq!(sub.deps, [DEP_B]);
+        assert_eq!(lock.find_package(DEP_A).unwrap().deps, ["sub"]);
+
+        let again = resolver
+            .resolve(&manifest, Some(&lock), false, false)
+            .unwrap();
+        assert_eq!(lock_text(&again), lock_text(&lock));
+        assert!(resolver
+            .resolve(&manifest, Some(&lock), true, false)
+            .is_ok());
+        // Offline without checkouts, the lock is carried over as it is.
+        let offline = Resolver::new(tmp.path().join("no-checkouts"))
+            .resolve(&manifest, Some(&lock), false, true)
+            .unwrap();
+        assert_eq!(lock_text(&offline), lock_text(&lock));
+    }
+
+    /// A fetched package's path dependency stays inside its checkout.
+    #[test]
+    fn test_path_dependency_dir_stays_in_the_checkout() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let checkout = tmp.path().join("deps/a");
+        std::fs::create_dir_all(checkout.join("sub/inner")).unwrap();
+        let dir = |declarer: &Path, path: &str| {
+            path_dependency_dir(Some(&checkout), declarer, "x", Path::new(path))
+        };
+
+        assert_eq!(dir(&checkout, "sub").unwrap(), checkout.join("sub"));
+        assert_eq!(
+            dir(&checkout, "./sub/../sub").unwrap(),
+            checkout.join("sub")
+        );
+        // From a path dependency inside the checkout, `..` back up to it.
+        let inner = checkout.join("sub/inner");
+        assert_eq!(dir(&inner, "../..").unwrap(), checkout);
+        // Without a checkout (the root, a local path dependency), anything.
+        assert_eq!(
+            path_dependency_dir(None, &inner, "x", Path::new("../../../x")).unwrap(),
+            inner.join("../../../x")
+        );
+
+        for (declarer, path, why) in [
+            (&checkout, "..", "leaves the checkout"),
+            (&checkout, "sub/../../b", "leaves the checkout"),
+            (&inner, "../../..", "leaves the checkout"),
+            (&checkout, "/etc", "is absolute"),
+        ] {
+            let err = dir(declarer, path).unwrap_err();
+            assert!(
+                matches!(&err, CmodError::SecurityViolation { reason }
+                    if reason.contains(why) && reason.contains("'x'")),
+                "{path}: {err}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path(), checkout.join("link")).unwrap();
+            let err = dir(&checkout, "link").unwrap_err().to_string();
+            assert!(err.contains("symbolic link"), "{err}");
+        }
     }
 }

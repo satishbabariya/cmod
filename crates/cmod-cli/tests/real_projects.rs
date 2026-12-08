@@ -2420,6 +2420,146 @@ fn test_real_git_one_name_is_one_package() {
     assert_eq!(git_head(&hijack.join("build/deps/zz")), git_head(&good));
 }
 
+/// A git package `g` that uses its own sub-package `sub` by path, `sub`
+/// depending on the git package `b`. `sub` was resolved from the directory
+/// cmod ran in instead of `g`'s checkout, so `b` was never locked, and it
+/// was never built, so the link failed. It is now resolved in the
+/// checkout, locked as `path:sub` as declared, built and linked.
+#[test]
+fn test_real_git_package_path_dependency_is_built() {
+    let tmp = TempDir::new().unwrap();
+    let b = tmp.path().join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[("b.cpp", "int b_f() { return 2; }\n")],
+        &[],
+    );
+    tag_v1(&b);
+    let g = tmp.path().join("g");
+    write_package(
+        &g.join("sub"),
+        "sub",
+        "static-lib",
+        &[("s.cpp", "int b_f();\nint sub_f() { return b_f() - 1; }\n")],
+        &[git_dep("b", &b)],
+    );
+    write_package(
+        &g,
+        "g",
+        "static-lib",
+        &[("g.cpp", "int sub_f();\nint g_f() { return sub_f() + 1; }\n")],
+        &["sub = { path = 'sub' }".to_string()],
+    );
+    tag_v1(&g);
+    // `main` calls each package, as the link lists archives dependencies
+    // first (see `transitive_git_project`).
+    let root = tmp.path().join("groot");
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[(
+            "main.cpp",
+            "int g_f();\nint sub_f();\nint b_f();\n\
+             int main() { return g_f() == 2 && sub_f() == 1 && b_f() == 2 ? 0 : 1; }\n",
+        )],
+        &[git_dep("g", &g)],
+    );
+    let lock_path = root.join("cmod.lock");
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    for entry in [
+        "name = \"b\"",
+        "name = \"sub\"",
+        "repo = \"path:sub\"",
+        "deps = [\"sub\"]",
+        "deps = [\"b\"]",
+    ] {
+        assert!(lock.contains(entry), "{entry}:\n{lock}");
+    }
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+    let output = run_cmod_with_local_git(&root, &["--locked", "resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    if !has_llvm_clang() {
+        eprintln!("Skipping the build: LLVM Clang not found");
+        return;
+    }
+    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        root.join("build/deps/g/sub/build").is_dir(),
+        "sub was not built in g's checkout"
+    );
+    let status = Command::new(root.join("build/debug/root"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "root returned {status}");
+}
+
+/// A fetched package's path dependencies must stay inside its checkout: a
+/// path that climbs out of it, an absolute one, or a link in the checkout
+/// that leads out of it fails the resolve, and nothing outside is read.
+#[test]
+fn test_real_git_package_path_dependency_stays_in_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let outside = tmp.path().join("outside");
+    write_package(
+        &outside,
+        "outside",
+        "static-lib",
+        &[("o.cpp", "int o_f() { return 0; }\n")],
+        &[],
+    );
+    let mut cases = vec![
+        ("climbs", "'../outside'".to_string(), "leaves the checkout"),
+        (
+            "absolute",
+            format!("'{}'", outside.display()),
+            "is absolute",
+        ),
+    ];
+    if cfg!(unix) {
+        cases.push(("link", "'link'".to_string(), "symbolic link"));
+    }
+    for (case, path, why) in cases {
+        let esc = tmp.path().join(format!("esc-{case}"));
+        write_package(
+            &esc,
+            "esc",
+            "static-lib",
+            &[("e.cpp", "int e_f() { return 0; }\n")],
+            &[format!("outside = {{ path = {path} }}")],
+        );
+        #[cfg(unix)]
+        if case == "link" {
+            std::os::unix::fs::symlink(&outside, esc.join("link")).unwrap();
+        }
+        tag_v1(&esc);
+        let root = tmp.path().join(format!("root-{case}"));
+        write_package(
+            &root,
+            "root",
+            "binary",
+            &[("main.cpp", "int main() { return 0; }\n")],
+            &[git_dep("esc", &esc)],
+        );
+        let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(3), "{case}: {err}");
+        for part in ["'outside'", why, "must stay inside its checkout"] {
+            assert!(err.contains(part), "{case}: {part}: {err}");
+        }
+        assert!(!root.join("cmod.lock").exists(), "{case}");
+    }
+}
+
 // ─── Group F (Network): Real GitHub Repos ────────────────────────────────────
 
 #[test]

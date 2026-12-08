@@ -95,6 +95,8 @@ Produces:
 my-utils = { path = "./libs/utils" }
 ```
 
+A path is relative to the manifest that declares it. A git dependency can use its own sub-packages by path (`sub = { path = "sub" }` in its `cmod.toml`): they are resolved and built in its checkout and locked as declared (`repo = "path:sub"`). Such a path must stay inside the dependency's repository: an absolute path, `..` that climbs out of it, or a link that leads out of it is a security error (exit code 3).
+
 ### With features
 
 ```bash
