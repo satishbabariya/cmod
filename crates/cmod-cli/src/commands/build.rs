@@ -517,9 +517,27 @@ fn step_tools(
         return Ok(tools);
     }
     for (key, tool) in gen.host.tools_for(manifest, root, shell, gen.opts)? {
-        let tool = if gen.opts.dry_run.is_some() {
+        let tool = if let Some(report) = gen.opts.dry_run {
+            // What is on disk, if cmod linked it and the host build would
+            // not link it again; otherwise none, which a step's record
+            // reads as a changed tool.
+            let host_dir = tool
+                .host_dir
+                .canonicalize()
+                .unwrap_or(tool.host_dir.clone());
+            let relinked = report.entries().iter().any(|e| {
+                e.host
+                    && e.reason.is_some()
+                    && e.kind == cmod_core::types::NodeKind::Link
+                    && e.outputs.iter().any(|o| {
+                        o.parent()
+                            .map(|p| p.canonicalize().unwrap_or(p.to_path_buf()))
+                            .as_ref()
+                            == Some(&host_dir)
+                    })
+            });
             let hash = match cmod_build::host::tool_state(&tool.path)? {
-                cmod_build::host::ToolState::Linked(hash) => Some(hash),
+                cmod_build::host::ToolState::Linked(hash) if !relinked => Some(hash),
                 _ => None,
             };
             StepTool {

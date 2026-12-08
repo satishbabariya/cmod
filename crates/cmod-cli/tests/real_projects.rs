@@ -3483,6 +3483,14 @@ fn test_real_generator_reruns_steps_only_when_needed() {
         &mkinc_main,
         &source.replace("usage: mkinc", "usage: mkinc (v2)"),
     );
+    // A dry run first: mkinc would be rebuilt, so the step would run.
+    let dry = stdout(&build_ok(&calc, &["--dry-run"]));
+    assert!(
+        dry.contains(
+            "run         [[generate]] step 1 (`calc/ops.inc`) (calc, tool mkinc): tool changed"
+        ),
+        "{dry}"
+    );
     let output = build_ok(&calc, &[]);
     let compiled = status_lines(&output, "Compiled");
     assert_eq!(compiled.len(), 1, "{compiled:?}");
