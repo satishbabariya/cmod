@@ -458,7 +458,7 @@ fn dep_matches_import(
     // For path dependencies, check the module name declared in the dep's cmod.toml
     if let Some(path) = dep.path() {
         let dep_dir = config.root.join(path);
-        if let Ok(dep_config) = Config::load(&dep_dir) {
+        if let Ok(dep_config) = Config::load_package(&dep_dir) {
             if let Some(ref module) = dep_config.manifest.module {
                 if import_name == module.name
                     || import_name.starts_with(&format!("{}.", module.name))

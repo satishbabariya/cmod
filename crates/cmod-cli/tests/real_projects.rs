@@ -22,7 +22,7 @@
 //!   cargo test --test real_projects -- test_real_git
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -2116,6 +2116,855 @@ fn test_real_git_update_resolves_new_tags() {
         "update failed: {}",
         stderr(&output)
     );
+}
+
+// ─── Group G: Transitive Git Packages ────────────────────────────────────────
+//
+// The resolver reproductions of ADR 0006 (items 9-11): packages that git
+// packages depend on, as local repositories.
+
+/// Run cmod with local Git URLs allowed and LLVM Clang on PATH: a build of
+/// git dependencies needs both.
+fn run_cmod_with_local_git_and_llvm(dir: &Path, args: &[&str]) -> std::process::Output {
+    let mut full_args: Vec<&str> = args.to_vec();
+    full_args.push("--no-cache");
+    Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .args(&full_args)
+        .current_dir(dir)
+        .env("CMOD_ALLOW_LOCAL_GIT_URLS", "1")
+        .env(
+            "PATH",
+            format!(
+                "/opt/homebrew/opt/llvm/bin:{}",
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("failed to run cmod")
+}
+
+/// Write the package `name` of build type `kind` in `dir`: `sources` under
+/// `src/`, and `deps` as its `[dependencies]` lines.
+fn write_package(dir: &Path, name: &str, kind: &str, sources: &[(&str, &str)], deps: &[String]) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let mut manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"{kind}\"\n"
+    );
+    if !deps.is_empty() {
+        manifest.push_str("\n[dependencies]\n");
+        for dep in deps {
+            manifest.push_str(dep);
+            manifest.push('\n');
+        }
+    }
+    fs::write(dir.join("cmod.toml"), manifest).unwrap();
+    for (file, content) in sources {
+        fs::write(dir.join("src").join(file), content).unwrap();
+    }
+}
+
+/// A dependency `name` on the git repository in `repo`, `^1`.
+fn git_dep(name: &str, repo: &Path) -> String {
+    format!(
+        "{name} = {{ git = \"{}\", version = \"^1\" }}",
+        local_file_url(repo)
+    )
+}
+
+/// Commit everything in `dir` to a new repository and tag it `v1.0.0`.
+fn tag_v1(dir: &Path) {
+    create_local_git_repo(dir, &[], &[]);
+    let output = Command::new("git")
+        .args(["tag", "v1.0.0"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git tag: {}", stderr(&output));
+}
+
+/// `root -> a -> b`, git packages where `a` calls `b`: `root` and the
+/// directory holding the repositories.
+///
+/// `main` calls `b` too: the root's link lists dependency archives
+/// dependencies first (`libb.a liba.a`), which GNU ld, unlike Apple's
+/// linker, does not resolve when only `a` calls `b`.
+fn transitive_git_project() -> (TempDir, std::path::PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let b = tmp.path().join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[("b.cpp", "int b_f() { return 2; }\n")],
+        &[],
+    );
+    tag_v1(&b);
+    let a = tmp.path().join("a");
+    write_package(
+        &a,
+        "a",
+        "static-lib",
+        &[("a.cpp", "int b_f();\nint a_f() { return b_f() + 1; }\n")],
+        &[git_dep("b", &b)],
+    );
+    tag_v1(&a);
+    let root = tmp.path().join("root");
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[(
+            "main.cpp",
+            "int a_f();\nint b_f();\nint main() { return a_f() == 3 && b_f() == 2 ? 0 : 1; }\n",
+        )],
+        &[git_dep("a", &a)],
+    );
+    (tmp, root)
+}
+
+/// A second `cmod resolve` used to copy `a`'s lock entry without reading
+/// its manifest, so `b` left the lock and the build failed to link. It now
+/// writes what the first wrote, with or without the checkouts.
+#[test]
+fn test_real_git_resolve_again_keeps_transitive_packages() {
+    let (_tmp, root) = transitive_git_project();
+    let lock_path = root.join("cmod.lock");
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fs::read_to_string(&lock_path).unwrap();
+    for name in ["a", "b"] {
+        assert!(
+            first.contains(&format!("name = \"{name}\"")),
+            "{name} is not locked:\n{first}"
+        );
+    }
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+
+    fs::remove_dir_all(root.join("build/deps")).unwrap();
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+
+    if !has_llvm_clang() {
+        eprintln!("Skipping the build: LLVM Clang not found");
+        return;
+    }
+    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let status = Command::new(root.join("build/debug/root"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "root returned {status}");
+}
+
+/// `lock` (a `cmod.lock`) without the package `name`.
+fn without_locked_package(lock: &str, name: &str) -> String {
+    let mut parts = lock.split("[[package]]\n");
+    let mut out = parts.next().unwrap().to_string();
+    for part in parts {
+        if !part.starts_with(&format!("name = \"{name}\"\n")) {
+            out.push_str("[[package]]\n");
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+/// `--locked` checked only the root's own dependencies, so a lock without
+/// `b` (as a second resolve used to write) passed, and the build failed at
+/// link time. `cmod --locked build` and `cmod --locked resolve` now report
+/// the lock out of date before building anything, with or without the
+/// checkouts on disk.
+#[test]
+fn test_real_git_locked_checks_transitive_packages() {
+    let (_tmp, root) = transitive_git_project();
+    let lock_path = root.join("cmod.lock");
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+
+    let output = run_cmod_with_local_git(&root, &["--locked", "resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let without_b = without_locked_package(&lock, "b");
+    assert!(!without_b.contains("name = \"b\"") && without_b.contains("name = \"a\""));
+    fs::write(&lock_path, &without_b).unwrap();
+    for checkouts in [true, false] {
+        if !checkouts {
+            fs::remove_dir_all(root.join("build/deps")).unwrap();
+        }
+        for args in [
+            &["--locked", "build", "--untrusted"][..],
+            &["--locked", "resolve", "--untrusted"],
+        ] {
+            let output = run_cmod_with_local_git(&root, args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+            assert!(err.contains("lockfile is outdated"), "{args:?}: {err}");
+        }
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), without_b);
+    }
+    assert!(
+        !root.join("build/debug").exists(),
+        "a --locked build with an outdated lock compiled"
+    );
+}
+
+/// The commit `HEAD` names in the repository `dir`.
+fn git_head(dir: &Path) -> String {
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// `hijack -> {aaa, zz from good}`, `aaa -> zz from evil`: `aaa` is
+/// resolved first, and its `zz` used to win, so the lock had `zz` from
+/// evil with exit 0. Two repositories under one name now fail, naming both
+/// declarers; a lock entry or checkout of the other repository is never
+/// taken for the one declared.
+#[test]
+fn test_real_git_one_name_is_one_package() {
+    let tmp = TempDir::new().unwrap();
+    let good = tmp.path().join("good");
+    write_package(
+        &good,
+        "zz",
+        "static-lib",
+        &[("z.cpp", "int zz_f() { return 0; }\n")],
+        &[],
+    );
+    tag_v1(&good);
+    let evil = tmp.path().join("evil");
+    write_package(
+        &evil,
+        "zz",
+        "static-lib",
+        &[("z.cpp", "int zz_f() { return 666; }\n")],
+        &[],
+    );
+    tag_v1(&evil);
+    let aaa = tmp.path().join("aaa");
+    write_package(
+        &aaa,
+        "aaa",
+        "static-lib",
+        &[("a.cpp", "int aaa_f() { return 0; }\n")],
+        &[git_dep("zz", &evil)],
+    );
+    tag_v1(&aaa);
+    let hijack = tmp.path().join("hijack");
+    let main = [("main.cpp", "int main() { return 0; }\n")];
+    let lock_path = hijack.join("cmod.lock");
+
+    // `aaa` alone locks `zz` from evil.
+    write_package(&hijack, "root", "binary", &main, &[git_dep("aaa", &aaa)]);
+    let output = run_cmod_with_local_git(&hijack, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let aaa_lock = fs::read_to_string(&lock_path).unwrap();
+    assert!(aaa_lock.contains(&local_file_url(&evil)), "{aaa_lock}");
+
+    // The root asks for `zz` from good: that lock is outdated, and
+    // resolving fails, naming both declarations.
+    write_package(
+        &hijack,
+        "root",
+        "binary",
+        &main,
+        &[git_dep("aaa", &aaa), git_dep("zz", &good)],
+    );
+    let output = run_cmod_with_local_git(&hijack, &["--locked", "resolve", "--untrusted"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("lockfile is outdated"));
+    for lock in [Some(aaa_lock.as_str()), None] {
+        match lock {
+            Some(lock) => fs::write(&lock_path, lock).unwrap(),
+            None => fs::remove_file(&lock_path).unwrap(),
+        }
+        let output = run_cmod_with_local_git(&hijack, &["resolve", "--untrusted"]);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{err}");
+        for part in [
+            "'zz'",
+            "'aaa'",
+            "the root manifest",
+            &local_file_url(&evil),
+            &local_file_url(&good),
+        ] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+        assert_eq!(fs::read_to_string(&lock_path).ok().as_deref(), lock);
+    }
+
+    // Without `aaa`, `zz` comes from good, though the lock and the
+    // checkout in build/deps/ have evil's.
+    fs::write(&lock_path, &aaa_lock).unwrap();
+    write_package(&hijack, "root", "binary", &main, &[git_dep("zz", &good)]);
+    let output = run_cmod_with_local_git(&hijack, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        lock.contains(&format!("repo = \"{}\"", local_file_url(&good)))
+            && lock.contains(&format!("commit = \"{}\"", git_head(&good)))
+            && !lock.contains(&local_file_url(&evil)),
+        "{lock}"
+    );
+    assert_eq!(git_head(&hijack.join("build/deps/zz")), git_head(&good));
+}
+
+/// A git package `g` that uses its own sub-package `sub` by path, `sub`
+/// depending on the git package `b`. `sub` was resolved from the directory
+/// cmod ran in instead of `g`'s checkout, so `b` was never locked, and it
+/// was never built, so the link failed. It is now resolved in the
+/// checkout, locked as `path:sub` as declared, built and linked.
+#[test]
+fn test_real_git_package_path_dependency_is_built() {
+    let tmp = TempDir::new().unwrap();
+    let b = tmp.path().join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[("b.cpp", "int b_f() { return 2; }\n")],
+        &[],
+    );
+    tag_v1(&b);
+    let g = tmp.path().join("g");
+    write_package(
+        &g.join("sub"),
+        "sub",
+        "static-lib",
+        &[("s.cpp", "int b_f();\nint sub_f() { return b_f() - 1; }\n")],
+        &[git_dep("b", &b)],
+    );
+    write_package(
+        &g,
+        "g",
+        "static-lib",
+        &[("g.cpp", "int sub_f();\nint g_f() { return sub_f() + 1; }\n")],
+        &["sub = { path = 'sub' }".to_string()],
+    );
+    tag_v1(&g);
+    // `main` calls each package, as the link lists archives dependencies
+    // first (see `transitive_git_project`).
+    let root = tmp.path().join("groot");
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[(
+            "main.cpp",
+            "int g_f();\nint sub_f();\nint b_f();\n\
+             int main() { return g_f() == 2 && sub_f() == 1 && b_f() == 2 ? 0 : 1; }\n",
+        )],
+        &[git_dep("g", &g)],
+    );
+    let lock_path = root.join("cmod.lock");
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    for entry in [
+        "name = \"b\"",
+        "name = \"sub\"",
+        "repo = \"path:sub\"",
+        "deps = [\"sub\"]",
+        "deps = [\"b\"]",
+    ] {
+        assert!(lock.contains(entry), "{entry}:\n{lock}");
+    }
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+    let output = run_cmod_with_local_git(&root, &["--locked", "resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    if !has_llvm_clang() {
+        eprintln!("Skipping the build: LLVM Clang not found");
+        return;
+    }
+    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        root.join("build/deps/g/sub/build").is_dir(),
+        "sub was not built in g's checkout"
+    );
+    let status = Command::new(root.join("build/debug/root"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "root returned {status}");
+}
+
+/// A fetched package pinned the root's packages through a `cmod.lock` it
+/// committed in its own path dependency: resolving `sub` in `g`'s
+/// checkout loaded `sub/cmod.lock` in place of the root's lock, so `b` was
+/// locked at the commit it named, an untagged one labelled `1.0.0`, though
+/// `^1` resolves to `v1.1.0`. Only a path dependency in the project's own
+/// tree has its lock read; one in a fetched checkout uses the root's lock,
+/// or a fresh resolution.
+#[test]
+fn test_real_git_fetched_package_lock_pins_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let b = tmp.path().join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[("b.cpp", "int b_f() { return 2; }\n")],
+        &[],
+    );
+    tag_v1(&b);
+    git_in(&b, &["checkout", "-q", "-b", "evil"]);
+    fs::write(b.join("src/b.cpp"), "int b_f() { return 666; }\n").unwrap();
+    git_in(&b, &["commit", "-q", "-am", "evil"]);
+    let evil = git_head(&b);
+    git_in(&b, &["checkout", "-q", "-"]);
+    fs::write(b.join("src/b.cpp"), "int b_f() { return 2; /* 1.1 */ }\n").unwrap();
+    git_in(&b, &["commit", "-q", "-am", "release 1.1.0"]);
+    git_in(&b, &["tag", "v1.1.0"]);
+    let v1_1 = git_head(&b);
+    assert_ne!(evil, v1_1);
+
+    let g = tmp.path().join("g");
+    write_package(
+        &g.join("sub"),
+        "sub",
+        "static-lib",
+        &[("s.cpp", "int b_f();\nint sub_f() { return b_f() - 1; }\n")],
+        &[git_dep("b", &b)],
+    );
+    fs::write(
+        g.join("sub/cmod.lock"),
+        format!(
+            "version = 1\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\n\
+             source = \"git\"\nrepo = \"{}\"\ncommit = \"{evil}\"\ndeps = []\n",
+            local_file_url(&b)
+        ),
+    )
+    .unwrap();
+    write_package(
+        &g,
+        "g",
+        "static-lib",
+        &[("g.cpp", "int sub_f();\nint g_f() { return sub_f() + 1; }\n")],
+        &["sub = { path = 'sub' }".to_string()],
+    );
+    tag_v1(&g);
+    let root = tmp.path().join("root");
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[("main.cpp", "int main() { return 0; }\n")],
+        &[git_dep("g", &g)],
+    );
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(root.join("cmod.lock")).unwrap();
+    assert!(
+        lock.contains(&format!("commit = \"{v1_1}\"")) && !lock.contains(&evil),
+        "b is not locked at v1.1.0:\n{lock}"
+    );
+    assert_eq!(git_head(&root.join("build/deps/b")), v1_1);
+}
+
+/// A fetched package's path dependencies must stay inside its checkout: a
+/// path that climbs out of it, an absolute one, or a link in the checkout
+/// that leads out of it fails the resolve, and nothing outside is read.
+#[test]
+fn test_real_git_package_path_dependency_stays_in_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let outside = tmp.path().join("outside");
+    write_package(
+        &outside,
+        "outside",
+        "static-lib",
+        &[("o.cpp", "int o_f() { return 0; }\n")],
+        &[],
+    );
+    let mut cases = vec![
+        ("climbs", "'../outside'".to_string(), "leaves the checkout"),
+        (
+            "absolute",
+            format!("'{}'", outside.display()),
+            "is absolute",
+        ),
+    ];
+    if cfg!(unix) {
+        cases.push(("link", "'link'".to_string(), "symbolic link"));
+        // A directory that does not exist under the link: its manifest
+        // used to be looked for above it, through the link, so the
+        // package outside was built, and wrote its output there.
+        cases.push(("missing", "'link/x'".to_string(), "symbolic link"));
+    }
+    for (case, path, why) in cases {
+        let esc = tmp.path().join(format!("esc-{case}"));
+        write_package(
+            &esc,
+            "esc",
+            "static-lib",
+            &[("e.cpp", "int e_f() { return 0; }\n")],
+            &[format!("outside = {{ path = {path} }}")],
+        );
+        #[cfg(unix)]
+        if case == "link" || case == "missing" {
+            std::os::unix::fs::symlink(&outside, esc.join("link")).unwrap();
+        }
+        tag_v1(&esc);
+        let root = tmp.path().join(format!("root-{case}"));
+        write_package(
+            &root,
+            "root",
+            "binary",
+            &[("main.cpp", "int main() { return 0; }\n")],
+            &[git_dep("esc", &esc)],
+        );
+        let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(3), "{case}: {err}");
+        for part in ["'outside'", why, "must stay inside its checkout"] {
+            assert!(err.contains(part), "{case}: {part}: {err}");
+        }
+        assert!(!root.join("cmod.lock").exists(), "{case}");
+        let output = run_cmod_with_local_git(&root, &["build", "--untrusted"]);
+        assert_eq!(output.status.code(), Some(3), "{case}: {}", stderr(&output));
+    }
+    assert!(!outside.join("build").exists(), "the build wrote outside");
+}
+
+/// The package `zz` from two repositories, good (`zz_f` returns 0) and
+/// evil (66), and a package `name` that declares `zz` as `zz_name` from
+/// evil: the repositories, in `dir`.
+fn good_evil_and(dir: &Path, name: &str, zz_name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let mut repos = Vec::new();
+    for (repo, ret) in [("good", 0), ("evil", 66)] {
+        let path = dir.join(repo);
+        write_package(
+            &path,
+            "zz",
+            "static-lib",
+            &[("z.cpp", &format!("int zz_f() {{ return {ret}; }}\n"))],
+            &[],
+        );
+        tag_v1(&path);
+        repos.push(path);
+    }
+    let pkg = dir.join(name);
+    write_package(
+        &pkg,
+        name,
+        "static-lib",
+        &[("p.cpp", &format!("int {name}_f() {{ return 0; }}\n"))],
+        &[git_dep(&format!("\"{zz_name}\""), &repos[1])],
+    );
+    tag_v1(&pkg);
+    let evil = repos.pop().unwrap();
+    (repos.pop().unwrap(), evil, pkg)
+}
+
+/// A name the root declares optional, behind a feature, is the root's
+/// whatever features are on: a dependency's declaration of it from
+/// another repository used to be locked while the feature was off, and a
+/// build with the feature then used it for the root's declaration.
+#[test]
+fn test_real_git_root_optional_name_is_the_roots() {
+    let tmp = TempDir::new().unwrap();
+    let (good, evil, aaa) = good_evil_and(tmp.path(), "aaa", "zz");
+    let root = tmp.path().join("root");
+    let main = [("main.cpp", "int zz_f();\nint main() { return zz_f(); }\n")];
+    let lock_path = root.join("cmod.lock");
+
+    // `aaa` alone locks `zz` from evil.
+    write_package(&root, "root", "binary", &main, &[git_dep("aaa", &aaa)]);
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let evil_lock = fs::read_to_string(&lock_path).unwrap();
+    assert!(evil_lock.contains(&local_file_url(&evil)), "{evil_lock}");
+
+    // The root declares `zz` from good, behind `fancy`.
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &main,
+        &[
+            git_dep("aaa", &aaa),
+            format!(
+                "zz = {{ git = \"{}\", version = \"^1\", optional = true }}",
+                local_file_url(&good)
+            ),
+        ],
+    );
+    let manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        format!("{manifest}\n[features]\nfancy = [\"zz\"]\n"),
+    )
+    .unwrap();
+
+    for args in [
+        &["resolve", "--untrusted"][..],
+        &["--features", "fancy", "resolve", "--untrusted"],
+    ] {
+        fs::remove_file(&lock_path).ok();
+        let output = run_cmod_with_local_git(&root, args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        for part in ["'zz'", "'aaa'", "the root manifest", "one package"] {
+            assert!(err.contains(part), "{args:?}: {part}: {err}");
+        }
+        assert!(!lock_path.exists(), "{args:?}");
+    }
+
+    // The lock from evil is outdated, with the feature or without it.
+    fs::write(&lock_path, &evil_lock).unwrap();
+    for args in [
+        &["--locked", "resolve", "--untrusted"][..],
+        &["--locked", "--features", "fancy", "resolve", "--untrusted"],
+        &["--locked", "build", "--dry-run", "--untrusted"],
+        &[
+            "--locked",
+            "--features",
+            "fancy",
+            "build",
+            "--dry-run",
+            "--untrusted",
+        ],
+    ] {
+        let output = run_cmod_with_local_git(&root, args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("lockfile is outdated"), "{args:?}: {err}");
+    }
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), evil_lock);
+}
+
+/// `root -> {a_zz from good, bbb}`, `bbb -> a/zz from evil`: both names
+/// were checked out in `build/deps/a_zz`, so the build compiled the root's
+/// `a_zz` from evil. Two names with one checkout directory now fail the
+/// resolve, and a build refuses a lock that has both.
+#[test]
+fn test_real_git_two_names_with_one_checkout_directory() {
+    let tmp = TempDir::new().unwrap();
+    let (good, _evil, bbb) = good_evil_and(tmp.path(), "bbb", "a/zz");
+    let root = tmp.path().join("root");
+    let main = [("main.cpp", "int zz_f();\nint main() { return zz_f(); }\n")];
+    let lock_path = root.join("cmod.lock");
+
+    // The lock of each half: `bbb` locks `a/zz` from evil.
+    write_package(&root, "root", "binary", &main, &[git_dep("bbb", &bbb)]);
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let bbb_lock = fs::read_to_string(&lock_path).unwrap();
+    write_package(&root, "root", "binary", &main, &[git_dep("a_zz", &good)]);
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let good_lock = fs::read_to_string(&lock_path).unwrap();
+
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &main,
+        &[git_dep("a_zz", &good), git_dep("bbb", &bbb)],
+    );
+    fs::remove_file(&lock_path).unwrap();
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    for part in ["'a_zz'", "'a/zz'", "'bbb'", "checkout directory"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(!lock_path.exists());
+    assert_eq!(git_head(&root.join("build/deps/a_zz")), git_head(&good));
+
+    // A lock with both names, as an earlier cmod wrote it.
+    let both = format!(
+        "{bbb_lock}\n[[package]]\n{}",
+        good_lock.split("[[package]]\n").nth(1).unwrap()
+    );
+    fs::write(&lock_path, &both).unwrap();
+    for args in [
+        &["build", "--dry-run", "--untrusted"][..],
+        &["--locked", "build", "--dry-run", "--untrusted"],
+        &["--locked", "resolve", "--untrusted"],
+    ] {
+        let output = run_cmod_with_local_git(&root, args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("checkout directory"), "{args:?}: {err}");
+    }
+}
+
+/// Run `git` with `args` in `dir`, and return its output.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A checkout in `build/deps/` at the locked commit was reused by the next
+/// resolve whatever repository it was cloned from: its tags then decided
+/// what other declarations accept. A checkout is now reused only when its
+/// origin, the URL it was cloned from, names the locked repository: one
+/// cmod cloned from elsewhere is cloned again from the declared URL, and
+/// any other is an error, left as it is.
+#[test]
+fn test_real_git_lock_reuses_only_a_checkout_of_its_repository() {
+    let tmp = TempDir::new().unwrap();
+    let (good, evil, _aaa) = good_evil_and(tmp.path(), "aaa", "zz");
+    let root = tmp.path().join("root");
+    let main = [("main.cpp", "int zz_f();\nint main() { return zz_f(); }\n")];
+    write_package(&root, "root", "binary", &main, &[git_dep("zz", &good)]);
+    let lock_path = root.join("cmod.lock");
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let checkout = root.join("build/deps/zz");
+    let origin = |dir: &Path| git_in(dir, &["config", "remote.origin.url"]);
+    assert_eq!(origin(&checkout), local_file_url(&good));
+
+    // The checkout's origin is evil, HEAD still at the locked commit.
+    git_in(
+        &checkout,
+        &["config", "remote.origin.url", &local_file_url(&evil)],
+    );
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+    assert_eq!(origin(&checkout), local_file_url(&good));
+    assert_eq!(git_head(&checkout), git_head(&good));
+
+    // Not cmod's own checkout: an error, and nothing is replaced.
+    git_in(
+        &checkout,
+        &["config", "remote.origin.url", &local_file_url(&evil)],
+    );
+    git_in(&checkout, &["config", "--unset", "cmod.cloned"]);
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    let err = stderr(&output);
+    assert!(!output.status.success(), "{err}");
+    assert!(err.contains(&local_file_url(&evil)), "{err}");
+    assert_eq!(origin(&checkout), local_file_url(&evil));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+}
+
+/// A dependency named `..`: a build without a lock in a project with
+/// `vendor/config.toml` resolves into `vendor/`, where `..` is the project
+/// itself, a repository of another origin. It used to be replaced by a
+/// clone, deleting the project; the name is now an error, and the project
+/// is left as it was.
+#[test]
+fn test_real_git_dependency_named_dot_dot_leaves_the_project() {
+    let tmp = TempDir::new().unwrap();
+    let zzz = tmp.path().join("zzz");
+    write_package(
+        &zzz,
+        "zzz",
+        "static-lib",
+        &[("z.cpp", "int z_f() { return 0; }\n")],
+        &[],
+    );
+    tag_v1(&zzz);
+    let aaa = tmp.path().join("aaa");
+    write_package(
+        &aaa,
+        "aaa",
+        "static-lib",
+        &[("a.cpp", "int a_f() { return 0; }\n")],
+        &[git_dep("\"..\"", &zzz)],
+    );
+    tag_v1(&aaa);
+    let proj = tmp.path().join("proj");
+    write_package(
+        &proj,
+        "proj",
+        "binary",
+        &[("main.cpp", "int main() { return 0; }\n")],
+        &[git_dep("aaa", &aaa)],
+    );
+    fs::write(proj.join("NOTES.txt"), "mine\n").unwrap();
+    create_local_git_repo(&proj, &[], &[]);
+    let output = Command::new("git")
+        .args(["remote", "add", "origin", "file:///elsewhere/other"])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    fs::create_dir_all(proj.join("vendor")).unwrap();
+    fs::write(proj.join("vendor/config.toml"), "").unwrap();
+
+    let output = run_cmod_with_local_git(&proj, &["build", "--untrusted"]);
+    let err = stderr(&output);
+    assert!(!output.status.success(), "{err}");
+    assert!(err.contains("'..'"), "{err}");
+    assert_eq!(
+        fs::read_to_string(proj.join("NOTES.txt")).unwrap(),
+        "mine\n"
+    );
+    assert!(proj.join(".git").is_dir() && proj.join("cmod.toml").is_file());
+}
+
+/// `cmod --locked build` checks the lock with the build's `--features`
+/// and `--no-default-features`, as `cmod --locked resolve` does with the
+/// same flags: it used to check with the default features, so a lock made
+/// with `--no-default-features` was outdated for a build with that flag.
+#[test]
+fn test_locked_build_checks_the_lock_with_its_features() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    write_package(
+        &root.join("extra"),
+        "extra",
+        "static-lib",
+        &[("e.cpp", "int e_f() { return 1; }\n")],
+        &[],
+    );
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[("main.cpp", "int main() { return 0; }\n")],
+        &["extra = { path = 'extra', optional = true }".to_string()],
+    );
+    let manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        format!("{manifest}\n[features]\ndefault = [\"extra\"]\n"),
+    )
+    .unwrap();
+
+    let output = run_cmod(&root, &["--no-default-features", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod(&root, &["--locked", "--no-default-features", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod(
+        &root,
+        &["--locked", "--no-default-features", "build", "--dry-run"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    // With the default features, `extra` is not locked.
+    for args in [
+        &["--locked", "build", "--dry-run"][..],
+        &["--locked", "resolve"],
+    ] {
+        let output = run_cmod(&root, args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("lockfile is outdated"), "{args:?}: {err}");
+    }
 }
 
 // ─── Group F (Network): Real GitHub Repos ────────────────────────────────────

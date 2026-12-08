@@ -144,6 +144,8 @@ fn vendor_git_dep(
                     ),
                 });
             }
+            // Never clone a URL that could name two hosts.
+            cmod_core::types::normalize_repo_url(url)?;
             shell.verbose("Cloning", format!("{} for vendor...", pkg.name));
             clone_dir = tempfile::TempDir::new()?;
             git2::Repository::clone(url, clone_dir.path()).map_err(|e| CmodError::GitError {

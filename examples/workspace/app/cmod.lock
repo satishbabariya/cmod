@@ -1,4 +1,5 @@
 version = 1
+integrity = "sha256:cd87727186aa35f97c97a250b1de33e402fff85e24f36eca54bc9ca67e75fcc0"
 
 [[package]]
 name = "core"
@@ -22,7 +23,7 @@ source = "git"
 repo = "path:../utils"
 commit = "local"
 hash = "local"
-deps = []
+deps = ["core"]
 features = []
 
 [package.toolchain]

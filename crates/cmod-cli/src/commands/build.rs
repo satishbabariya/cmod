@@ -58,6 +58,10 @@ pub fn run(
     if let Some(t) = target_override {
         config.target = Some(t);
     }
+    // `--locked` checks the lock with these, as `cmod --locked resolve`
+    // does with the same flags (see `ensure_resolved`).
+    config.enabled_features = features.to_vec();
+    config.no_default_features = no_default_features;
 
     // Resolve remote cache URL: CLI flag > manifest [cache].shared_url
     let effective_remote_url = remote_cache_url.or_else(|| {
@@ -637,7 +641,7 @@ fn build_path_dependencies(
 
         // Load the dependency's config and propagate the active profile so
         // release builds of the parent produce release path-dep artifacts.
-        let mut dep_config = Config::load(&dep_path)?;
+        let mut dep_config = Config::load_package(&dep_path)?;
         dep_config.profile = config.profile;
         dep_config.locked = config.locked;
         dep_config.offline = config.offline;
@@ -813,7 +817,7 @@ fn build_vendored_dependencies(
             format!("dependency: {} ({})", pkg.name, dep_dir.display()),
         );
 
-        let mut dep_config = Config::load(&dep_dir)?;
+        let mut dep_config = Config::load_package(&dep_dir)?;
         dep_config.profile = config.profile;
         // The root's triple, as for path dependencies.
         dep_config.target = Some(build_triple(config));
@@ -1999,7 +2003,25 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
     }
 
     if config.lockfile_path.exists() {
-        Lockfile::load(&config.lockfile_path)
+        let lockfile = Lockfile::load(&config.lockfile_path)?;
+        // Two packages with one checkout would be built from one
+        // repository: an earlier cmod could lock such names.
+        lockfile.check_checkout_dirs()?;
+        if config.locked {
+            // `--locked`: the lockfile must cover the whole graph, as `cmod
+            // --locked resolve` checks it with the build's features, or the
+            // build fails at link time. Nothing is fetched to check it.
+            let manifest = super::resolve::resolution_manifest(config)?;
+            Resolver::new(config.deps_dir()).resolve_with_features(
+                &manifest,
+                Some(&lockfile),
+                true,
+                config.offline,
+                &config.enabled_features,
+                config.no_default_features,
+            )?;
+        }
+        Ok(lockfile)
     } else if config.manifest.dependencies.is_empty() && config.manifest.target.is_empty() {
         Ok(Lockfile::new())
     } else if config.locked {
@@ -2364,7 +2386,7 @@ pub fn plan(
                 None => continue,
             };
 
-            let mut dep_config = Config::load(&dep_dir)?;
+            let mut dep_config = Config::load_package(&dep_dir)?;
             dep_config.profile = config.profile;
             let dep_cfg = super::common::dependency_cfg_context(
                 &root.cfg,

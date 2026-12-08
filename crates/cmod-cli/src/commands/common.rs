@@ -787,6 +787,9 @@ pub fn ensure_dep_on_disk(
     offline: bool,
     shell: &cmod_core::shell::Shell,
 ) -> Result<Option<PathBuf>, cmod_core::error::CmodError> {
+    // Its name names its directory: never `..` or a drive.
+    cmod_core::types::check_dependency_name(&pkg.name)
+        .map_err(|reason| CmodError::InvalidManifest { reason })?;
     // Try finding it on disk first
     if let Some(d) = find_dep_on_disk(vendor_dir, deps_dir, &pkg.name) {
         if d.join("cmod.toml").exists() {
@@ -848,7 +851,7 @@ pub fn ensure_dep_on_disk(
     );
 
     std::fs::create_dir_all(deps_dir)?;
-    let repo = cmod_resolver::git::fetch_repo(&repo_url, &dest)?;
+    let repo = cmod_resolver::git::fetch_checkout(&repo_url, deps_dir, &dest)?;
 
     let oid =
         git2::Oid::from_str(&commit_hex).map_err(|e| cmod_core::error::CmodError::GitError {
@@ -903,6 +906,21 @@ struct DependencyWalk {
     /// Every manifest the walk read, the roots' included, by canonical
     /// directory: the [`FeaturePlan`] reads them from here.
     manifests: HashMap<PathBuf, Manifest>,
+    /// The directory of each path dependency a fetched package declares
+    /// (in its checkout), `None` when it has no `cmod.toml` there: the
+    /// build builds it like a git dependency, as nothing else does, and
+    /// looks for it nowhere else. The roots' own path dependencies are
+    /// built with them.
+    fetched_paths: HashMap<String, Option<PathBuf>>,
+}
+
+/// A dependency the walk has yet to visit.
+struct Queued {
+    name: String,
+    /// The directory of a path dependency.
+    path_dir: Option<PathBuf>,
+    /// The checkout of the fetched package the path dependency is in.
+    checkout: Option<PathBuf>,
 }
 
 impl DependencyWalk {
@@ -918,6 +936,10 @@ impl DependencyWalk {
     /// about a package the walk reached, so a package only another target
     /// uses is never fetched. A package whose manifest cannot be read keeps
     /// every dependency the lockfile lists for it.
+    ///
+    /// A path dependency is in its declarer's directory; one a fetched
+    /// package declares must stay inside its checkout, as the resolver
+    /// requires ([`cmod_resolver::resolver::path_dependency_dir`]).
     fn new(
         roots: &[(Manifest, PathBuf)],
         lockfile: Option<&Lockfile>,
@@ -925,12 +947,16 @@ impl DependencyWalk {
         mut checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
     ) -> Result<Self, CmodError> {
         let mut walk = DependencyWalk::default();
-        let mut queue: Vec<(String, Option<PathBuf>)> = Vec::new();
+        let mut queue: Vec<Queued> = Vec::new();
 
+        // Queue what `manifest`, in `dir` (in the fetched checkout
+        // `fetched`, if any), uses.
         let follow = |manifest: &Manifest,
                       dir: &Path,
-                      queue: &mut Vec<(String, Option<PathBuf>)>,
-                      seeds: &mut BTreeSet<String>| {
+                      fetched: Option<&Path>,
+                      queue: &mut Vec<Queued>,
+                      seeds: &mut BTreeSet<String>|
+         -> Result<(), CmodError> {
             let used = manifest.dependencies_for(ctx);
             for name in manifest.all_dependencies().keys() {
                 if !used.contains_key(name) {
@@ -939,24 +965,50 @@ impl DependencyWalk {
             }
             // Reversed so the walk pops them in key order.
             for (name, dep) in used.into_iter().rev() {
-                queue.push((name, dep.path().map(|p| dir.join(p))));
+                let path_dir = match dep.path() {
+                    Some(path) => Some(cmod_resolver::resolver::path_dependency_dir(
+                        fetched, dir, &name, path,
+                    )?),
+                    None => None,
+                };
+                queue.push(Queued {
+                    name,
+                    checkout: path_dir.as_ref().and(fetched.map(Path::to_path_buf)),
+                    path_dir,
+                });
             }
+            Ok(())
         };
 
         for (manifest, dir) in roots {
-            follow(manifest, dir, &mut queue, &mut walk.seeds);
+            follow(manifest, dir, None, &mut queue, &mut walk.seeds)?;
             walk.manifests.insert(canonical(dir), manifest.clone());
         }
 
-        while let Some((name, path_dir)) = queue.pop() {
+        while let Some(Queued {
+            name,
+            path_dir,
+            checkout: path_checkout,
+        }) = queue.pop()
+        {
             if !walk.active.insert(name.clone()) {
                 continue;
             }
             let pkg = lockfile.and_then(|lock| lock.find_package(&name));
-            let dir = match (path_dir, pkg) {
-                (Some(dir), _) => Some(dir),
-                (None, Some(pkg)) if is_fetched(pkg) => checkout(pkg)?,
-                (None, _) => None,
+            // The directory, and the fetched checkout it is in.
+            let (dir, fetched) = match (path_dir, pkg) {
+                (Some(dir), _) => {
+                    if path_checkout.is_some() {
+                        let built = dir.join("cmod.toml").is_file().then(|| dir.clone());
+                        walk.fetched_paths.insert(name.clone(), built);
+                    }
+                    (Some(dir), path_checkout)
+                }
+                (None, Some(pkg)) if is_fetched(pkg) => {
+                    let dir = checkout(pkg)?;
+                    (dir.clone(), dir)
+                }
+                (None, _) => (None, None),
             };
             match dir.filter(|d| d.join("cmod.toml").is_file()) {
                 Some(dir) => {
@@ -965,14 +1017,24 @@ impl DependencyWalk {
                         Some(manifest) => manifest.clone(),
                         None => Manifest::load(&dir.join("cmod.toml"))?,
                     };
-                    follow(&manifest, &dir, &mut queue, &mut walk.seeds);
+                    follow(
+                        &manifest,
+                        &dir,
+                        fetched.as_deref(),
+                        &mut queue,
+                        &mut walk.seeds,
+                    )?;
                     walk.manifests.insert(key, manifest);
                 }
                 // Without its manifest, every locked dependency counts.
                 None => {
                     if let Some(pkg) = pkg {
                         for dep in pkg.deps.iter().rev() {
-                            queue.push((dep.clone(), None));
+                            queue.push(Queued {
+                                name: dep.clone(),
+                                path_dir: None,
+                                checkout: None,
+                            });
                         }
                     }
                 }
@@ -1057,6 +1119,11 @@ impl BuildPackages {
             checkouts.insert(pkg.name.clone(), dir.clone());
             Ok(dir)
         })?;
+        // A fetched package's path dependencies are built where the walk
+        // found them, in its checkout, or not at all.
+        for (name, dir) in &walk.fetched_paths {
+            checkouts.entry(name.clone()).or_insert_with(|| dir.clone());
+        }
         Ok(BuildPackages {
             root: config.root.clone(),
             walk,
@@ -1257,7 +1324,7 @@ pub fn collect_path_dep_artifacts(
             continue;
         }
 
-        let mut dep_config = Config::load(&dep_path)?;
+        let mut dep_config = Config::load_package(&dep_path)?;
         dep_config.profile = config.profile;
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
@@ -1335,7 +1402,7 @@ pub fn collect_dep_artifacts(
         };
 
         // Load dep config to determine build dir and include dirs
-        let mut dep_config = Config::load(&dep_dir)?;
+        let mut dep_config = Config::load_package(&dep_dir)?;
         dep_config.profile = config.profile;
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
@@ -2030,6 +2097,83 @@ mod tests {
         assert_eq!(
             picked.checkout(&other.unwrap(), base, || Ok(None)).unwrap(),
             None
+        );
+    }
+
+    /// A path dependency of a fetched package is found in its checkout and
+    /// handed to the build like a git package; the root's own path
+    /// dependencies are not (they are built with the root). One that leaves
+    /// the checkout, as a lock from an earlier cmod can still list, fails
+    /// the walk.
+    #[test]
+    fn build_packages_find_path_dependencies_in_checkouts() {
+        let tmp = TempDir::new().unwrap();
+        let app = tmp.path().join("app");
+        manifest(
+            &app,
+            "[dependencies]\n\"github.com/acme/g\" = \"^1\"\nlocal = { path = 'local' }\n",
+        );
+        manifest(&app.join("local"), "");
+        let config = Config::load(&app).unwrap();
+        let checkout = tmp.path().join("checkouts/g");
+        manifest(&checkout, "[dependencies]\nsub = { path = 'sub' }\n");
+        manifest(&checkout.join("sub"), "");
+        let mut sub = locked("sub", &[]);
+        sub.name = "sub".into();
+        sub.repo = Some("path:sub".into());
+        let mut local = locked("local", &[]);
+        local.name = "local".into();
+        local.repo = Some("path:local".into());
+        let mut g = locked("g", &[]);
+        g.deps = vec!["sub".into()];
+        let lock = lock_of(vec![g, sub, local]);
+        let walk = |lock: &Lockfile| {
+            BuildPackages::new(&config, &CfgContext::platform(LINUX), Some(lock), |_| {
+                Ok(Some(checkout.clone()))
+            })
+        };
+
+        let picked = walk(&lock).unwrap();
+        let find = |name: &str| {
+            picked
+                .checkout(&config, lock.find_package(name).unwrap(), || Ok(None))
+                .unwrap()
+        };
+        assert_eq!(find("sub"), Some(checkout.join("sub")));
+        assert_eq!(find("local"), None);
+
+        // A path dependency of the checkout without a manifest there is not
+        // built: not from its directory (where a manifest above it would be
+        // found instead), nor from anywhere else its name is found.
+        manifest(
+            &checkout,
+            "[dependencies]\nsub = { path = 'sub' }\ngone = { path = 'sub/gone' }\n",
+        );
+        let mut gone = locked("gone", &[]);
+        gone.name = "gone".into();
+        gone.repo = Some("path:sub/gone".into());
+        let mut lock = lock.clone();
+        lock.upsert_package(gone);
+        let mut g = lock.find_package("github.com/acme/g").unwrap().clone();
+        g.deps = vec!["gone".into(), "sub".into()];
+        lock.upsert_package(g);
+        let picked = walk(&lock).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        let found = picked
+            .checkout(&config, lock.find_package("gone").unwrap(), || {
+                Ok(Some(elsewhere.clone()))
+            })
+            .unwrap();
+        assert_eq!(found, None);
+
+        manifest(
+            &checkout,
+            "[dependencies]\nsub = { path = '../../outside' }\n",
+        );
+        let err = walk(&lock).unwrap_err().to_string();
+        assert!(
+            err.contains("'sub'") && err.contains("must stay inside its checkout"),
+            "{err}"
         );
     }
 

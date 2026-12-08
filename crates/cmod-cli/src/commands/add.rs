@@ -148,7 +148,11 @@ fn parse_dep_specifier(spec: &str) -> (String, Option<String>) {
 }
 
 /// Validate that a Git URL is reachable by attempting to list remote refs.
+///
+/// A URL that could name two hosts ([`cmod_core::types::normalize_repo_url`])
+/// is refused before anything connects to it.
 fn validate_git_url(url: &str) -> Result<(), CmodError> {
+    cmod_core::types::normalize_repo_url(url)?;
     // Use git2 to check if the remote is reachable
     match git2::Repository::init_bare(tempfile::TempDir::new()?.path()) {
         Ok(repo) => {

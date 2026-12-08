@@ -6,7 +6,7 @@
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::LockedPackage;
 use cmod_core::manifest::Security;
-use cmod_core::types::sanitize_package_name_for_path;
+use cmod_core::types::{normalize_repo_url, sanitize_package_name_for_path};
 
 use crate::trust::TrustDb;
 use crate::verify::{verify_locked_package, SignatureStatus};
@@ -247,36 +247,50 @@ impl Default for SecurityPolicy {
 
 /// Match a URL against a glob-like source pattern.
 ///
-/// Supports:
-/// - `github.com/*` → matches any repo on github.com
-/// - `github.com/myorg/*` → matches any repo under myorg
-/// - `*` → matches everything
+/// Both are parsed strictly and compared as the resolver compares
+/// repositories ([`normalize_repo_url`]), so a scheme, a user,
+/// `git@host:path`, the host's case and a trailing `/` or `.git` make no
+/// difference, and then matched segment by segment: the host (with its
+/// port) exactly, then each path segment. Supports:
+/// - `github.com/*` → matches any repo on github.com (not `github.com.evil.com`)
+/// - `github.com/myorg/*` → matches any repo under myorg (not `myorg2`)
+/// - `*` → matches every URL that parses, and every path dependency
 /// - Exact URL match
+///
+/// A `*` anywhere else (`github.com*`, `github.com/org*`) matches nothing,
+/// as does a URL or pattern that does not parse.
+///
+/// A path dependency's lock entry (`path:../sibling`) is no URL: nothing
+/// clones it, so it is not parsed as one, and only `*` matches it.
 fn source_matches_pattern(url: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim();
+    if url.starts_with("path:") {
+        return pattern == "*";
+    }
+    let Ok(url) = normalize_repo_url(url) else {
+        return false;
+    };
     if pattern == "*" {
         return true;
     }
-
-    // Normalize: strip https:// prefix for comparison
-    let url_normalized = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .trim_end_matches(".git");
-
-    let pattern_normalized = pattern
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-
-    // Handle trailing wildcard
-    if let Some(prefix) = pattern_normalized.strip_suffix('*') {
-        let prefix = prefix.trim_end_matches('/');
-        return url_normalized.starts_with(prefix);
+    // `prefix/*`: the repositories below `prefix`.
+    let (prefix, below) = match pattern.strip_suffix("/*") {
+        Some(prefix) => (prefix, true),
+        None => (pattern, false),
+    };
+    if prefix.contains('*') {
+        return false;
     }
-
-    // Exact match
-    url_normalized == pattern_normalized
+    let Ok(prefix) = normalize_repo_url(prefix) else {
+        return false;
+    };
+    let url: Vec<&str> = url.split('/').collect();
+    let prefix: Vec<&str> = prefix.split('/').collect();
+    if below {
+        url.len() > prefix.len() && url.starts_with(&prefix)
+    } else {
+        url == prefix
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +336,65 @@ mod tests {
             "https://github.com/fmtlib/fmt.git",
             "github.com/fmtlib/fmt"
         ));
+    }
+
+    /// Patterns match as the resolver compares repositories: SSH and
+    /// HTTPS URLs of one repository are the same source, and `org/*` is
+    /// the repositories under `org`, not every name starting with it.
+    #[test]
+    fn test_source_matches_pattern_normalised() {
+        for url in [
+            "git@github.com:myorg/lib.git",
+            "ssh://git@github.com/myorg/lib",
+            "https://GitHub.com/myorg/lib/",
+        ] {
+            assert!(source_matches_pattern(url, "github.com/myorg/*"), "{url}");
+            assert!(
+                source_matches_pattern(url, "https://github.com/myorg/lib.git"),
+                "{url}"
+            );
+        }
+        assert!(!source_matches_pattern(
+            "https://github.com/myorg2/lib",
+            "github.com/myorg/*"
+        ));
+        assert!(!source_matches_pattern(
+            "https://github.com/MyOrg/lib",
+            "github.com/myorg/*"
+        ));
+    }
+
+    /// A pattern matches the strictly parsed host and path segment by
+    /// segment, never as a string prefix: `github.com*` used to match
+    /// `github.com.evil.com/...` and `github.com/org*` the repositories of
+    /// `org-evil`. A `*` that is not the whole last segment matches nothing,
+    /// and neither does a URL that does not parse.
+    #[test]
+    fn test_source_matches_pattern_by_host_and_segments() {
+        for (url, pattern) in [
+            ("https://github.com.evil.com/x", "github.com*"),
+            ("https://github.com:8443/x", "github.com*"),
+            ("https://github.com/myorg-evil/x", "github.com/myorg*"),
+            ("https://github.com/myorg/x", "github.com/my*/x"),
+            ("https://github.com/myorg", "github.com/myorg/*"),
+            ("https://github.com/myorg/../evil/x", "github.com/myorg/*"),
+            ("https://evil.com?@github.com/myorg/x", "github.com/myorg/*"),
+            ("git@evil.com:github.com/myorg/x", "github.com/myorg/*"),
+            ("https://github.com/myorg/x", "github.com/myorg/../*"),
+            ("https://evil.com?@good.com/x", "*"),
+        ] {
+            assert!(!source_matches_pattern(url, pattern), "{url} {pattern}");
+        }
+        for (url, pattern) in [
+            ("https://github.com/myorg/x", "github.com/*"),
+            ("https://github.com/myorg/x", "github.com/myorg/*"),
+            ("https://github.com/myorg/sub/x", "github.com/myorg/*"),
+            ("git@GitHub.com:myorg/x.git", "https://github.com/myorg/*"),
+            ("https://github.com/myorg/x", "git@github.com:myorg/x"),
+            ("https://evil.com/x", "*"),
+        ] {
+            assert!(source_matches_pattern(url, pattern), "{url} {pattern}");
+        }
     }
 
     #[test]
@@ -386,6 +459,44 @@ mod tests {
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].package, "bad-dep");
         assert_eq!(violations[0].severity, ViolationSeverity::Error);
+    }
+
+    /// A path dependency's lock entry (`path:../x`) is no git URL, and
+    /// nothing clones it: `*` allows it, as it did before URLs were parsed,
+    /// while a narrower pattern still does not.
+    #[test]
+    fn test_enforce_star_allows_path_dependencies() {
+        let package = |repo: &str| LockedPackage {
+            name: "sibling".to_string(),
+            version: "0.1.0".to_string(),
+            source: Some("git".to_string()),
+            repo: Some(repo.to_string()),
+            commit: Some("local".to_string()),
+            hash: Some("local".to_string()),
+            toolchain: None,
+            targets: std::collections::BTreeMap::new(),
+            deps: vec![],
+            features: vec![],
+        };
+        let packages = vec![
+            package("path:../sibling"),
+            package("path:..\\sibling"),
+            package("path:C:\\src\\sibling"),
+            package("path:libs/local"),
+        ];
+        let star = SecurityPolicy {
+            allowed_sources: vec!["*".to_string()],
+            ..SecurityPolicy::default()
+        };
+        let violations = star.enforce(&packages, std::path::Path::new("/tmp"), None);
+        assert!(violations.is_empty(), "{violations:?}");
+
+        let narrow = SecurityPolicy {
+            allowed_sources: vec!["github.com/*".to_string()],
+            ..SecurityPolicy::default()
+        };
+        let violations = narrow.enforce(&packages, std::path::Path::new("/tmp"), None);
+        assert_eq!(violations.len(), packages.len(), "{violations:?}");
     }
 
     #[test]

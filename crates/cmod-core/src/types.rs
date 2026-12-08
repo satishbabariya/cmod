@@ -135,6 +135,244 @@ pub fn sanitize_package_name_for_path(name: &str) -> String {
     name.replace(['/', '\\'], "_")
 }
 
+/// The checkout directory of the dependency `name` as a filesystem that
+/// ignores case sees it: its sanitised name ([`sanitize_package_name_for_path`])
+/// in lower case. Two names with one key (`a/zz` and `a_zz`, `ZZ` and `zz`)
+/// would share a checkout, so a graph or lock cannot have both.
+///
+/// A dependency name is ASCII and has no NTFS stream (`:`) or short name
+/// (`~1`) in it ([`check_dependency_name`]), so ASCII case folding is all a
+/// filesystem can do to it: no Unicode normalisation, case mapping or
+/// alias makes two keys one directory.
+pub fn dependency_dir_key(name: &str) -> String {
+    sanitize_package_name_for_path(name).to_ascii_lowercase()
+}
+
+/// The error for the dependency names `first` and `second` (declared by
+/// `first_by` and `second_by`, when known), which share a checkout
+/// directory ([`dependency_dir_key`]).
+pub fn shared_checkout_dir(
+    first: &str,
+    first_by: Option<&str>,
+    second: &str,
+    second_by: Option<&str>,
+) -> crate::error::CmodError {
+    let by = |who: Option<&str>| {
+        who.map(|w| format!(" (declared by {})", w))
+            .unwrap_or_default()
+    };
+    crate::error::CmodError::UnresolvableConstraints {
+        name: second.to_string(),
+        reason: format!(
+            "'{}'{} and '{}'{} share the checkout directory '{}': names that differ only \
+             in case, or in `/` or `\\` against `_`, are one directory on some systems, so a \
+             graph cannot have both: rename one of them",
+            first,
+            by(first_by),
+            second,
+            by(second_by),
+            sanitize_package_name_for_path(first)
+        ),
+    }
+}
+
+/// Check that the dependency name `name` names one directory of its own
+/// once sanitised ([`sanitize_package_name_for_path`]), as its checkout in
+/// `build/deps/` or `vendor/` does, on every platform: not empty, no `.` or
+/// `..` (or other all-dot) segment between `/` or `\`, no drive (`C:`), no
+/// control character, and no trailing `.` or space, which Windows drops.
+/// It is ASCII: macOS stores a name in decomposed form and Windows folds
+/// case beyond ASCII, so two non-ASCII names could be one directory there
+/// ([`dependency_dir_key`]). Nor does it have another name on NTFS: no `:`
+/// (`fmt::$INDEX_ALLOCATION` is the directory `fmt`) and no `~` before a
+/// digit (the short name `GITHUB~1.COM` can be `github.com_fmtlib_fmt`).
+///
+/// `Err` says why, for an error naming the manifest.
+pub fn check_dependency_name(name: &str) -> Result<(), String> {
+    let why = if name.is_empty() {
+        Some("it is empty")
+    } else if !name.is_ascii() {
+        Some("it is not ASCII")
+    } else if name
+        .split(['/', '\\'])
+        .any(|segment| !segment.is_empty() && segment.chars().all(|c| c == '.'))
+    {
+        Some("it has a `.` or `..` segment")
+    } else if name.chars().any(char::is_control) {
+        Some("it has a control character")
+    } else if name.ends_with(['.', ' ']) {
+        Some("it ends in `.` or a space")
+    } else if matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
+        Some("it starts with a drive (`C:`)")
+    } else if name.contains(':') {
+        Some("it has a `:`, which names a stream of another file on Windows")
+    } else if name
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+    {
+        Some("it has a `~` before a digit, as a Windows short name (`GITHUB~1.COM`) does")
+    } else {
+        None
+    };
+    match why {
+        Some(why) => Err(format!(
+            "dependency name '{}' cannot name its directory in build/deps/: {}",
+            name, why
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The repository a git URL names, for comparing URLs: without the scheme
+/// (`https`, `http`, `ssh`, `git`, `file`) or a user, `git@host:path` as
+/// `host/path`, the host lower-cased, and no trailing `/` or `.git`.
+///
+/// `https://GitHub.com/fmtlib/fmt.git`, `git@github.com:fmtlib/fmt` and
+/// `ssh://git@github.com/fmtlib/fmt/` are all `github.com/fmtlib/fmt`. A
+/// local repository (`file:///srv/Repo`, `/srv/Repo`, `C:/Repo`) keeps its
+/// case. The resolver tells packages apart with it, and `[security]
+/// trusted_sources` matches it.
+///
+/// The URL is parsed strictly, so that the host it yields is the one git
+/// connects to: with a scheme, the authority runs to the first `/` and the
+/// host follows its only `@`; without one, `[user@]host:path` splits at the
+/// first `:`, and `host/path` (no `@`) at the first `/`. A URL that another
+/// parser could read differently, or whose path a server could resolve to
+/// another repository, is an error ([`CmodError::SecurityViolation`])
+/// instead: an unknown scheme, a control character, whitespace, `?`, `#`,
+/// `\` or a percent-escape in a remote URL, more than one `@` in its
+/// authority, a host that is empty, not ASCII letters, digits, `-`, `.` and
+/// `_` (or a bracketed IPv6 address), or starts with `-`, a port that is not
+/// digits, and a `.` or `..` path segment (`..` only, for a local path).
+///
+/// [`CmodError::SecurityViolation`]: crate::error::CmodError::SecurityViolation
+pub fn normalize_repo_url(url: &str) -> Result<String, crate::error::CmodError> {
+    let refuse = |why: &str| crate::error::CmodError::SecurityViolation {
+        reason: format!(
+            "git URL '{}' is ambiguous: {}; write it as `https://host/path` or \
+             `git@host:path`",
+            url.escape_debug(),
+            why
+        ),
+    };
+    if url.chars().any(char::is_control) {
+        return Err(refuse("it has a control character"));
+    }
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if !["https", "http", "ssh", "git", "file"].contains(&scheme.as_str()) {
+                return Err(refuse("its scheme is not https, http, ssh, git or file"));
+            }
+            (Some(scheme), rest)
+        }
+        None => (None, url),
+    };
+    let trim = |s: &str| -> String {
+        let s = s.trim_end_matches('/');
+        let s = s.strip_suffix(".git").unwrap_or(s);
+        s.trim_end_matches('/').to_string()
+    };
+
+    // A local path: `file://`, absolute, relative, or a drive (`C:/`).
+    let bytes = rest.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if scheme.as_deref() == Some("file")
+        || (scheme.is_none() && (rest.starts_with(['/', '.', '\\']) || drive))
+    {
+        if rest.split(['/', '\\']).any(|segment| segment == "..") {
+            return Err(refuse("its path has a `..` segment"));
+        }
+        return Ok(trim(rest));
+    }
+
+    // A remote URL.
+    if url.chars().any(char::is_whitespace) {
+        return Err(refuse("it has whitespace"));
+    }
+    if let Some(c) = url.chars().find(|c| matches!(c, '?' | '#' | '\\')) {
+        return Err(refuse(&format!("it has a `{}`", c)));
+    }
+    // The authority and the path: with a scheme, the path starts at the
+    // first `/`; without, at the first `:` if it comes before any `/`
+    // (`[user@]host:path`), else at the first `/` (`host/path`).
+    let (authority, path, scp) = match scheme {
+        Some(_) => {
+            let at = rest.find('/').unwrap_or(rest.len());
+            (&rest[..at], &rest[at..], false)
+        }
+        None => {
+            let slash = rest.find('/').unwrap_or(rest.len());
+            match rest.find(':').filter(|&colon| colon < slash) {
+                Some(colon) => (&rest[..colon], &rest[colon + 1..], true),
+                None => (&rest[..slash], &rest[slash..], false),
+            }
+        }
+    };
+    let host_port = match authority.split('@').collect::<Vec<_>>()[..] {
+        [host_port] => host_port,
+        // git reads `user@host/path` as a local path.
+        [_, _] if scheme.is_none() && !scp => {
+            return Err(refuse("it has a user but no scheme or `host:path`"));
+        }
+        [_, host_port] => host_port,
+        _ => return Err(refuse("its authority has more than one `@`")),
+    };
+    // The host and what follows it (`:port`), a bracketed IPv6 address
+    // whole. `user@host:path` has no port.
+    let host_end = match host_port.strip_prefix('[') {
+        Some(v6) if !scp => match v6.find(']') {
+            Some(close) => close + 2,
+            None => return Err(refuse("its host has no closing `]`")),
+        },
+        _ => host_port.find(':').unwrap_or(host_port.len()),
+    };
+    let (host, port) = host_port.split_at(host_end);
+    let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(addr) => {
+            !addr.is_empty()
+                && addr
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        }
+        None => {
+            !host.is_empty()
+                && !host.starts_with('-')
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        }
+    };
+    if !host_ok {
+        return Err(refuse(&format!("'{}' is not a host name", host)));
+    }
+    if let Some(digits) = port.strip_prefix(':') {
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return Err(refuse(&format!("'{}' is not a port", digits)));
+        }
+    } else if !port.is_empty() {
+        return Err(refuse(&format!("'{}' follows the host", port)));
+    }
+    if path.contains('%') {
+        return Err(refuse("its path has a percent-escape"));
+    }
+    if path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(refuse("its path has a `.` or `..` segment"));
+    }
+    let separator = if scp { "/" } else { "" };
+    Ok(trim(&format!(
+        "{}{}{}{}",
+        host.to_ascii_lowercase(),
+        port,
+        separator,
+        path
+    )))
+}
+
 /// The kind of C++ module unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,6 +689,180 @@ pub fn is_usable_cpp_identifier(ident: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ─── normalize_repo_url ─────────────────────────────────────
+
+    #[test]
+    fn normalize_repo_url_names_one_repository_one_way() {
+        for url in [
+            "https://github.com/fmtlib/fmt",
+            "https://GitHub.com/fmtlib/fmt.git",
+            "http://github.com/fmtlib/fmt/",
+            "ssh://git@github.com/fmtlib/fmt.git",
+            "git://github.com/fmtlib/fmt",
+            "git@github.com:fmtlib/fmt.git",
+            "github.com/fmtlib/fmt",
+            "HTTPS://user@GITHUB.COM/fmtlib/fmt.git/",
+        ] {
+            assert_eq!(
+                normalize_repo_url(url).unwrap(),
+                "github.com/fmtlib/fmt",
+                "{url}"
+            );
+        }
+        // The path keeps its case; a port stays.
+        assert_eq!(
+            normalize_repo_url("https://GitHub.com/FmtLib/Fmt").unwrap(),
+            "github.com/FmtLib/Fmt"
+        );
+        assert_eq!(
+            normalize_repo_url("ssh://git@host:2222/a/b.git").unwrap(),
+            "host:2222/a/b"
+        );
+    }
+
+    #[test]
+    fn normalize_repo_url_keeps_local_paths() {
+        assert_eq!(
+            normalize_repo_url("file:///srv/Repos/a.git").unwrap(),
+            "/srv/Repos/a"
+        );
+        assert_eq!(
+            normalize_repo_url("file:///C:/Repos/A/").unwrap(),
+            "/C:/Repos/A"
+        );
+        assert_eq!(normalize_repo_url("/srv/Repos/a/").unwrap(), "/srv/Repos/a");
+        assert_eq!(normalize_repo_url("C:/Repos/A").unwrap(), "C:/Repos/A");
+        assert_eq!(normalize_repo_url("./Repo").unwrap(), "./Repo");
+        assert_ne!(
+            normalize_repo_url("file:///tmp/good").unwrap(),
+            normalize_repo_url("file:///tmp/evil").unwrap()
+        );
+    }
+
+    /// The host a URL names is the one git connects to, and a URL that a
+    /// URL parser and git could read as two hosts, or whose path a server
+    /// could resolve to another repository, is refused rather than
+    /// normalised: `?`, `#`, `\` or whitespace, two `@` in the authority, a
+    /// `.` or `..` path segment, a percent-escape, an unknown scheme, or no
+    /// host.
+    #[test]
+    fn normalize_repo_url_rejects_ambiguous_urls() {
+        for url in [
+            "https://evil.com?@good.com/x",
+            "https://evil.com#@good.com/x",
+            "https://evil.com\\@good.com/x",
+            "ssh://git@evil.com?@good.com/x",
+            "https://a@b@good.com/x",
+            "git@a@good.com:x",
+            "https://github.com/org/../evil/x",
+            "https://github.com/org/./x",
+            "git@github.com:org/../evil/x",
+            "github.com/org/../evil/x",
+            "https://github.com/org/%2e%2e/evil/x",
+            "https://github.com/org/x?ref=main",
+            "https://github.com/org/x#main",
+            "https://git hub.com/x",
+            "https://github.com/x\n",
+            " https://github.com/x",
+            "ftp://github.com/x",
+            "https:///x",
+            "https://github.com:/x",
+            "https://github.com:22a/x",
+            "https://-oProxyCommand=evil/x",
+            "git@-oProxyCommand=evil:x",
+            "git@evil.com/x",
+            "https://g\u{ed}thub.com/x",
+            "file:///srv/a/../b",
+            "/srv/a/../b",
+        ] {
+            let err = normalize_repo_url(url).unwrap_err();
+            assert!(
+                matches!(err, crate::error::CmodError::SecurityViolation { .. }),
+                "{url:?}: {err}"
+            );
+        }
+    }
+
+    /// What is left names the host git connects to: the one after the
+    /// only `@` of the authority, and for `user@host:path`, the one before
+    /// the first `:`.
+    #[test]
+    fn normalize_repo_url_names_the_host_git_connects_to() {
+        for (url, key) in [
+            ("https://good.com@evil.com/x", "evil.com/x"),
+            ("git@evil.com:good.com/x", "evil.com/good.com/x"),
+            ("git@evil.com:a@good.com/x", "evil.com/a@good.com/x"),
+            ("ssh://git@[::1]:22/x.git", "[::1]:22/x"),
+            ("https://user:t0ken@GitHub.com/a/b", "github.com/a/b"),
+        ] {
+            assert_eq!(normalize_repo_url(url).unwrap(), key, "{url}");
+        }
+    }
+
+    // ─── check_dependency_name ──────────────────────────────────
+
+    #[test]
+    fn check_dependency_name_takes_one_directory() {
+        for name in [
+            "fmt",
+            "github.com/fmtlib/fmt",
+            "github.com\\fmtlib\\fmt",
+            "my-lib_2",
+            "a.b",
+            "a~b",
+            "~x",
+        ] {
+            assert!(check_dependency_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "", ".", "..", "...", "../x", "a/../b", "a/./b", "a\\..\\b", "./a", "C:", "c:x",
+            "Z:/x", "a.", "a ", "a\0b", "a\nb",
+        ] {
+            assert!(check_dependency_name(name).is_err(), "{name:?}");
+        }
+    }
+
+    /// NTFS opens one directory under several names that differ in more
+    /// than case: `fmt::$INDEX_ALLOCATION` (a stream of `fmt`) is `fmt`, and
+    /// with 8.3 names on, `GITHUB~1.COM` can be `github.com_fmtlib_fmt`.
+    /// [`dependency_dir_key`] cannot see either, so no name has a `:` or a
+    /// `~` before a digit.
+    #[test]
+    fn check_dependency_name_has_no_ntfs_alias() {
+        for name in [
+            "fmt::$INDEX_ALLOCATION",
+            "fmt:$I30:$INDEX_ALLOCATION",
+            "fmt:x",
+            "https://github.com/fmtlib/fmt",
+            "git.example.com:8443/org/x",
+            "GITHUB~1.COM",
+            "github~1.com",
+            "org/LIB~12",
+            "a~9b",
+        ] {
+            assert!(check_dependency_name(name).is_err(), "{name:?}");
+        }
+    }
+
+    /// A dependency name is ASCII: a filesystem that normalises Unicode
+    /// (macOS stores `é` as `e` + U+0301) or folds case beyond ASCII
+    /// (Windows) would otherwise give two names one checkout directory,
+    /// which [`dependency_dir_key`] cannot see.
+    #[test]
+    fn check_dependency_name_is_ascii() {
+        for name in [
+            "caf\u{e9}",
+            "cafe\u{301}",
+            "\u{131}d",
+            "github.com/org/caf\u{e9}",
+            "\u{ff21}",
+        ] {
+            let err = check_dependency_name(name).unwrap_err();
+            assert!(err.contains("ASCII"), "{name:?}: {err}");
+        }
+        assert_eq!(dependency_dir_key("GitHub.com/A_b"), "github.com_a_b");
+    }
 
     // ─── ModuleId ───────────────────────────────────────────────
 

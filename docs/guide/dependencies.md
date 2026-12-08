@@ -18,6 +18,16 @@ When you run `cmod resolve`, cmod:
 3. Selects the best version matching your constraint
 4. Records the exact commit hash in `cmod.lock`
 
+### One name, one package
+
+A dependency name is one package across the whole graph: `cmod.lock` holds one entry per name. Every declaration of a name, the root's and every dependency's, must name the same repository or path, and accept the version chosen for it; otherwise `cmod resolve` fails and names both declarations. Repositories are compared without the scheme or a user, with `git@host:path` read as `host/path`, the host's case ignored and no trailing `/` or `.git`, so `https://github.com/fmtlib/fmt.git` and `git@github.com:fmtlib/fmt` are the same repository. URLs are parsed strictly, so the host compared is the one git connects to, and a URL that could name two hosts or two repositories is refused (exit code 3) before anything is fetched: one with `?`, `#`, `\`, whitespace or a percent-escape, more than one `@` before the host, a `.` or `..` path segment, or a host that is not plain ASCII. Write git URLs as `https://host/path` or `git@host:path`.
+
+The resolver picks a version the first time it meets a name, within the root manifest's own requirement or `rev`/`tag` pin on that name when it has one. So when two dependencies disagree on a version, constrain the name in the root to one both accept.
+
+A name the root manifest declares is its package whatever features are on: a dependency's declaration of it, even of an optional dependency of the root that no feature enables, must name the same repository or path.
+
+A name also names its checkout, `build/deps/<name>` with `/` and `\` replaced by `_`. So a name is ASCII, and cannot have a `.` or `..` segment, a `:` (so no drive, port or scheme: write `name = { git = "https://host:8443/org/x" }` instead) or a `~` before a digit, which NTFS reads as another name of a directory (`fmt::$INDEX_ALLOCATION`, the short name `GITHUB~1.COM`), or end in `.` or a space, and a graph cannot have two names that share a checkout: names that differ only in case, or in `/` against `_` (`a/zz` and `a_zz`), fail the resolve.
+
 ## Version Constraints
 
 cmod uses [Semantic Versioning](https://semver.org/) (semver). Version constraints specify which versions are acceptable.
@@ -89,6 +99,8 @@ Produces:
 my-utils = { path = "./libs/utils" }
 ```
 
+A path is relative to the manifest that declares it. A git dependency can use its own sub-packages by path (`sub = { path = "sub" }` in its `cmod.toml`): they are resolved and built in its checkout and locked as declared (`repo = "path:sub"`). Such a path must stay inside the dependency's repository: an absolute path, `..` that climbs out of it, or a link that leads out of it (or nowhere), even above a directory that does not exist, is a security error (exit code 3). A path dependency without a `cmod.toml` in its own directory is not built. A path dependency's own `cmod.lock` is read for its dependencies only when it is in your project's tree: one committed inside a git dependency is ignored, so a fetched package cannot pin what your build gets.
+
 ### With features
 
 ```bash
@@ -122,6 +134,8 @@ cmod resolve --locked
 ```
 
 If the lockfile is missing or outdated, the command fails with exit code 2 instead of silently updating. This is recommended for CI pipelines.
+
+The check covers every package reachable from the root, not only the root's own dependencies: each must be locked at a version or pin every declaration of it accepts, and each package's locked `deps` must name what its manifest declares. A dependency's manifest is read from its directory or its checkout in `build/deps/` when that is at the locked commit; nothing is fetched to check, and without the manifest, the packages its lock entry lists must be locked.
 
 ### Pinned dependencies (`branch`, `rev`, `tag`)
 
