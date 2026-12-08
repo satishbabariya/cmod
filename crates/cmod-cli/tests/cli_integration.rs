@@ -3480,10 +3480,11 @@ fn calc_with_tool(dir: &Path, step: Option<&str>) -> std::path::PathBuf {
 }
 
 /// ADR 0006: a local package's tool step is locked, and run by `cmod
-/// build` (see `real_projects`); `cmod emit-cmake` cannot export one yet,
-/// and fails up front naming the package and the step, writing nothing.
+/// build` (see `real_projects`); `cmod emit-cmake` exports it as a custom
+/// command and its tool as an executable with `MKINC_EXECUTABLE`, and
+/// builds, runs and asks no compiler for anything.
 #[test]
-fn test_tool_steps_are_locked_and_refused_by_emit_cmake() {
+fn test_tool_steps_are_locked_and_exported_by_emit_cmake() {
     let tmp = TempDir::new().unwrap();
     let calc = calc_with_tool(
         tmp.path(),
@@ -3492,21 +3493,28 @@ fn test_tool_steps_are_locked_and_refused_by_emit_cmake() {
              outputs = [\"calc/ops.inc\"]",
         ),
     );
-    // A host triple, so that nothing asks a compiler for one.
+    // No compiler anywhere: emit-cmake must not need one.
     let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
         .arg("emit-cmake")
         .current_dir(&calc)
-        .env("HOST_TARGET", "x86_64-unknown-linux-gnu")
+        .env("CXX", tmp.path().join("no-such-compiler"))
         .output()
         .unwrap();
-    let err = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "emit-cmake succeeded");
     assert!(
-        err.contains("calc: [[generate]] step 1 (`calc/ops.inc`) runs the tool `mkinc`")
-            && err.contains("`cmod emit-cmake` cannot export [[generate]] steps with `tool` yet"),
-        "{err}"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!calc.join("CMakeLists.txt").exists());
+    let text = fs::read_to_string(calc.join("CMakeLists.txt")).unwrap();
+    for line in [
+        "add_executable(mkinc)\n",
+        "set(MKINC_EXECUTABLE \"\" CACHE FILEPATH ",
+        "add_executable(calc)\n",
+        "  COMMAND \"${_CMOD_MKINC_COMMAND}\" \"${CMAKE_CURRENT_SOURCE_DIR}/ops.def\" ",
+        "add_dependencies(calc cmod_steps_calc)\n",
+    ] {
+        assert!(text.contains(line), "{line}\nnot in:\n{text}");
+    }
     assert!(!calc.join("build").exists());
     assert!(!tmp.path().join("mkinc/build").exists());
     // `cmod resolve` locks the tool.
