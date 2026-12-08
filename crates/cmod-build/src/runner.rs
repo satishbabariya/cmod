@@ -71,6 +71,8 @@ pub struct DryRunEntry {
     pub outputs: Vec<PathBuf>,
     /// Why the step would run; `None` when it is up to date.
     pub reason: Option<RebuildReason>,
+    /// Whether the step is part of a host build of a tool (ADR 0006).
+    pub host: bool,
 }
 
 /// What a dry run ([`BuildRunner::with_dry_run`]) would rebuild and why,
@@ -194,6 +196,12 @@ pub struct BuildRunner {
     /// The package's assembly sources (ADR 0005), added to the plan as
     /// object nodes.
     assembly: Vec<PathBuf>,
+    /// Whether this is a host build of a tool (ADR 0006): its dry-run
+    /// entries say so.
+    host: bool,
+    /// Why the link must run whatever its inputs, if it must
+    /// ([`BuildRunner::with_relink`]).
+    relink: Option<RebuildReason>,
 }
 
 /// Outcome of executing a single build node.
@@ -237,7 +245,25 @@ impl BuildRunner {
             dry_run: None,
             file_hashes: Mutex::new(HashMap::new()),
             assembly: Vec::new(),
+            host: false,
+            relink: None,
         }
+    }
+
+    /// Mark this as a host build of a tool (ADR 0006): every entry it adds
+    /// to a dry run's report is marked `host`.
+    pub fn with_host(mut self, host: bool) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Link even when nothing the link reads changed, for `reason`, which
+    /// a dry run reports: a tool whose executable is not the one cmod
+    /// linked is relinked before it runs (ADR 0006), and the link key does
+    /// not hash the output.
+    pub fn with_relink(mut self, reason: Option<RebuildReason>) -> Self {
+        self.relink = reason;
+        self
     }
 
     /// The package's assembly sources (ADR 0005), as
@@ -548,6 +574,7 @@ impl BuildRunner {
                     source: node.source.clone(),
                     outputs: node.outputs.clone(),
                     reason: Some(RebuildReason::Reassembled),
+                    host: self.host,
                 });
                 continue;
             }
@@ -595,6 +622,7 @@ impl BuildRunner {
                 source: node.source.clone(),
                 outputs: node.outputs.clone(),
                 reason,
+                host: self.host,
             });
         }
 
@@ -603,6 +631,8 @@ impl BuildRunner {
             // even when inputs changed too.
             let reason = if self.force_rebuild {
                 Some(RebuildReason::Forced)
+            } else if let Some(relink) = &self.relink {
+                Some(relink.clone())
             } else if !node.outputs.iter().all(|o| o.exists()) {
                 Some(RebuildReason::OutputMissing)
             } else if !rebuilding.is_empty() || dependency_rebuilds {
@@ -623,6 +653,7 @@ impl BuildRunner {
                 source: None,
                 outputs: node.outputs.clone(),
                 reason,
+                host: self.host,
             });
         }
         final_output
@@ -1478,6 +1509,7 @@ impl BuildRunner {
             .unwrap_or_default();
         let key = self.link_key(plan, state, flags_hash);
         let up_to_date = !self.force_rebuild
+            && self.relink.is_none()
             && key.is_some()
             && key == prev_state.link_key
             && link_nodes

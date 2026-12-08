@@ -268,6 +268,12 @@ pub fn print_dry_run(report: &DryRunReport) {
             }
             _ => entry.node_id.clone(),
         };
+        // A unit of a tool's host build (ADR 0006).
+        let what = if entry.host {
+            format!("host {}", what)
+        } else {
+            what
+        };
         match &entry.reason {
             Some(reason) => println!("rebuild     {}: {}", what, reason),
             None => println!("up-to-date  {}", what),
@@ -278,10 +284,13 @@ pub fn print_dry_run(report: &DryRunReport) {
 }
 
 /// Render the `[[generate]]` headers of the package at `root` (whose
-/// manifest is `manifest`) for a build in `cfg` and `profile`, into its
-/// generated include directory (ADR 0003). Runs before the package's
-/// sources are scanned: the scan preprocesses them, so the headers must
-/// exist. Only a header whose content changed is written.
+/// manifest is `manifest`) for a build in `cfg`, into `gen_dir`, its
+/// generated include directory for the build (ADR 0003): for a target build
+/// [`cmod_core::manifest::generated_include_dir`], for a host build the one
+/// under its host directory ([`Config::generated_include_dir`]). Runs
+/// before the package's sources are scanned: the scan preprocesses them,
+/// so the headers must exist. Only a header whose content changed is
+/// written.
 ///
 /// A dry run writes nothing: it adds each header and why it would be
 /// written to the report, which also marks the units that last included it.
@@ -292,7 +301,7 @@ pub fn print_dry_run(report: &DryRunReport) {
 pub(crate) fn generate_package_headers(
     manifest: &cmod_core::manifest::Manifest,
     root: &std::path::Path,
-    profile: Profile,
+    gen_dir: &std::path::Path,
     cfg: &CfgContext,
     origin: PackageOrigin,
     shell: &Shell,
@@ -309,13 +318,12 @@ pub(crate) fn generate_package_headers(
         );
     }
     let vars = manifest.effective_configure(cfg)?;
-    let gen_dir = cmod_core::manifest::generated_include_dir(root, profile);
     let statuses = cmod_build::generate::generate_headers(
         &cmod_build::generate::GenerateInput {
             package: name,
             origin,
             root,
-            gen_dir: &gen_dir,
+            gen_dir,
             // Only templates: a graph with tool steps is refused before
             // anything is generated (`common::reject_tool_steps`).
             entries: &manifest.templates(),
@@ -414,7 +422,7 @@ fn make_remote_cache(
 /// `[build]`; its dependencies are evaluated in the same context with their
 /// own features.
 #[allow(clippy::too_many_arguments)]
-fn build_module(
+pub(crate) fn build_module(
     config: &Config,
     pkg: &super::common::PackageCfg,
     shell: &Shell,
@@ -434,20 +442,38 @@ fn build_module(
         config, pkg, shell, jobs, force, remote_url, no_cache, dry_run,
     )?;
 
-    // Build vendored/resolved git dependencies and collect their artifacts
-    if let Some(lockfile) = lockfile {
+    // Build vendored/resolved git dependencies and collect their artifacts.
+    // A host build has none: a fetched package in a tool's host closure is
+    // refused before the build starts (ADR 0006).
+    if let Some(lockfile) = lockfile.filter(|_| config.host.is_none()) {
         let ven_artifacts = build_vendored_dependencies(
             config, pkg, lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
         )?;
         dep_artifacts.merge(&ven_artifacts);
     }
 
+    // The tools the package's [[generate]] steps run, built for the host
+    // before its templates (ADR 0006). None yet: a graph with tool steps is
+    // refused before the build starts, until the steps run.
+    let _tools = pkg.host.tools_for(
+        &config.manifest,
+        &config.root,
+        shell,
+        super::host::HostBuildOptions {
+            jobs,
+            force,
+            remote_url,
+            no_cache,
+            dry_run,
+        },
+    )?;
+
     // Generated headers, before anything scans the sources (the root or a
     // path dependency: git dependencies are built elsewhere)
     generate_package_headers(
         &config.manifest,
         &config.root,
-        config.profile,
+        &config.generated_include_dir(),
         &pkg.cfg,
         PackageOrigin::Local,
         shell,
@@ -535,7 +561,9 @@ fn build_module(
         .with_extra_obj_paths(dep_artifacts.objs)
         .with_assembly(assembly)
         .with_shell(Arc::new(Shell::new(shell.verbosity())))
-        .with_dry_run(dry_run.clone());
+        .with_dry_run(dry_run.clone())
+        .with_host(config.host.is_some())
+        .with_relink(pkg.relink.clone());
 
     if let Some(remote) = make_remote_cache(config, remote_url, shell) {
         runner = runner.with_remote_cache(remote);
@@ -651,6 +679,9 @@ fn build_path_dependencies(
         // `[toolchain] target`): the dependency compiles for it, and picks
         // its own target dependencies with it, as the root's walk does.
         dep_config.target = Some(build_triple(config));
+        // A host tool's dependencies are built for the host too, each into
+        // its own host directory (ADR 0006).
+        dep_config.host = config.host.clone();
         use_root_compiler(&mut dep_config, config, dep_name, shell);
         let dep_pkg = dependency_package(&dep_config, config, consumer, dep_name, shell)?;
 
@@ -659,10 +690,8 @@ fn build_path_dependencies(
         artifacts
             .include_dirs
             .extend(super::common::exported_include_dirs(
-                &dep_path,
-                &dep_config.manifest,
+                &dep_config,
                 &dep_pkg.build,
-                dep_config.profile,
             ));
 
         // Load the path dep's own lockfile so its git dependencies get built
@@ -706,7 +735,7 @@ fn build_path_dependencies(
             generate_package_headers(
                 &dep_config.manifest,
                 &dep_config.root,
-                dep_config.profile,
+                &dep_config.generated_include_dir(),
                 &dep_pkg.cfg,
                 PackageOrigin::Local,
                 shell,
@@ -803,6 +832,7 @@ fn build_vendored_dependencies(
                         source: None,
                         outputs: vec![],
                         reason: Some(cmod_build::incremental::RebuildReason::DependencyNotFetched),
+                        host: config.host.is_some(),
                     });
                     continue;
                 }
@@ -843,7 +873,7 @@ fn build_vendored_dependencies(
         generate_package_headers(
             &dep_config.manifest,
             &dep_config.root,
-            dep_config.profile,
+            &dep_config.generated_include_dir(),
             &dep_pkg.cfg,
             PackageOrigin::Fetched,
             shell,
@@ -1041,7 +1071,7 @@ pub(crate) fn member_build(
     generate_package_headers(
         &member.manifest,
         &member.path,
-        config.profile,
+        &cmod_core::manifest::generated_include_dir(&member.path, config.profile),
         &member_cfg,
         PackageOrigin::Local,
         shell,
@@ -1212,7 +1242,7 @@ fn build_workspace(
         generate_package_headers(
             &config.manifest,
             &config.root,
-            config.profile,
+            &config.generated_include_dir(),
             &root.cfg,
             PackageOrigin::Local,
             shell,
@@ -1698,7 +1728,19 @@ pub(crate) fn manifest_compiler(config: &Config) -> Compiler {
 /// the whole graph. The dependency's own `compiler` is only reported. See
 /// `docs/adr/0002-build-dependencies-with-the-root-compiler.md`.
 fn use_root_compiler(dep_config: &mut Config, root: &Config, dep_name: &str, shell: &Shell) {
-    let root_compiler = manifest_compiler(root);
+    use_compiler(dep_config, &manifest_compiler(root), dep_name, shell);
+}
+
+/// Make the package of `dep_config` build with `root_compiler`, the root
+/// package's (see [`use_root_compiler`]); a host tool's build uses it too
+/// (ADR 0006).
+pub(crate) fn use_compiler(
+    dep_config: &mut Config,
+    root_compiler: &Compiler,
+    dep_name: &str,
+    shell: &Shell,
+) {
+    let root_compiler = root_compiler.clone();
     match dep_config.manifest.toolchain.as_mut() {
         Some(tc) => {
             if let Some(declared) = tc.compiler.as_ref().filter(|c| **c != root_compiler) {
@@ -1834,6 +1876,8 @@ fn dependency_package(
         build,
         packages: consumer.packages.clone(),
         features: consumer.features.clone(),
+        host: consumer.host.clone(),
+        relink: None,
     })
 }
 
@@ -1918,9 +1962,8 @@ pub(crate) fn setup_compiler(
 
     // Generated headers first, so a stale checked-in copy under an include
     // directory cannot shadow them (ADR 0003)
-    if let Some(gen) =
-        super::common::generated_include(&config.root, &config.manifest, config.profile)
-    {
+    if !config.manifest.generate.is_empty() {
+        let gen = config.generated_include_dir();
         backend_cfg.extra_flags.push(format!("-I{}", gen.display()));
     }
 

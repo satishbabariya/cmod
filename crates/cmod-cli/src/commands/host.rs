@@ -1,0 +1,1660 @@
+//! Host tools (ADR 0006): which packages run code at build time and where
+//! they come from, the checks a build makes on them before it builds
+//! anything, and host builds of the tools `[[generate]]` steps run.
+//!
+//! A build's [`HostBuilds`] is made with its root ([`PackageCfg::root`])
+//! and shared by every package of the build through its [`PackageCfg`].
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cmod_build::compiler::{BackendConfig, MsvcBackend};
+use cmod_build::host::{self as host_files, ToolState};
+use cmod_build::incremental::RebuildReason;
+use cmod_build::runner::DryRunReport;
+use cmod_core::cfg::CfgContext;
+use cmod_core::config::Config;
+use cmod_core::error::CmodError;
+use cmod_core::lockfile::Lockfile;
+use cmod_core::manifest::{Dependency, Manifest, ToolStep};
+use cmod_core::shell::{Shell, Verbosity};
+use cmod_core::types::{BuildType, Compiler, Profile};
+
+use super::common::{BuildPackages, FeaturePlan, PackageCfg, Side};
+
+/// Where a package that runs at build time comes from (ADR 0006 section
+/// 9): locality is decided by how the build reaches a package, never by
+/// how it is declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// The root, a workspace member, or a path dependency reached only
+    /// through local packages; in `dir`.
+    Local { dir: PathBuf },
+    /// Reached through a git or vendored package, whatever its own
+    /// declaration: `repo` and `commit` are those of the git package it
+    /// is, or whose checkout holds it (a path sub-package), which is
+    /// locked as `via`. `commit` is `None` before the package is locked.
+    Fetched {
+        repo: String,
+        commit: Option<String>,
+        via: String,
+    },
+}
+
+/// Why a package runs at build time.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    /// It declares `[build-dependencies]`, whose tools its `[[generate]]`
+    /// steps run.
+    RunsTools,
+    /// It is a tool: a build-dependency of the package `declarer`.
+    Tool { declarer: String },
+    /// It is in the host closure of the tool `tool`: built for the host
+    /// with it, through `[dependencies]` or `[build-dependencies]`.
+    InClosureOf { tool: String },
+}
+
+/// A package whose code runs on the user's machine during the build (ADR
+/// 0006 section 9): one that runs tools, a tool, or a package in a tool's
+/// host closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildTimePackage {
+    /// Its locked name, or its own name for the root or a member.
+    pub name: String,
+    pub origin: Origin,
+    pub roles: BTreeSet<Role>,
+    /// Its `[[generate]]` tool steps, as `(index, step)`, when its manifest
+    /// was read: a fetched package that is not on disk is known from
+    /// `cmod.lock` alone.
+    pub steps: Vec<(usize, ToolStep)>,
+}
+
+/// A package as [`build_time_packages`] knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum NodeKey {
+    /// A local package, by canonical directory.
+    Dir(PathBuf),
+    /// A fetched one, by locked name.
+    Locked(String),
+}
+
+struct Node {
+    name: String,
+    origin: Origin,
+    dir: Option<PathBuf>,
+    manifest: Option<Manifest>,
+}
+
+/// The edges out of each package on each side: `(side, package, whether
+/// it is a build-dependency)`.
+type Edges = HashMap<(Side, NodeKey), Vec<(Side, NodeKey, bool)>>;
+
+/// One edge out of a package: the name it declares, the declaration (when
+/// its manifest was read) and whether it is a build-dependency.
+struct Edge {
+    name: String,
+    dep: Option<Dependency>,
+    build: bool,
+}
+
+/// The packages a build of `roots` (the root and the workspace members,
+/// each with its directory) runs at build time, with their origin and
+/// roles, in name order: the one place that decides which packages run
+/// code at build time and whether they are local (ADR 0006 section 9).
+///
+/// The graph is followed from the roots through both kinds of edge: on the
+/// target side, the dependencies each manifest has in `cfg` (the build's
+/// context) and its build-dependencies; on the host side, every dependency
+/// of a host package (whatever its target blocks match; the host's triple
+/// is not needed here) and its build-dependencies. A package is local when
+/// it is a root or a path dependency of a local package; anything reached
+/// through a git (or vendored) package is fetched, including a path
+/// sub-package inside its checkout, which reports the checkout's URL.
+///
+/// Nothing is fetched: a git package's manifest is read only from the
+/// checkout the build's walk found (`packages`); a package without one is
+/// followed through `lockfile`'s `deps` and `build_deps`.
+pub fn build_time_packages(
+    roots: &[(Manifest, PathBuf)],
+    packages: &BuildPackages,
+    lockfile: Option<&Lockfile>,
+    cfg: &CfgContext,
+) -> Result<Vec<BuildTimePackage>, CmodError> {
+    let mut nodes: BTreeMap<NodeKey, Node> = BTreeMap::new();
+    let mut edges: Edges = HashMap::new();
+    let mut queue: Vec<(Side, NodeKey)> = Vec::new();
+
+    for (manifest, dir) in roots {
+        let key = NodeKey::Dir(canonical(dir));
+        nodes.entry(key.clone()).or_insert_with(|| Node {
+            name: manifest.package.name.clone(),
+            origin: Origin::Local { dir: dir.clone() },
+            dir: Some(dir.clone()),
+            manifest: Some(manifest.clone()),
+        });
+        queue.push((Side::Target, key));
+    }
+
+    while let Some((side, key)) = queue.pop() {
+        if edges.contains_key(&(side, key.clone())) {
+            continue;
+        }
+        let node = &nodes[&key];
+        let out: Vec<Edge> = match &node.manifest {
+            Some(manifest) => {
+                let deps = match side {
+                    Side::Target => manifest.dependencies_for(cfg),
+                    Side::Host => manifest.all_dependencies(),
+                };
+                let tools = manifest.build_dependencies.clone();
+                deps.into_iter()
+                    .map(|(name, dep)| (name, dep, false))
+                    .chain(tools.into_iter().map(|(name, dep)| (name, dep, true)))
+                    .map(|(name, dep, build)| Edge {
+                        name,
+                        dep: Some(dep),
+                        build,
+                    })
+                    .collect()
+            }
+            None => match lockfile.and_then(|l| l.find_package(&node.name)) {
+                Some(pkg) => pkg
+                    .deps
+                    .iter()
+                    .map(|d| (d, false))
+                    .chain(pkg.build_deps.iter().map(|d| (d, true)))
+                    .map(|(name, build)| Edge {
+                        name: name.clone(),
+                        dep: None,
+                        build,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            },
+        };
+        let mut children = Vec::new();
+        for edge in out {
+            let Some((child_key, child)) = child_node(&nodes[&key], &edge, packages, lockfile)?
+            else {
+                continue;
+            };
+            nodes.entry(child_key.clone()).or_insert(child);
+            let child_side = if edge.build { Side::Host } else { side };
+            children.push((child_side, child_key.clone(), edge.build));
+            queue.push((child_side, child_key));
+        }
+        edges.insert((side, key), children);
+    }
+
+    let mut roles: BTreeMap<NodeKey, BTreeSet<Role>> = BTreeMap::new();
+    for ((_, from), out) in &edges {
+        for (_, tool, _) in out.iter().filter(|(_, _, build)| *build) {
+            roles
+                .entry(from.clone())
+                .or_default()
+                .insert(Role::RunsTools);
+            roles.entry(tool.clone()).or_default().insert(Role::Tool {
+                declarer: nodes[from].name.clone(),
+            });
+            // The tool's host closure.
+            let tool_name = nodes[tool].name.clone();
+            let mut seen = BTreeSet::new();
+            let mut todo = vec![(Side::Host, tool.clone())];
+            while let Some(at) = todo.pop() {
+                for (side, next, _) in edges.get(&at).into_iter().flatten() {
+                    if next != tool && seen.insert(next.clone()) {
+                        roles
+                            .entry(next.clone())
+                            .or_default()
+                            .insert(Role::InClosureOf {
+                                tool: tool_name.clone(),
+                            });
+                        todo.push((*side, next.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut found: Vec<BuildTimePackage> = roles
+        .into_iter()
+        .map(|(key, roles)| {
+            let node = &nodes[&key];
+            BuildTimePackage {
+                name: node.name.clone(),
+                origin: node.origin.clone(),
+                roles,
+                steps: node
+                    .manifest
+                    .iter()
+                    .flat_map(|m| m.tool_steps().map(|(i, s)| (i, s.clone())))
+                    .collect(),
+            }
+        })
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+/// The package `edge` of `parent` leads to, with its key, or `None` when
+/// it cannot be told (a path dependency of a package whose directory is
+/// unknown, or a name neither declared with a path nor locked).
+fn child_node(
+    parent: &Node,
+    edge: &Edge,
+    packages: &BuildPackages,
+    lockfile: Option<&Lockfile>,
+) -> Result<Option<(NodeKey, Node)>, CmodError> {
+    let locked = lockfile.and_then(|l| l.find_package(&edge.name));
+    let path: Option<PathBuf> = match &edge.dep {
+        Some(dep) => dep.path().map(Path::to_path_buf),
+        None => locked
+            .and_then(|pkg| pkg.repo.as_deref()?.strip_prefix("path:"))
+            .map(PathBuf::from),
+    };
+    let load = |dir: &Path| -> Result<Option<Manifest>, CmodError> {
+        let file = dir.join("cmod.toml");
+        if file.is_file() {
+            Manifest::load(&file).map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    if let Some(path) = path {
+        let dir = parent.dir.as_ref().map(|d| d.join(&path));
+        return Ok(Some(match &parent.origin {
+            Origin::Local { .. } => {
+                let Some(dir) = dir else {
+                    return Ok(None);
+                };
+                let manifest = load(&dir)?;
+                (
+                    NodeKey::Dir(canonical(&dir)),
+                    Node {
+                        name: manifest
+                            .as_ref()
+                            .map_or(edge.name.clone(), |m| m.package.name.clone()),
+                        origin: Origin::Local { dir: dir.clone() },
+                        dir: Some(dir),
+                        manifest,
+                    },
+                )
+            }
+            // A path sub-package of a fetched package is fetched, from the
+            // same repository.
+            Origin::Fetched { .. } => {
+                let manifest = match &dir {
+                    Some(dir) => load(dir)?,
+                    None => None,
+                };
+                (
+                    NodeKey::Locked(edge.name.clone()),
+                    Node {
+                        name: edge.name.clone(),
+                        origin: parent.origin.clone(),
+                        dir,
+                        manifest,
+                    },
+                )
+            }
+        }));
+    }
+    let declared_git = match &edge.dep {
+        Some(Dependency::Detailed(d)) => d.git.clone(),
+        _ => None,
+    };
+    if locked.is_none() && edge.dep.is_none() {
+        return Ok(None);
+    }
+    // Only where the build's walk found it: a tool's checkout is never
+    // asked for here.
+    let dir = packages.checkout_of(&edge.name).map(Path::to_path_buf);
+    let manifest = match &dir {
+        Some(dir) => packages.manifest(dir)?,
+        None => None,
+    };
+    Ok(Some((
+        NodeKey::Locked(edge.name.clone()),
+        Node {
+            name: edge.name.clone(),
+            origin: Origin::Fetched {
+                repo: locked
+                    .and_then(|p| p.repo.clone())
+                    .or(declared_git)
+                    .unwrap_or_else(|| edge.name.clone()),
+                commit: locked.and_then(|p| p.commit.clone()),
+                via: edge.name.clone(),
+            },
+            dir,
+            manifest,
+        },
+    )))
+}
+
+/// Refuse a build in which a fetched package runs at build time (ADR 0006
+/// section 9), before anything is built: consent (`[security]
+/// build_tools`) arrives in a later version. The error lists, per package,
+/// its repository and commit and why it runs at build time.
+pub fn refuse_fetched(found: &[BuildTimePackage]) -> Result<(), CmodError> {
+    let fetched: Vec<String> = found
+        .iter()
+        .filter_map(|p| {
+            let Origin::Fetched { repo, commit, via } = &p.origin else {
+                return None;
+            };
+            let at = match commit {
+                Some(c) => format!(" at {}", &c[..12.min(c.len())]),
+                None => String::new(),
+            };
+            let inside = if via != &p.name {
+                format!(", inside {}", via)
+            } else {
+                String::new()
+            };
+            Some(format!(
+                "  {} ({}{}{}): {}",
+                p.name,
+                repo,
+                at,
+                inside,
+                describe_roles(p)
+            ))
+        })
+        .collect();
+    if fetched.is_empty() {
+        return Ok(());
+    }
+    Err(CmodError::SecurityViolation {
+        reason: format!(
+            "fetched packages would run code at build time (ADR 0006):\n{}\n\
+             running a fetched package's tools needs consent ([security] build_tools), \
+             which arrives in a later version of cmod; until then only local packages \
+             (the root, workspace members and path dependencies reached only through \
+             them) may run [[generate]] tool steps or provide tools",
+            fetched.join("\n")
+        ),
+    })
+}
+
+/// Why `p` runs at build time, in words.
+fn describe_roles(p: &BuildTimePackage) -> String {
+    p.roles
+        .iter()
+        .map(|role| match role {
+            Role::RunsTools if p.steps.is_empty() => "declares [build-dependencies]".to_string(),
+            Role::RunsTools => format!(
+                "runs {}",
+                p.steps
+                    .iter()
+                    .map(|(i, s)| format!("{} (`{} {}`)", s.label(*i), s.tool, s.args.join(" ")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Role::Tool { declarer } => format!("is a tool of {}", declarer),
+            Role::InClosureOf { tool } => format!("is in the host closure of the tool {}", tool),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Check that a build whose package `package` has tool steps is native
+/// (ADR 0006 section 5): host tools are built with the build's own
+/// compiler, which this version cannot point at the host when it builds for
+/// another target. `explicit_target` is `--target` or `[toolchain]
+/// target`; without one the build is native. `host_triple` is asked only
+/// when it is needed. Under MSVC, `msvc_cl` is the host and target
+/// directories `cl.exe` is in ([`host_files::msvc_cl_arches`]): a cross
+/// environment is a cross build whatever the target says, and MSVC cross
+/// builds with tools stay unsupported (a cross vcvars environment's `LIB`
+/// and `INCLUDE` are the target's).
+pub fn check_native(
+    package: &str,
+    compiler: &Compiler,
+    explicit_target: Option<&str>,
+    host_triple: impl FnOnce() -> Result<String, CmodError>,
+    msvc_cl: Option<(String, String)>,
+) -> Result<(), CmodError> {
+    let msvc_refusal = |what: String| CmodError::BuildFailed {
+        reason: format!(
+            "{} runs [[generate]] tool steps, and {}: MSVC cross builds with tools are not \
+             supported, as a cross environment's LIB and INCLUDE are the target's, not the \
+             host's (ADR 0006); build the tools natively",
+            package, what
+        ),
+    };
+    if *compiler == Compiler::Msvc {
+        if let Some((host, target)) = msvc_cl.filter(|(h, t)| h != t) {
+            return Err(msvc_refusal(format!(
+                "cl.exe is a cross compiler (Host{}\\{})",
+                host, target
+            )));
+        }
+    }
+    let Some(target) = explicit_target else {
+        return Ok(());
+    };
+    let host = host_triple()?;
+    if host_files::same_platform(target, &host) {
+        return Ok(());
+    }
+    if *compiler == Compiler::Msvc {
+        return Err(msvc_refusal(format!(
+            "this build is for {} while the host is {}",
+            target, host
+        )));
+    }
+    Err(CmodError::BuildFailed {
+        reason: format!(
+            "{} runs [[generate]] tool steps, and this build is for {} while the host is {}: \
+             cross builds with tools are not supported yet (ADR 0006); build without \
+             --target (and without [toolchain] target) for now, or set {} if the host is \
+             not what the compiler says",
+            package,
+            target,
+            host,
+            host_files::HOST_TARGET_VAR
+        ),
+    })
+}
+
+/// What a host build does besides building: the options of the build it is
+/// part of.
+#[derive(Clone, Copy)]
+pub struct HostBuildOptions<'a> {
+    pub jobs: usize,
+    pub force: bool,
+    pub remote_url: &'a Option<String>,
+    pub no_cache: bool,
+    /// A dry run builds nothing and reports the host build's units, marked
+    /// `host`, with the rest.
+    pub dry_run: &'a Option<Arc<DryRunReport>>,
+}
+
+/// A tool, built for the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostTool {
+    /// The `[build-dependencies]` key steps name it by.
+    pub key: String,
+    /// Its package's name.
+    pub package: String,
+    /// Its package's directory.
+    pub root: PathBuf,
+    /// The directory its host build writes to:
+    /// `<root>/build/host/<triple>-<compiler>/`.
+    pub host_dir: PathBuf,
+    /// The executable: `<host_dir>/<package>` (`.exe` on Windows).
+    pub path: PathBuf,
+    /// The hash recorded when it was linked; `None` after a dry run.
+    pub hash: Option<String>,
+}
+
+/// The host a build builds its tools for, worked out when a tool is first
+/// needed.
+#[derive(Debug)]
+pub struct HostContext {
+    /// The host triple, as the host compiler (or `HOST_TARGET`) says it;
+    /// passed to Clang as `--target`.
+    pub triple: String,
+    /// `<triple>-<compiler>`, the directory under `build/host/`.
+    pub dir_name: String,
+    /// The `cfg(...)` context of a host package, without its features: the
+    /// host triple, `release`, the root's compiler family.
+    pub cfg: CfgContext,
+    /// The build's feature plan, read for the host side.
+    features: Arc<FeaturePlan>,
+}
+
+/// The host side of one build (ADR 0006): which packages run at build
+/// time, the checks made on them up front, and the host builds of tools,
+/// each built at most once per build.
+#[derive(Debug)]
+pub struct HostBuilds {
+    /// The root package's directory.
+    root: PathBuf,
+    /// The root's compiler family, which builds the tools too.
+    compiler: Compiler,
+    /// The root's context.
+    target_cfg: CfgContext,
+    packages: Arc<BuildPackages>,
+    build_time: Vec<BuildTimePackage>,
+    context: OnceLock<Result<Arc<HostContext>, String>>,
+    /// The tools built so far, by canonical package directory.
+    built: Mutex<HashMap<PathBuf, HostTool>>,
+    /// The tools being built, outermost first: a tool needing itself is a
+    /// cycle (the resolver refuses one in a locked graph first).
+    building: Mutex<Vec<PathBuf>>,
+}
+
+impl HostBuilds {
+    /// The host side of a build of `config` in `cfg` (the root's
+    /// context), over the packages its walk found: which packages run at
+    /// build time ([`build_time_packages`]). Nothing is built or checked,
+    /// and no compiler is run.
+    pub fn new(
+        config: &Config,
+        cfg: &CfgContext,
+        packages: Arc<BuildPackages>,
+        lockfile: Option<&Lockfile>,
+    ) -> Result<Self, CmodError> {
+        // Nothing runs at build time without a build-dependency, which the
+        // walk would have read or the lock would hold.
+        let build_time = if packages.has_build_dependencies(lockfile) {
+            let roots = super::common::build_roots(config)?;
+            build_time_packages(&roots, &packages, lockfile, cfg)?
+        } else {
+            Vec::new()
+        };
+        Ok(HostBuilds {
+            root: config.root.clone(),
+            compiler: super::build::manifest_compiler(config),
+            target_cfg: cfg.clone(),
+            packages,
+            build_time,
+            context: OnceLock::new(),
+            built: Mutex::new(HashMap::new()),
+            building: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The packages this build runs at build time, with their origin: what
+    /// consent (`[security] build_tools`) and `cmod audit` will list.
+    // Read by consent, which comes later (ADR 0006 section 9).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn build_time(&self) -> &[BuildTimePackage] {
+        &self.build_time
+    }
+
+    /// The first package of the build that has a `[[generate]]` tool
+    /// step, if any.
+    pub fn first_with_steps(&self) -> Option<&BuildTimePackage> {
+        self.build_time.iter().find(|p| !p.steps.is_empty())
+    }
+
+    /// Refuse, before anything is built, a fetched package that runs at
+    /// build time ([`refuse_fetched`]).
+    pub fn refuse_fetched(&self) -> Result<(), CmodError> {
+        refuse_fetched(&self.build_time)
+    }
+
+    /// When the build has tool steps, check that it is native
+    /// ([`check_native`]), before anything is built.
+    pub fn check_native(&self, config: &Config) -> Result<(), CmodError> {
+        let Some(package) = self.first_with_steps() else {
+            return Ok(());
+        };
+        let explicit = config
+            .target
+            .clone()
+            .or_else(|| config.manifest.toolchain.as_ref()?.target.clone());
+        let msvc_cl = (self.compiler == Compiler::Msvc)
+            .then(|| {
+                host_files::msvc_cl_arches(
+                    &MsvcBackend::from_config(&BackendConfig::default()).cl_path,
+                )
+            })
+            .flatten();
+        check_native(
+            &package.name,
+            &self.compiler,
+            explicit.as_deref(),
+            || Ok(self.context()?.triple.clone()),
+            msvc_cl,
+        )
+    }
+
+    /// The host the tools are built for, worked out on first use: the host
+    /// triple ([`host_files::host_triple`], `HOST_TARGET` first), the host
+    /// context, and the build's feature plan with its host side.
+    pub fn context(&self) -> Result<Arc<HostContext>, CmodError> {
+        self.context
+            .get_or_init(|| {
+                let triple = host_triple(&self.compiler)?;
+                self.make_context(triple)
+            })
+            .clone()
+            .map_err(|reason| CmodError::BuildFailed { reason })
+    }
+
+    fn make_context(&self, triple: String) -> Result<Arc<HostContext>, String> {
+        let cfg = CfgContext::new(
+            &triple,
+            Profile::Release,
+            self.compiler.clone(),
+            Vec::<String>::new(),
+        );
+        let config = Config::load_package(&self.root).map_err(|e| e.to_string())?;
+        let features =
+            FeaturePlan::with_host(&config, &self.target_cfg, Some(&cfg), &self.packages)
+                .map_err(|e| e.to_string())?
+                .view(Side::Host);
+        Ok(Arc::new(HostContext {
+            dir_name: host_files::host_dir_name(&triple, &self.compiler),
+            triple,
+            cfg,
+            features: Arc::new(features),
+        }))
+    }
+
+    /// The tools the `[[generate]]` steps of `manifest` (the package in
+    /// `dir`) run, each built for the host first ([`HostBuilds::build_tool`]),
+    /// by `[build-dependencies]` key. Empty, building nothing, for a
+    /// package without tool steps.
+    pub fn tools_for(
+        self: &Arc<Self>,
+        manifest: &Manifest,
+        dir: &Path,
+        shell: &Shell,
+        opts: HostBuildOptions<'_>,
+    ) -> Result<BTreeMap<String, HostTool>, CmodError> {
+        let mut tools = BTreeMap::new();
+        for (_, step) in manifest.tool_steps() {
+            if !tools.contains_key(&step.tool) {
+                let tool = self.build_tool(manifest, dir, &step.tool, shell, opts)?;
+                tools.insert(step.tool.clone(), tool);
+            }
+        }
+        Ok(tools)
+    }
+
+    /// Build the build-dependency `key` of `declarer` (the package in
+    /// `declarer_dir`) for the host, with its host closure, unless this
+    /// build already did, and return its tool (ADR 0006 section 5).
+    ///
+    /// The tool's package is built in profile `release` with the root's
+    /// compiler family, its own settings and the features the build's
+    /// plan gives it on the host side, into
+    /// `<its root>/build/host/<triple>-<compiler>/`; its path dependencies
+    /// likewise, each into its own host directory. Nothing goes to
+    /// `build/debug` or `build/release`. The executable's hash is recorded
+    /// when it is linked; one that is not what cmod linked is relinked,
+    /// never reused. Host compiles use the artifact cache, whose keys hold
+    /// the host triple and `release`.
+    pub fn build_tool(
+        self: &Arc<Self>,
+        declarer: &Manifest,
+        declarer_dir: &Path,
+        key: &str,
+        shell: &Shell,
+        opts: HostBuildOptions<'_>,
+    ) -> Result<HostTool, CmodError> {
+        let dir = tool_dir(declarer, declarer_dir, key)?;
+        self.build_at(&dir, key, shell, opts)
+    }
+
+    /// Before `tool` runs: the same tool when its executable is still the
+    /// one cmod linked; otherwise it is relinked (and rebuilt as needed)
+    /// and the new one returned. Call it once per tool before a package's
+    /// steps run, not inside each step.
+    // Called before tool steps run, which this version does not do yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn ensure_current(
+        self: &Arc<Self>,
+        tool: &HostTool,
+        shell: &Shell,
+        opts: HostBuildOptions<'_>,
+    ) -> Result<HostTool, CmodError> {
+        if let ToolState::Linked(hash) = host_files::tool_state(&tool.path)? {
+            if tool.hash.as_ref() == Some(&hash) {
+                return Ok(tool.clone());
+            }
+        }
+        lock(&self.built).remove(&canonical(&tool.root));
+        self.build_at(&tool.root, &tool.key, shell, opts)
+    }
+
+    /// The tool `key` of `declarer` when it is already built for the host
+    /// and up to date: the executable cmod linked, and a dry run of its
+    /// host build finds nothing to do. Builds nothing: for
+    /// `cmod compile-commands`, which runs a step only then.
+    // Called by compile-commands once tool steps run.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn built_tool(
+        self: &Arc<Self>,
+        declarer: &Manifest,
+        declarer_dir: &Path,
+        key: &str,
+    ) -> Result<Option<HostTool>, CmodError> {
+        let dir = tool_dir(declarer, declarer_dir, key)?;
+        let report = Arc::new(DryRunReport::default());
+        let dry_run = Some(report.clone());
+        let quiet = Shell::new(Verbosity::Quiet);
+        let opts = HostBuildOptions {
+            jobs: 1,
+            force: false,
+            remote_url: &None,
+            no_cache: true,
+            dry_run: &dry_run,
+        };
+        let tool = self.build_uncached(&dir, key, &quiet, opts)?;
+        let ToolState::Linked(hash) = host_files::tool_state(&tool.path)? else {
+            return Ok(None);
+        };
+        let stale = report.entries().iter().any(|e| e.reason.is_some())
+            || report.headers().iter().any(|h| h.reason.is_some());
+        Ok((!stale).then_some(HostTool {
+            hash: Some(hash),
+            ..tool
+        }))
+    }
+
+    /// [`HostBuilds::build_tool`] for the package in `dir`.
+    fn build_at(
+        self: &Arc<Self>,
+        dir: &Path,
+        key: &str,
+        shell: &Shell,
+        opts: HostBuildOptions<'_>,
+    ) -> Result<HostTool, CmodError> {
+        let canon = canonical(dir);
+        if let Some(tool) = lock(&self.built).get(&canon) {
+            return Ok(tool.clone());
+        }
+        {
+            let mut building = lock(&self.building);
+            if let Some(at) = building.iter().position(|d| *d == canon) {
+                let cycle: Vec<String> = building[at..]
+                    .iter()
+                    .chain(std::iter::once(&canon))
+                    .map(|d| d.display().to_string())
+                    .collect();
+                return Err(CmodError::CircularDependency {
+                    cycle: format!(
+                        "{}: a tool needs itself to be built (ADR 0006)",
+                        cycle.join(" -[build]-> ")
+                    ),
+                });
+            }
+            building.push(canon.clone());
+        }
+        let result = self.build_uncached(dir, key, shell, opts);
+        lock(&self.building).retain(|d| *d != canon);
+        let tool = result?;
+        lock(&self.built).insert(canon, tool.clone());
+        Ok(tool)
+    }
+
+    /// Build the tool in `dir` for the host (see [`HostBuilds::build_tool`]).
+    fn build_uncached(
+        self: &Arc<Self>,
+        dir: &Path,
+        key: &str,
+        shell: &Shell,
+        opts: HostBuildOptions<'_>,
+    ) -> Result<HostTool, CmodError> {
+        let ctx = self.context()?;
+        let mut config = Config::load_package(dir)?;
+        let name = config.manifest.package.name.clone();
+        config.profile = Profile::Release;
+        config.target = Some(ctx.triple.clone());
+        config.host = Some(ctx.dir_name.clone());
+        super::build::use_compiler(&mut config, &self.compiler, &name, shell);
+        // This version runs no tool step yet, so a tool whose own build
+        // needs one cannot be built (its steps would build first).
+        super::common::reject_tool_steps(&config.manifest)?;
+
+        let features = ctx
+            .features
+            .features_of(dir, &name, &config.manifest)
+            .unwrap_or_else(|| config.manifest.activated_features(&[], true));
+        let cfg = ctx.cfg.with_features(features);
+        let build = super::common::package_build(&config.manifest, &cfg, shell)?;
+        if build.build_type.unwrap_or_default() != BuildType::Binary {
+            return Err(CmodError::BuildFailed {
+                reason: format!(
+                    "{}: the build-dependency `{}` is not a `type = \"binary\"` package, and \
+                     only a binary can be a tool (ADR 0006)",
+                    dir.join("cmod.toml").display(),
+                    key
+                ),
+            });
+        }
+
+        let host_dir = config.build_dir();
+        let before = host_files::tool_path(&host_dir, &name, &ctx.triple);
+        let relink = match host_files::tool_state(&before)? {
+            ToolState::Changed => Some(RebuildReason::ToolChanged),
+            _ => None,
+        };
+        if relink.is_some() && opts.dry_run.is_none() {
+            shell.status(
+                "Relinking",
+                format!(
+                    "{} ({} is not the executable cmod linked)",
+                    name,
+                    super::build::display_relative(&before)
+                ),
+            );
+        }
+        shell.status(
+            if opts.dry_run.is_some() {
+                "Checking"
+            } else {
+                "Building"
+            },
+            format!("{} (host tool, {})", name, ctx.triple),
+        );
+        let pkg = PackageCfg {
+            cfg,
+            build,
+            packages: self.packages.clone(),
+            features: ctx.features.clone(),
+            host: self.clone(),
+            relink,
+        };
+        super::build::build_module(
+            &config,
+            &pkg,
+            shell,
+            opts.jobs,
+            opts.force,
+            opts.remote_url,
+            false,
+            &[],
+            opts.no_cache,
+            false,
+            &[],
+            None,
+            opts.dry_run,
+        )?;
+
+        let path = host_files::tool_path(&host_dir, &name, &ctx.triple);
+        let hash = if opts.dry_run.is_some() {
+            None
+        } else {
+            Some(match host_files::tool_state(&path)? {
+                ToolState::Linked(hash) => hash,
+                // Linked by this build.
+                ToolState::Changed => host_files::record_tool(&path)?,
+                ToolState::Missing => {
+                    return Err(CmodError::BuildFailed {
+                        reason: format!(
+                            "the host build of {} linked no executable at {}",
+                            name,
+                            path.display()
+                        ),
+                    })
+                }
+            })
+        };
+        Ok(HostTool {
+            key: key.to_string(),
+            package: name,
+            root: dir.to_path_buf(),
+            host_dir,
+            path,
+            hash,
+        })
+    }
+}
+
+/// The host triple for tools built with `compiler`: `HOST_TARGET`, or
+/// what the compiler (`CXX`, or the family's driver on `PATH`) says.
+fn host_triple(compiler: &Compiler) -> Result<String, String> {
+    let backend = cmod_build::compiler::make_backend(compiler.clone(), &BackendConfig::default())
+        .map_err(|e| e.to_string())?;
+    host_files::host_triple(
+        backend.as_ref(),
+        std::env::var_os(host_files::HOST_TARGET_VAR).as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The directory of the build-dependency `key` of `declarer` (in
+/// `declarer_dir`). Only a path build-dependency is built in this version:
+/// a fetched one was refused before the build started.
+fn tool_dir(declarer: &Manifest, declarer_dir: &Path, key: &str) -> Result<PathBuf, CmodError> {
+    let dep = declarer
+        .build_dependencies
+        .get(key)
+        .ok_or_else(|| CmodError::InvalidManifest {
+            reason: format!(
+                "{}: `{}` is not a key of its [build-dependencies]",
+                declarer.package.name, key
+            ),
+        })?;
+    match dep.path() {
+        Some(path) => Ok(declarer_dir.join(path)),
+        None => Err(CmodError::SecurityViolation {
+            reason: format!(
+                "{}: the build-dependency `{}` is fetched, and running a fetched package's \
+                 tools needs consent ([security] build_tools), which arrives in a later \
+                 version of cmod",
+                declarer.package.name, key
+            ),
+        }),
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cmod_build::compiler::CompilerBackend;
+    use cmod_core::lockfile::LockedPackage;
+    use tempfile::TempDir;
+
+    const LINUX: &str = "x86_64-unknown-linux-gnu";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn write(dir: &Path, name: &str, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{body}"),
+        )
+        .unwrap();
+    }
+
+    const BINARY: &str = "[build]\ntype = \"binary\"\n";
+
+    /// A `[[generate]]` step running `tool`.
+    fn step(tool: &str) -> String {
+        format!(
+            "[[generate]]\ntool = \"{tool}\"\nargs = [\"{{input}}\", \"{{output}}\"]\n\
+             inputs = [\"ops.def\"]\noutputs = [\"ops.inc\"]\n"
+        )
+    }
+
+    /// A locked package: a git one (`repo` a URL) or a path one
+    /// (`repo` = `path:<dir>`).
+    fn locked(name: &str, repo: &str, deps: &[&str], build_deps: &[&str]) -> LockedPackage {
+        let git = !repo.starts_with("path:");
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "version": "1.0.0",
+            "source": if git { "git" } else { "path" },
+            "repo": repo,
+            "commit": if git { Some(COMMIT) } else { None },
+            "deps": deps,
+            "build_deps": build_deps,
+        }))
+        .unwrap()
+    }
+
+    fn lock_of(packages: Vec<LockedPackage>) -> Lockfile {
+        let mut lock = Lockfile::new();
+        for p in packages {
+            lock.upsert_package(p);
+        }
+        lock
+    }
+
+    fn quiet() -> Shell {
+        Shell::new(Verbosity::Quiet)
+    }
+
+    /// The build-time packages of a build of `config`, its walk finding
+    /// git packages with `checkout`.
+    fn found(
+        config: &Config,
+        lock: Option<&Lockfile>,
+        checkout: impl FnMut(&LockedPackage) -> Result<Option<PathBuf>, CmodError>,
+    ) -> Vec<BuildTimePackage> {
+        let cfg = CfgContext::platform(LINUX);
+        let packages = Arc::new(BuildPackages::new(config, &cfg, lock, checkout).unwrap());
+        HostBuilds::new(config, &cfg, packages, lock)
+            .unwrap()
+            .build_time()
+            .to_vec()
+    }
+
+    fn summary(found: &[BuildTimePackage]) -> Vec<(String, bool, Vec<Role>)> {
+        found
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    matches!(p.origin, Origin::Fetched { .. }),
+                    p.roles.iter().cloned().collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn tool(declarer: &str) -> Role {
+        Role::Tool {
+            declarer: declarer.into(),
+        }
+    }
+
+    fn in_closure(tool: &str) -> Role {
+        Role::InClosureOf { tool: tool.into() }
+    }
+
+    /// ADR 0006 section 9: the root's tool, the tool's own dependencies
+    /// (its host closure) and the root are local and run at build time; a
+    /// dependency only the target links does not.
+    #[test]
+    fn local_tools_and_their_host_closure_run_at_build_time() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write(
+            &t.join("calc"),
+            "calc",
+            &format!(
+                "[dependencies]\nshared = {{ path = \"../shared\" }}\n\n\
+                 [build-dependencies]\nmkinc = {{ path = \"../mkinc\" }}\n\n{}",
+                step("mkinc")
+            ),
+        );
+        write(
+            &t.join("mkinc"),
+            "mkinc",
+            &format!("{BINARY}\n[dependencies]\nsupport = {{ path = \"../support\" }}\n"),
+        );
+        write(&t.join("support"), "support", "");
+        write(&t.join("shared"), "shared", "");
+        let config = Config::load(&t.join("calc")).unwrap();
+        let found = found(&config, None, |_| Ok(None));
+        assert_eq!(
+            summary(&found),
+            [
+                ("calc".to_string(), false, vec![Role::RunsTools]),
+                ("mkinc".to_string(), false, vec![tool("calc")]),
+                ("support".to_string(), false, vec![in_closure("mkinc")]),
+            ]
+        );
+        assert_eq!(
+            found[1].origin,
+            Origin::Local {
+                dir: t.join("calc").join("../mkinc")
+            }
+        );
+        assert_eq!(found[0].steps.len(), 1);
+        assert_eq!(found[0].steps[0].1.tool, "mkinc");
+        refuse_fetched(&found).unwrap();
+
+        // Without a build-dependency anywhere, nothing runs at build time,
+        // and nothing is read to find that out.
+        write(
+            &t.join("calc"),
+            "calc",
+            "[dependencies]\nshared = { path = \"../shared\" }\n",
+        );
+        let config = Config::load(&t.join("calc")).unwrap();
+        assert!(super::tests::found(&config, None, |_| Ok(None)).is_empty());
+    }
+
+    /// A git package `g` checked out for the build, which runs a tool from
+    /// its own path sub-package, and `app` using it.
+    fn app_using_git_tools(t: &Path, g_manifest: &str) -> (Config, Lockfile, PathBuf) {
+        write(
+            &t.join("app"),
+            "app",
+            "[dependencies]\n\"github.com/acme/g\" = \"^1\"\n",
+        );
+        let checkout = t.join("app/build/deps/github.com_acme_g");
+        write(&checkout, "g", g_manifest);
+        write(&checkout.join("tools/gen"), "gen", BINARY);
+        write(
+            &checkout.join("sub"),
+            "sub",
+            &format!(
+                "[build-dependencies]\ngen = {{ path = \"../tools/gen\" }}\n\n{}",
+                step("gen")
+            ),
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        (config, Lockfile::new(), checkout)
+    }
+
+    /// ADR 0006 section 9: a git package that runs a step, and the tool it
+    /// runs from a path sub-package of its checkout, are fetched, and the
+    /// build is refused before anything is built, naming the repository,
+    /// the commit and the step.
+    #[test]
+    fn a_fetched_package_running_tools_is_refused_up_front() {
+        let tmp = TempDir::new().unwrap();
+        let (config, _, checkout) = app_using_git_tools(
+            tmp.path(),
+            &format!(
+                "[build-dependencies]\ngen = {{ path = \"tools/gen\" }}\n\n{}",
+                step("gen")
+            ),
+        );
+        let lock = lock_of(vec![
+            locked(
+                "github.com/acme/g",
+                "https://github.com/acme/g",
+                &[],
+                &["gen"],
+            ),
+            locked("gen", "path:tools/gen", &[], &[]),
+        ]);
+        let found = found(&config, Some(&lock), |_| Ok(Some(checkout.clone())));
+        assert_eq!(
+            summary(&found),
+            [
+                ("gen".to_string(), true, vec![tool("github.com/acme/g")]),
+                ("github.com/acme/g".to_string(), true, vec![Role::RunsTools]),
+            ]
+        );
+        assert_eq!(
+            found[0].origin,
+            Origin::Fetched {
+                repo: "https://github.com/acme/g".into(),
+                commit: Some(COMMIT.into()),
+                via: "github.com/acme/g".into(),
+            }
+        );
+
+        // Through the build's root: refused before A1's refusal of the
+        // step, and before anything is built.
+        let err = PackageCfg::root(
+            &config,
+            CfgContext::platform(LINUX),
+            Some(&lock),
+            |_| Ok(Some(checkout.clone())),
+            &quiet(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CmodError::SecurityViolation { .. }), "{err}");
+        let err = err.to_string();
+        for part in [
+            "github.com/acme/g (https://github.com/acme/g at 0123456789ab): runs \
+             [[generate]] step 1 (`ops.inc`) (`gen {input} {output}`)",
+            "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
+             is a tool of github.com/acme/g",
+            "[security] build_tools",
+            "later version",
+        ] {
+            assert!(err.contains(part), "{part} not in: {err}");
+        }
+        assert!(!err.contains("not supported by this version yet"), "{err}");
+    }
+
+    /// ADR 0006 section 9: moving the step and the tool into a path
+    /// sub-package of the git package does not make them local.
+    #[test]
+    fn a_path_sub_package_of_a_git_package_is_fetched() {
+        let tmp = TempDir::new().unwrap();
+        let (config, _, checkout) =
+            app_using_git_tools(tmp.path(), "[dependencies]\nsub = { path = \"sub\" }\n");
+        let lock = lock_of(vec![
+            locked(
+                "github.com/acme/g",
+                "https://github.com/acme/g",
+                &["sub"],
+                &[],
+            ),
+            locked("sub", "path:sub", &[], &["gen"]),
+            locked("gen", "path:../tools/gen", &[], &[]),
+        ]);
+        let found = found(&config, Some(&lock), |_| Ok(Some(checkout.clone())));
+        assert_eq!(
+            summary(&found),
+            [
+                ("gen".to_string(), true, vec![tool("sub")]),
+                ("sub".to_string(), true, vec![Role::RunsTools]),
+            ]
+        );
+        let fetched_from_g = Origin::Fetched {
+            repo: "https://github.com/acme/g".into(),
+            commit: Some(COMMIT.into()),
+            via: "github.com/acme/g".into(),
+        };
+        assert_eq!(found[0].origin, fetched_from_g);
+        assert_eq!(found[1].origin, fetched_from_g);
+        let err = refuse_fetched(&found).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "sub (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): runs"
+            ),
+            "{err}"
+        );
+    }
+
+    /// A fetched tool is known from the lock alone: the walk never asks for
+    /// a tool's checkout, and the tool and its host closure are refused.
+    #[test]
+    fn a_fetched_tool_and_its_closure_are_known_from_the_lock() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write(
+            &t.join("app"),
+            "app",
+            &format!(
+                "[build-dependencies]\n\"github.com/acme/mkinc\" = \"^1\"\n\n{}",
+                step("github.com/acme/mkinc")
+            ),
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        let lock = lock_of(vec![
+            locked(
+                "github.com/acme/mkinc",
+                "https://github.com/acme/mkinc",
+                &["github.com/acme/support"],
+                &[],
+            ),
+            locked(
+                "github.com/acme/support",
+                "https://github.com/acme/support",
+                &[],
+                &[],
+            ),
+        ]);
+        let mut asked = Vec::new();
+        let found = found(&config, Some(&lock), |pkg| {
+            asked.push(pkg.name.clone());
+            Ok(None)
+        });
+        assert!(asked.is_empty(), "{asked:?}");
+        assert_eq!(
+            summary(&found),
+            [
+                ("app".to_string(), false, vec![Role::RunsTools]),
+                ("github.com/acme/mkinc".to_string(), true, vec![tool("app")]),
+                (
+                    "github.com/acme/support".to_string(),
+                    true,
+                    vec![in_closure("github.com/acme/mkinc")]
+                ),
+            ]
+        );
+        let err = refuse_fetched(&found).unwrap_err().to_string();
+        assert!(err.contains("github.com/acme/mkinc (https://github.com/acme/mkinc at 0123456789ab): is a tool of app"), "{err}");
+        assert!(
+            err.contains("is in the host closure of the tool github.com/acme/mkinc"),
+            "{err}"
+        );
+        assert!(!err.contains("  app"), "{err}");
+    }
+
+    fn no_host() -> Result<String, CmodError> {
+        panic!("the host triple is not needed")
+    }
+
+    /// ADR 0006 section 5: a native build passes without asking for the
+    /// host triple; a cross build with tool steps fails naming the package
+    /// (not supported yet), and an MSVC cross build for good.
+    #[test]
+    fn check_native_refuses_cross_builds_with_tools() {
+        check_native("calc", &Compiler::Clang, None, no_host, None).unwrap();
+        check_native(
+            "calc",
+            &Compiler::Clang,
+            Some("arm64-apple-darwin"),
+            || Ok("arm64-apple-darwin27.2.0".into()),
+            None,
+        )
+        .unwrap();
+        check_native(
+            "calc",
+            &Compiler::Gcc,
+            Some("x86_64-unknown-linux-gnu"),
+            || Ok("x86_64-linux-gnu".into()),
+            None,
+        )
+        .unwrap();
+
+        let err = check_native(
+            "calc",
+            &Compiler::Clang,
+            Some("x86_64-apple-darwin"),
+            || Ok("arm64-apple-darwin27.2.0".into()),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("calc runs [[generate]] tool steps")
+                && err
+                    .contains("for x86_64-apple-darwin while the host is arm64-apple-darwin27.2.0")
+                && err.contains("cross builds with tools are not supported yet"),
+            "{err}"
+        );
+        let err = check_native(
+            "calc",
+            &Compiler::Gcc,
+            Some("aarch64-unknown-linux-gnu"),
+            || Ok("x86_64-linux-gnu".into()),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not supported yet"), "{err}");
+
+        // MSVC: a cross environment, whatever the target, and another
+        // target; both for good.
+        let host_x64 = Some(("x64".to_string(), "x64".to_string()));
+        check_native("calc", &Compiler::Msvc, None, no_host, host_x64.clone()).unwrap();
+        let err = check_native(
+            "calc",
+            &Compiler::Msvc,
+            None,
+            no_host,
+            Some(("x64".into(), "arm64".into())),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cl.exe is a cross compiler (Hostx64\\arm64)")
+                && err.contains("MSVC cross builds with tools are not supported,"),
+            "{err}"
+        );
+        let err = check_native(
+            "calc",
+            &Compiler::Msvc,
+            Some("aarch64-pc-windows-msvc"),
+            || Ok("x86_64-pc-windows-msvc".into()),
+            host_x64,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("MSVC cross builds with tools are not supported,") && !err.contains("yet"),
+            "{err}"
+        );
+    }
+
+    /// The native check runs with the build's root, before A1's refusal of
+    /// tool steps, and only asks for the host when a target is given.
+    #[test]
+    fn a_cross_build_with_tool_steps_fails_before_anything_is_built() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write(
+            &t.join("calc"),
+            "calc",
+            &format!(
+                "[build-dependencies]\nmkinc = {{ path = \"../mkinc\" }}\n\n{}",
+                step("mkinc")
+            ),
+        );
+        write(&t.join("mkinc"), "mkinc", BINARY);
+        let mut config = Config::load(&t.join("calc")).unwrap();
+        // Native: A1's refusal, as before.
+        let err = PackageCfg::root(
+            &config,
+            CfgContext::platform(LINUX),
+            None,
+            |_| Ok(None),
+            &quiet(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not supported by this version yet"), "{err}");
+
+        // For a target no compiler's host is: the native check refuses it
+        // (or, without a compiler here, cannot tell the host).
+        config.target = Some("riscv32-unknown-none-elf".into());
+        let err = PackageCfg::root(
+            &config,
+            CfgContext::platform("riscv32-unknown-none-elf"),
+            None,
+            |_| Ok(None),
+            &quiet(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cross builds with tools are not supported yet")
+                || err.contains("cannot tell which triple to build host tools for"),
+            "{err}"
+        );
+        assert!(!err.contains("not supported by this version yet"), "{err}");
+    }
+
+    // --- host builds, with a real compiler ---
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/generators")
+            .join(name)
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Whether a Clang driver is here to build host tools with (any Clang:
+    /// a tool without modules builds with Apple's too).
+    fn has_clang() -> bool {
+        let found = cmod_build::compiler::ClangBackend::new("20", Profile::Release)
+            .default_triple()
+            .is_some();
+        if !found {
+            eprintln!("skipped: no clang++ to build host tools with");
+        }
+        found
+    }
+
+    /// The host side of a build of the package in `dir`.
+    fn host_of(dir: &Path) -> (Config, Arc<HostBuilds>) {
+        let config = Config::load(dir).unwrap();
+        let cfg = super::super::build::build_cfg_context(&config, &[], false);
+        let packages = Arc::new(BuildPackages::on_disk(&config, &cfg, None).unwrap());
+        let host = Arc::new(HostBuilds::new(&config, &cfg, packages, None).unwrap());
+        (config, host)
+    }
+
+    fn opts(dry_run: &Option<Arc<DryRunReport>>) -> HostBuildOptions<'_> {
+        HostBuildOptions {
+            jobs: 1,
+            force: false,
+            remote_url: &None,
+            no_cache: true,
+            dry_run,
+        }
+    }
+
+    fn mtime(path: &Path) -> std::time::SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// Run `tool` on calc's `ops.def` and return what it wrote.
+    fn run_mkinc(tool: &Path, calc: &Path) -> String {
+        let out = calc.join("out.inc");
+        let status = std::process::Command::new(tool)
+            .arg(calc.join("ops.def"))
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read_to_string(out).unwrap()
+    }
+
+    const TABLE: &str = "// generated by mkinc\nOP(add, 0)\nOP(sub, 1)\nOP(mul, 2)\n";
+
+    /// ADR 0006 section 5 and acceptance 1: `calc`'s tool `mkinc` (the
+    /// fixture) is built in release for the host, into
+    /// `mkinc/build/host/<triple>-clang/`, and nowhere else; a dry run on a
+    /// clean tree reports its units, marked host, and writes nothing; a
+    /// later build reuses it; one replaced after linking is relinked before
+    /// it runs, never run as it is.
+    #[test]
+    fn mkinc_is_built_for_the_host_into_its_host_directory() {
+        if !has_clang() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (mkinc, calc) = (tmp.path().join("mkinc"), tmp.path().join("calc"));
+        copy_dir(&fixture("mkinc"), &mkinc);
+        copy_dir(&fixture("calc"), &calc);
+        let shell = quiet();
+
+        // A dry run builds and writes nothing.
+        let (config, host) = host_of(&calc);
+        let report = Arc::new(DryRunReport::default());
+        let dry = Some(report.clone());
+        let planned = host
+            .build_tool(&config.manifest, &config.root, "mkinc", &shell, opts(&dry))
+            .unwrap();
+        assert_eq!(planned.hash, None);
+        let entries = report.entries();
+        assert!(
+            !entries.is_empty() && entries.iter().all(|e| e.host && e.reason.is_some()),
+            "{entries:?}"
+        );
+        assert!(!mkinc.join("build").exists());
+
+        let (config, host) = host_of(&calc);
+        let tool = host
+            .build_tool(&config.manifest, &config.root, "mkinc", &shell, opts(&None))
+            .unwrap();
+        let ctx = host.context().unwrap();
+        assert!(ctx.dir_name.ends_with("-clang"), "{}", ctx.dir_name);
+        assert_eq!(
+            ctx.dir_name,
+            host_files::host_dir_name(&ctx.triple, &Compiler::Clang)
+        );
+        assert_eq!(
+            canonical(&tool.host_dir),
+            canonical(&mkinc).join("build/host").join(&ctx.dir_name)
+        );
+        assert_eq!(
+            tool.path,
+            host_files::tool_path(&tool.host_dir, "mkinc", &ctx.triple)
+        );
+        assert!(tool.path.starts_with(&tool.host_dir));
+        assert_eq!(
+            host_files::tool_state(&tool.path).unwrap(),
+            ToolState::Linked(tool.hash.clone().unwrap())
+        );
+        // Only the host directory: no target build of the tool, and the
+        // consumer's tree untouched.
+        assert!(!mkinc.join("build/debug").exists());
+        assert!(!mkinc.join("build/release").exists());
+        assert!(!calc.join("build").exists());
+        assert_eq!(run_mkinc(&tool.path, &calc), TABLE);
+
+        // Built once per build.
+        let again = host
+            .build_tool(&config.manifest, &config.root, "mkinc", &shell, opts(&None))
+            .unwrap();
+        assert_eq!(again, tool);
+
+        // A later build reuses it, and finds it up to date without building.
+        let linked_at = mtime(&tool.path);
+        let (config, host) = host_of(&calc);
+        assert_eq!(
+            host.built_tool(&config.manifest, &config.root, "mkinc")
+                .unwrap(),
+            Some(tool.clone())
+        );
+        let reused = host
+            .build_tool(&config.manifest, &config.root, "mkinc", &shell, opts(&None))
+            .unwrap();
+        assert_eq!(reused, tool);
+        assert_eq!(mtime(&tool.path), linked_at);
+
+        // Replaced after linking: not up to date, a dry run says why, and
+        // it is relinked before it runs.
+        std::fs::write(&tool.path, "not what cmod linked").unwrap();
+        let (config, host) = host_of(&calc);
+        assert_eq!(
+            host.built_tool(&config.manifest, &config.root, "mkinc")
+                .unwrap(),
+            None
+        );
+        let report = Arc::new(DryRunReport::default());
+        let dry = Some(report.clone());
+        host.build_tool(&config.manifest, &config.root, "mkinc", &shell, opts(&dry))
+            .unwrap();
+        let link = report
+            .entries()
+            .into_iter()
+            .find(|e| e.kind == cmod_core::types::NodeKind::Link)
+            .unwrap();
+        assert_eq!(link.reason, Some(RebuildReason::ToolChanged));
+        assert!(link.host);
+        assert_eq!(
+            std::fs::read_to_string(&tool.path).unwrap(),
+            "not what cmod linked"
+        );
+        let (_, host) = host_of(&calc);
+        let relinked = host.ensure_current(&tool, &shell, opts(&None)).unwrap();
+        assert_eq!(relinked.path, tool.path);
+        assert_eq!(
+            host_files::tool_state(&relinked.path).unwrap(),
+            ToolState::Linked(relinked.hash.clone().unwrap())
+        );
+        assert_eq!(run_mkinc(&relinked.path, &calc), TABLE);
+        // Still what was linked: kept as it is.
+        assert_eq!(
+            host.ensure_current(&relinked, &shell, opts(&None)).unwrap(),
+            relinked
+        );
+    }
+
+    /// ADR 0006 section 5: a tool's path dependency is built for the host
+    /// too, into its own host directory, with the features the tool asks
+    /// for on the host side, whatever the target side asks of it.
+    #[test]
+    fn a_tools_dependencies_are_built_for_the_host_with_host_features() {
+        if !has_clang() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write(
+            &t.join("app"),
+            "app",
+            "[dependencies]\nlib = { path = \"../lib\" }\n\n\
+             [build-dependencies]\ngen = { path = \"../gen\", features = [\"loud\"] }\n",
+        );
+        std::fs::create_dir_all(t.join("app/src")).unwrap();
+        std::fs::write(t.join("app/src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        write(
+            &t.join("gen"),
+            "gen",
+            &format!(
+                "{BINARY}\n[features]\nloud = [\"lib/loud\"]\n\n\
+                 [dependencies]\nlib = {{ path = \"../lib\" }}\n"
+            ),
+        );
+        std::fs::create_dir_all(t.join("gen/src")).unwrap();
+        std::fs::write(
+            t.join("gen/src/main.cpp"),
+            "#include <cstdio>\nconst char *lib_word();\n\
+             int main() { std::puts(lib_word()); return 0; }\n",
+        )
+        .unwrap();
+        write(
+            &t.join("lib"),
+            "lib",
+            "[build]\ntype = \"static-lib\"\n\n[features]\nloud = []\n\n\
+             [target.'cfg(feature = \"loud\")'.build]\nextra_flags = [\"-DLOUD\"]\n",
+        );
+        std::fs::create_dir_all(t.join("lib/src")).unwrap();
+        std::fs::write(
+            t.join("lib/src/lib.cpp"),
+            "#ifdef LOUD\nconst char *lib_word() { return \"LOUD\"; }\n\
+             #else\nconst char *lib_word() { return \"quiet\"; }\n#endif\n",
+        )
+        .unwrap();
+
+        let (config, host) = host_of(&t.join("app"));
+        let tool = host
+            .build_tool(&config.manifest, &config.root, "gen", &quiet(), opts(&None))
+            .unwrap();
+        let dir_name = host.context().unwrap().dir_name.clone();
+        assert!(t.join("lib/build/host").join(&dir_name).is_dir());
+        for pkg in ["gen", "lib"] {
+            assert!(!t.join(pkg).join("build/debug").exists(), "{pkg}");
+            assert!(!t.join(pkg).join("build/release").exists(), "{pkg}");
+        }
+        let out = std::process::Command::new(&tool.path).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "LOUD\n");
+    }
+}

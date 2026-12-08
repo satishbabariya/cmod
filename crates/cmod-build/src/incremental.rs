@@ -208,6 +208,10 @@ pub enum RebuildReason {
     /// drives lists every file an assembler reads (ADR 0005, section 3).
     /// It never makes the link run by itself.
     Reassembled,
+    /// A host tool's executable is not the one cmod linked (ADR 0006): it
+    /// was replaced or edited after the link, so it is relinked rather
+    /// than run.
+    ToolChanged,
 }
 
 impl std::fmt::Display for RebuildReason {
@@ -241,6 +245,9 @@ impl std::fmt::Display for RebuildReason {
                 )
             }
             RebuildReason::Reassembled => write!(f, "assembly is reassembled on every build"),
+            RebuildReason::ToolChanged => {
+                write!(f, "the tool is not the executable cmod linked")
+            }
         }
     }
 }

@@ -3180,23 +3180,24 @@ fn test_real_git_build_dependencies_are_locked() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
 
-    // The target build builds `calc` and never `mkinc` (no host builds yet).
-    if has_llvm_clang() {
-        let llvm = format!(
-            "/opt/homebrew/opt/llvm/bin:{}",
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
-            .args(["build", "--untrusted", "--no-cache"])
-            .current_dir(&app)
-            .env("CMOD_ALLOW_LOCAL_GIT_URLS", "1")
-            .env("PATH", llvm)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", stderr(&output));
-        assert!(app.join("build/deps/calc/build").exists());
-        assert!(!app.join("build/deps/mkinc/build").exists());
-    }
+    // A fetched package that uses a tool, and the fetched tool, would run
+    // at build time: refused until consent arrives, before anything is
+    // built (ADR 0006 section 9), whatever the compiler.
+    let output = run_cmod_with_local_git(&app, &["build", "--untrusted", "--no-cache"]);
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(
+        err.contains("calc (file://") && err.contains("declares [build-dependencies]"),
+        "{err}"
+    );
+    assert!(
+        err.contains("mkinc (file://") && err.contains("is a tool of calc"),
+        "{err}"
+    );
+    assert!(err.contains("[security] build_tools"), "{err}");
+    assert!(!app.join("build/deps/calc/build").exists());
+    // (resolving checked `mkinc` out; nothing built it)
+    assert!(!app.join("build/deps/mkinc/build").exists());
 }
 
 /// ADR 0006 in a workspace: a member's build-dependency is locked under

@@ -80,7 +80,7 @@ fn package_commands(
     generate_package_headers(
         &config.manifest,
         &config.root,
-        config.profile,
+        &config.generated_include_dir(),
         &root.cfg,
         PackageOrigin::Local,
         shell,
@@ -168,7 +168,7 @@ fn generate_dependency_headers(
         generate_package_headers(
             &dep.manifest,
             &dep.root,
-            config.profile,
+            &cmod_core::manifest::generated_include_dir(&dep.root, config.profile),
             &dep.cfg,
             dep.origin,
             shell,
@@ -201,7 +201,7 @@ fn workspace_commands(
         generate_package_headers(
             &config.manifest,
             &config.root,
-            config.profile,
+            &config.generated_include_dir(),
             &root.cfg,
             PackageOrigin::Local,
             shell,

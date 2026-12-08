@@ -1348,6 +1348,8 @@ fn test_workspace(
             cfg: member_cfg,
             packages: root.packages.clone(),
             features: root.features.clone(),
+            host: root.host.clone(),
+            relink: None,
         };
 
         match test_single_project(&member_config, &member_pkg, shell, opts) {
