@@ -5297,17 +5297,34 @@ fn write_script(path: &Path, text: &str) {
 }
 
 /// The commands a logging script recorded: one argument per line, each
-/// command ended by a `---` line.
+/// command ended by a `---` line. Each invocation logs to its own
+/// `<log>.<pid>` file, because compiles run in parallel and their records
+/// would interleave in one shared file.
 #[cfg(unix)]
 fn logged_commands(log: &Path) -> Vec<Vec<String>> {
-    let text = fs::read_to_string(log).unwrap_or_default();
+    let prefix = format!("{}.", log.file_name().unwrap().to_string_lossy());
+    let mut files: Vec<_> = fs::read_dir(log.parent().unwrap())
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
     let mut commands = Vec::new();
-    let mut current = Vec::new();
-    for line in text.lines() {
-        if line == "---" {
-            commands.push(std::mem::take(&mut current));
-        } else {
-            current.push(line.to_string());
+    for file in files {
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let mut current = Vec::new();
+        for line in text.lines() {
+            if line == "---" {
+                commands.push(std::mem::take(&mut current));
+            } else {
+                current.push(line.to_string());
+            }
         }
     }
     commands
@@ -5378,7 +5395,7 @@ fn test_e2e_compile_commands_are_what_the_build_ran() {
         &wrapper,
         &format!(
             "#!/bin/sh\ncase \" $* \" in *\" -c \"*|*\" --precompile \"*)\n  \
-             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{}';;\nesac\nexec '{}' \"$@\"\n",
+             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{}'.$$;;\nesac\nexec '{}' \"$@\"\n",
             log.display(),
             real.display()
         ),
@@ -5539,7 +5556,7 @@ fn test_e2e_compile_commands_ml64_entry_is_what_the_build_ran() {
     let tool = |banner: &str| {
         format!(
             "#!/bin/sh\nif [ $# -eq 0 ]; then echo '{banner}' >&2; exit 0; fi\n\
-             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{log}'\n\
+             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{log}'.$$\n\
              for a; do case \"$a\" in /Fo*) : > \"${{a#/Fo}}\";; /OUT:*) : > \"${{a#/OUT:}}\";; esac; done\n",
             log = log.display()
         )
