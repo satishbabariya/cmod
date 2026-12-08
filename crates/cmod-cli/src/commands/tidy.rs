@@ -495,6 +495,7 @@ mod tests {
             no_cache: false,
             host: None,
             host_dir: None,
+            host_cxx: None,
         }
     }
 

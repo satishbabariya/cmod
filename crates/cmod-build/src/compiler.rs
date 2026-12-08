@@ -391,6 +391,11 @@ pub struct BackendConfig {
     pub lto_mode: LtoMode,
     /// Explicit optimization level (overrides profile-based defaults).
     pub optimization: Option<OptimizationLevel>,
+    /// The compiler driver, instead of `CXX` (or the family's driver on
+    /// `PATH`): `HOST_CXX` for a host build (ADR 0006 section 5). Not part
+    /// of [`CompilerBackend::fingerprint`]; the incremental record hashes
+    /// the driver's path and version, and cache keys its version.
+    pub compiler_path: Option<PathBuf>,
 }
 
 /// Construct a compiler backend for the requested compiler family.
@@ -458,6 +463,12 @@ impl ClangBackend {
     /// Create a Clang backend from a full [`BackendConfig`].
     pub fn from_config(config: &BackendConfig) -> Self {
         let mut backend = ClangBackend::new(&config.cxx_standard, config.profile);
+        if let Some(driver) = &config.compiler_path {
+            // `SCAN_DEPS` goes with `CXX`: another driver gets its own
+            // scanner.
+            backend.clang_path = driver.clone();
+            backend.scan_deps_path = scanner_for(driver);
+        }
         backend.stdlib = config.stdlib.clone();
         backend.sysroot = config.sysroot.clone();
         backend.target = config.target.clone();
@@ -933,8 +944,10 @@ impl GccBackend {
     /// Create a GCC backend from a full [`BackendConfig`].
     pub fn from_config(config: &BackendConfig) -> Self {
         GccBackend {
-            gxx_path: std::env::var_os("CXX")
-                .map(PathBuf::from)
+            gxx_path: config
+                .compiler_path
+                .clone()
+                .or_else(|| std::env::var_os("CXX").map(PathBuf::from))
                 .unwrap_or_else(|| find_executable("g++")),
             config: config.clone(),
             version: std::sync::OnceLock::new(),
@@ -1332,8 +1345,10 @@ impl MsvcBackend {
     /// Create an MSVC backend from a full [`BackendConfig`].
     pub fn from_config(config: &BackendConfig) -> Self {
         MsvcBackend {
-            cl_path: std::env::var_os("CXX")
-                .map(PathBuf::from)
+            cl_path: config
+                .compiler_path
+                .clone()
+                .or_else(|| std::env::var_os("CXX").map(PathBuf::from))
                 .unwrap_or_else(|| find_executable("cl")),
             config: config.clone(),
         }
@@ -1871,6 +1886,48 @@ mod tests {
             scanner_for(&bin.join("clang++")),
             bin.join("clang-scan-deps")
         );
+    }
+
+    /// ADR 0006 section 5: `compiler_path` (`HOST_CXX` for a host build)
+    /// is the driver of every family, instead of `CXX`; a Clang driver gets
+    /// the scanner beside it. The fingerprint does not name the driver.
+    #[test]
+    fn test_compiler_path_is_the_driver_of_every_family() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("host/bin");
+        touch(&bin.join("clang++"));
+        touch(&bin.join("clang-scan-deps"));
+        let plain = BackendConfig {
+            cxx_standard: "20".into(),
+            target: Some("x86_64-unknown-linux-gnu".into()),
+            ..Default::default()
+        };
+        let host = BackendConfig {
+            compiler_path: Some(bin.join("clang++")),
+            ..plain.clone()
+        };
+        let clang = ClangBackend::from_config(&host);
+        assert_eq!(clang.clang_path, bin.join("clang++"));
+        assert_eq!(clang.scan_deps_path, bin.join("clang-scan-deps"));
+        assert_eq!(
+            CompilerBackend::fingerprint(&clang),
+            CompilerBackend::fingerprint(&ClangBackend::from_config(&plain))
+        );
+        for kind in [
+            cmod_core::types::Compiler::Gcc,
+            cmod_core::types::Compiler::Msvc,
+        ] {
+            let driver = tmp.path().join(format!("{kind}-host"));
+            let backend = make_backend(
+                kind,
+                &BackendConfig {
+                    compiler_path: Some(driver.clone()),
+                    ..plain.clone()
+                },
+            )
+            .unwrap();
+            assert_eq!(backend.compiler_path(), driver.as_path());
+        }
     }
 
     /// Debian's `/usr/bin/clang++` links into `/usr/lib/llvm-N/bin`, where
@@ -2711,6 +2768,7 @@ mod tests {
             lto: true,
             lto_mode: LtoMode::Thin,
             optimization: None,
+            compiler_path: None,
         };
         let backend = make_backend(cmod_core::types::Compiler::Clang, &cfg).unwrap();
         let flags = backend.common_flags();
