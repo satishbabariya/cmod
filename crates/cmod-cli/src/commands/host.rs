@@ -1,6 +1,6 @@
 //! Host tools (ADR 0006): which packages run code at build time and where
 //! they come from, the consent a fetched one needs (`[security]
-//! build_tools`, [`consented`]) checked before a build builds anything and
+//! build_tools`, [`consent`]) checked before a build builds anything and
 //! again where code runs, the same check on a new lock (`--allow-build-tools`)
 //! and in `cmod audit`, and host builds of the tools `[[generate]]` steps
 //! run.
@@ -81,7 +81,8 @@ pub struct BuildTimePackage {
     pub dir: Option<PathBuf>,
     /// For a fetched package, the checkout (or vendored copy) of the git
     /// package it is or is inside, when on disk: the URL that checkout was
-    /// cloned from must be the locked one for consent ([`consented`]).
+    /// cloned from must be the locked one, and it must be the locked
+    /// commit, for consent ([`consent`]).
     pub checkout: Option<PathBuf>,
 }
 
@@ -456,6 +457,19 @@ fn mark_fetched(nodes: &mut BTreeMap<NodeKey, Node>, edges: &Edges, root_keys: &
     }
 }
 
+/// Why a fetched package may not run code at build time ([`consent`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The root's `[security] build_tools` does not list its repository,
+    /// or what the walk found is not what the lock says (not locked, or
+    /// locked from another repository or at another commit).
+    Unlisted,
+    /// Its repository is listed, but its checkout (or vendored copy) on
+    /// disk is not the locked commit, or cannot be read: why, in words.
+    /// Consent is for the commit the lock pins, the one reviewed.
+    NotAsLocked(String),
+}
+
 /// Whether `p` may run code at build time (ADR 0006 section 9): the one
 /// place that decides it, for the check before the build
 /// ([`check_consent`]), the checks where code is about to run
@@ -464,56 +478,129 @@ fn mark_fetched(nodes: &mut BTreeMap<NodeKey, Node>, edges: &Edges, root_keys: &
 /// A local package may. A fetched one may only when the root's `[security]
 /// build_tools` (`policy`) lists its repository: the one its lock entry (or,
 /// for a path sub-package, that of the git package whose checkout holds
-/// it) was resolved from, at the commit `lockfile` locks, and, when it is
-/// on disk as a git checkout, the one that checkout was cloned from.
-/// Anything else fails closed: a package not locked, a lock entry that
-/// does not say what the walk found, a checkout that cannot be read.
-pub fn consented(
+/// it) was resolved from, at the commit `lockfile` locks; and, when it is
+/// on disk, only as that commit: a git checkout's HEAD must be the locked
+/// commit and its origin (the URL it was cloned from) the locked
+/// repository, and a vendored copy must be the locked commit
+/// ([`super::common::verify_vendored`]). A checkout moved to another commit
+/// (by a refused `cmod update`, or by hand) never runs under the consent
+/// given to the locked one. Anything else fails closed: a package not
+/// locked, a lock entry that does not say what the walk found, a checkout
+/// that cannot be read.
+pub fn consent(
     p: &BuildTimePackage,
     policy: &BuildToolsPolicy,
     lockfile: Option<&Lockfile>,
-) -> bool {
+) -> Result<(), Refusal> {
     let Origin::Fetched { repo, commit, via } = &p.origin else {
-        return true;
+        return Ok(());
     };
     let Some(commit) = commit else {
-        return false;
+        return Err(Refusal::Unlisted);
     };
     let Some(locked) = lockfile.and_then(|l| l.find_package(via)) else {
-        return false;
+        return Err(Refusal::Unlisted);
     };
     if locked.repo.as_deref() != Some(repo.as_str()) || locked.commit.as_deref() != Some(commit) {
-        return false;
+        return Err(Refusal::Unlisted);
+    }
+    if !policy.covers(repo, None) {
+        return Err(Refusal::Unlisted);
     }
     let origin = match &p.checkout {
-        Some(dir) if dir.join(".git").exists() => match git2::Repository::open(dir) {
-            Ok(repo) => cmod_resolver::git::checkout_origin(&repo),
-            Err(_) => return false,
-        },
-        _ => None,
+        Some(dir) => checkout_as_locked(locked, commit, dir).map_err(Refusal::NotAsLocked)?,
+        None => None,
     };
-    policy.covers(repo, origin.as_deref())
+    if policy.covers(repo, origin.as_deref()) {
+        Ok(())
+    } else {
+        Err(Refusal::Unlisted)
+    }
+}
+
+/// Check that `dir`, the checkout or vendored copy of `locked`, is its
+/// locked `commit`: a git checkout's HEAD, and a vendored copy's checksums
+/// ([`super::common::verify_vendored`]). Returns the URL a git checkout
+/// was cloned from, if it says; or why it is not the locked commit.
+fn checkout_as_locked(
+    locked: &LockedPackage,
+    commit: &str,
+    dir: &Path,
+) -> Result<Option<String>, String> {
+    let short = |c: &str| c[..12.min(c.len())].to_string();
+    let mut origin = None;
+    if dir.join(".git").exists() {
+        let repo = git2::Repository::open(dir)
+            .map_err(|e| format!("its checkout {} cannot be read: {}", dir.display(), e))?;
+        let head = repo
+            .head()
+            .and_then(|h| h.peel_to_commit())
+            .map(|c| c.id().to_string())
+            .map_err(|e| {
+                format!(
+                    "the HEAD of its checkout {} cannot be read: {}",
+                    dir.display(),
+                    e
+                )
+            })?;
+        if head != commit {
+            return Err(format!(
+                "its checkout {} is at commit {}, but cmod.lock locks {}; `cmod build` checks \
+                 out the locked commit again",
+                dir.display(),
+                short(&head),
+                short(commit)
+            ));
+        }
+        origin = cmod_resolver::git::checkout_origin(&repo);
+    }
+    super::common::verify_vendored(locked, dir).map_err(|e| e.to_string())?;
+    Ok(origin)
 }
 
 /// Fail, before anything is built or run, when a fetched package in
-/// `found` would run code at build time without consent ([`consented`]).
+/// `found` would run code at build time without consent ([`consent`]).
 ///
 /// The error ([`CmodError::SecurityViolation`], exit 3) lists, per package,
 /// its repository and locked commit and why it runs at build time: its
 /// steps (tool and arguments), or the tool it is with that tool's whole
 /// host closure. It ends with the `[security] build_tools` line to add to
-/// the root manifest: the entries it has, and the repositories missing.
+/// the root manifest: the entries it has, and the repositories missing. A
+/// listed package whose checkout is not the locked commit
+/// ([`Refusal::NotAsLocked`]) is listed apart, with why.
 pub fn check_consent(
     found: &[BuildTimePackage],
     policy: &BuildToolsPolicy,
     lockfile: Option<&Lockfile>,
 ) -> Result<(), CmodError> {
-    let missing: Vec<&BuildTimePackage> = found
-        .iter()
-        .filter(|p| !consented(p, policy, lockfile))
-        .collect();
-    if missing.is_empty() {
+    let mut missing: Vec<&BuildTimePackage> = Vec::new();
+    let mut not_as_locked: Vec<String> = Vec::new();
+    for p in found {
+        match consent(p, policy, lockfile) {
+            Ok(()) => {}
+            Err(Refusal::Unlisted) => missing.push(p),
+            Err(Refusal::NotAsLocked(why)) => {
+                not_as_locked.push(format!("  {}; {}", describe_package(p, found), why))
+            }
+        }
+    }
+    if missing.is_empty() && not_as_locked.is_empty() {
         return Ok(());
+    }
+    let not_as_locked = if not_as_locked.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "fetched packages that would run code at build time are on disk at another commit \
+             than cmod.lock locks, which the root's [security] build_tools does not consent to \
+             (ADR 0006):\n{}\n",
+            not_as_locked.join("\n")
+        )
+    };
+    if missing.is_empty() {
+        return Err(CmodError::SecurityViolation {
+            reason: not_as_locked.trim_end().to_string(),
+        });
     }
     let mut entries: Vec<String> = policy.entries().map(str::to_string).collect();
     for p in &missing {
@@ -539,12 +626,13 @@ pub fn check_consent(
     );
     Err(CmodError::SecurityViolation {
         reason: format!(
-            "fetched packages would run code at build time, and the root manifest's \
+            "{}fetched packages would run code at build time, and the root manifest's \
              [security] build_tools does not list their repositories (ADR 0006):\n{}\n\
              after reviewing what they run, list their repositories in the root's cmod.toml:\n  \
              [security]\n  {}\n\
              consent is a review record, not a sandbox: a consented tool runs with your \
              permissions (see docs/guide/security.md)",
+            not_as_locked,
             missing
                 .iter()
                 .map(|p| format!("  {}", describe_package(p, found)))
@@ -864,7 +952,7 @@ impl HostBuilds {
     /// Fail closed where code is about to run: the package in `dir` (named
     /// `name`) may run its tool steps or be built as a tool (`as_tool`)
     /// only if the walk before the build found it in that directory with
-    /// that role, and it is local or consented ([`consented`], the same
+    /// that role, and it is local or consented ([`consent`], the same
     /// decision as before the build). This check does not depend on every
     /// path into the build having been walked: a directory the walk did not
     /// record is refused, and one inside the root's `build/deps/` or
@@ -891,16 +979,20 @@ impl HostBuilds {
         match found {
             Some(p) if matches!(p.origin, Origin::Local { .. }) && !in_fetched_dir => Ok(()),
             Some(p) if matches!(p.origin, Origin::Fetched { .. }) => {
-                if consented(p, &self.policy, self.lockfile.as_ref()) {
-                    return Ok(());
-                }
+                let why = match consent(p, &self.policy, self.lockfile.as_ref()) {
+                    Ok(()) => return Ok(()),
+                    Err(Refusal::Unlisted) => {
+                        "the root's [security] build_tools does not list its repository".to_string()
+                    }
+                    Err(Refusal::NotAsLocked(why)) => why,
+                };
                 Err(CmodError::SecurityViolation {
                     reason: format!(
-                        "{} in {} is fetched code ({}), and the root's [security] build_tools \
-                         does not list its repository, so it may not be {}",
+                        "{} in {} is fetched code ({}), and {}, so it may not be {}",
                         name,
                         dir.display(),
                         describe_origin(p),
+                        why,
                         what
                     ),
                 })
@@ -1562,7 +1654,7 @@ pub fn on_disk_build_time(
 /// For `cmod audit` (ADR 0006 section 9): each fetched package that runs
 /// code at build time ([`on_disk_build_time`]), with its roles, URL,
 /// commit, steps and, for a tool, its host closure, and whether the root's
-/// `[security] build_tools` lists it ([`consented`], the build's own
+/// `[security] build_tools` lists it ([`consent`], the build's own
 /// decision); then each entry of that list that matches no such package.
 /// Returns the number of unlisted packages and unmatched entries; both are
 /// warnings, as the build itself refuses an unlisted package.
@@ -1588,14 +1680,23 @@ pub fn audit_build_time(
         );
     }
     for p in &fetched {
-        if consented(p, &policy, Some(lockfile)) {
-            shell.status("Listed", describe_package(p, &found));
-        } else {
-            warnings += 1;
-            shell.warn(format!(
-                "not listed in [security] build_tools: {}",
-                describe_package(p, &found)
-            ));
+        match consent(p, &policy, Some(lockfile)) {
+            Ok(()) => shell.status("Listed", describe_package(p, &found)),
+            Err(Refusal::Unlisted) => {
+                warnings += 1;
+                shell.warn(format!(
+                    "not listed in [security] build_tools: {}",
+                    describe_package(p, &found)
+                ));
+            }
+            Err(Refusal::NotAsLocked(why)) => {
+                warnings += 1;
+                shell.warn(format!(
+                    "listed in [security] build_tools, but not run as it is on disk: {}; {}",
+                    describe_package(p, &found),
+                    why
+                ));
+            }
         }
     }
     let repos: Vec<&str> = fetched
@@ -2054,14 +2155,121 @@ mod tests {
         );
     }
 
+    /// Commit everything in the repository `repo` (on top of HEAD, if it
+    /// has one) and return the commit.
+    fn commit_all(repo: &git2::Repository, message: &str) -> String {
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
+            .unwrap()
+            .to_string()
+    }
+
+    /// [`consenting_app`] with `g`'s checkout a git repository at the
+    /// locked commit: the build's root, the lock, the checkout, its
+    /// repository and the commit.
+    fn consenting_app_in_git(
+        t: &Path,
+        entries: &[&str],
+    ) -> (Config, Lockfile, PathBuf, git2::Repository, String) {
+        let (config, mut lock, checkout) = consenting_app(t, entries);
+        let repo = git2::Repository::init(&checkout).unwrap();
+        let commit = commit_all(&repo, "v1");
+        let g = lock.find_package("github.com/acme/g").unwrap().clone();
+        lock.upsert_package(at(g, &commit));
+        (config, lock, checkout, repo, commit)
+    }
+
+    /// ADR 0006 section 9: consent is for the locked commit. A listed
+    /// repository's checkout moved to another commit (by a refused `cmod
+    /// update`, or by hand) runs nothing: the check before the build fails
+    /// naming both commits, and so does the check where its step would run.
+    #[test]
+    fn consent_is_for_the_locked_commit_of_a_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let (config, lock, checkout, repo, commit) =
+            consenting_app_in_git(tmp.path(), &["github.com/acme/g"]);
+        repo.remote("origin", "https://github.com/acme/g").unwrap();
+        let root = root_of(&config, &lock, &checkout).unwrap();
+        root.host.check_may_run("g", &checkout, false).unwrap();
+
+        // The next commit, as `cmod update` checks it out before it refuses.
+        std::fs::write(checkout.join("NOTES"), "unreviewed\n").unwrap();
+        let moved = commit_all(&repo, "v2");
+        let err = root.host.check_may_run("g", &checkout, false).unwrap_err();
+        assert!(matches!(err, CmodError::SecurityViolation { .. }), "{err}");
+        let at_moved = format!(
+            "is at commit {}, but cmod.lock locks {}",
+            &moved[..12],
+            &commit[..12]
+        );
+        assert!(err.to_string().contains(&at_moved), "{err}");
+        assert!(root
+            .host
+            .check_may_run("gen", &checkout.join("tools/gen"), true)
+            .is_err());
+        let err = root_of(&config, &lock, &checkout)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains(&at_moved) && !err.contains("does not list"),
+            "{err}"
+        );
+
+        // Back at the locked commit, it runs again.
+        repo.set_head_detached(git2::Oid::from_str(&commit).unwrap())
+            .unwrap();
+        root.host.check_may_run("g", &checkout, false).unwrap();
+        root_of(&config, &lock, &checkout).unwrap();
+    }
+
+    /// A vendored copy runs under its repository's consent only as the
+    /// locked commit: the commit and the files its checksums record.
+    #[test]
+    fn consent_is_for_the_locked_commit_of_a_vendored_copy() {
+        let tmp = TempDir::new().unwrap();
+        let (config, lock, copy) = consenting_app(tmp.path(), &["github.com/acme/g"]);
+        let manifest = std::fs::read(copy.join("cmod.toml")).unwrap();
+        let checksum = |commit: &str, sum: &str| {
+            std::fs::write(
+                copy.join(super::super::common::VENDOR_CHECKSUM_FILE),
+                serde_json::json!({ "commit": commit, "files": { "cmod.toml": sum } }).to_string(),
+            )
+            .unwrap()
+        };
+        checksum(COMMIT, &super::super::common::sha256_hex(&manifest));
+        let root = root_of(&config, &lock, &copy).unwrap();
+        root.host.check_may_run("g", &copy, false).unwrap();
+
+        checksum(COMMIT, &"0".repeat(64));
+        let err = root.host.check_may_run("g", &copy, false).unwrap_err();
+        assert!(err.to_string().contains("differs from commit"), "{err}");
+        assert!(root_of(&config, &lock, &copy).is_err());
+
+        checksum(
+            &"f".repeat(40),
+            &super::super::common::sha256_hex(&manifest),
+        );
+        assert!(root.host.check_may_run("g", &copy, false).is_err());
+        assert!(root_of(&config, &lock, &copy).is_err());
+    }
+
     /// A checkout cloned from another repository than the lock names is
     /// not run under the lock's consent, nor is a package the lock does not
     /// say is what the walk found.
     #[test]
     fn consent_needs_the_lock_and_the_checkout_to_agree() {
         let tmp = TempDir::new().unwrap();
-        let (config, lock, checkout) = consenting_app(tmp.path(), &["github.com/acme/g"]);
-        let repo = git2::Repository::init(&checkout).unwrap();
+        let (config, lock, checkout, repo, _) =
+            consenting_app_in_git(tmp.path(), &["github.com/acme/g"]);
         repo.remote("origin", "https://github.com/evil/g").unwrap();
         let err = root_of(&config, &lock, &checkout)
             .err()
