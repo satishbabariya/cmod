@@ -80,6 +80,20 @@ github.com/acme/neon-kernels = "^1.0"
 [target.x86_64-pc-windows-msvc.dependencies]  # A literal target triple
 github.com/acme/win-shim = "^1.0"
 
+# === Conditional Build Settings (ADR 0003) ===
+# Appended to [build] when the key matches; see "Target build blocks".
+[target.'cfg(unix)'.build]
+sources = ["src/unix"]              # More source directories
+extra_flags = ["-pthread"]          # More compiler flags
+
+[target.'cfg(windows)'.build]
+sources = ["src/windows"]
+exclude = ["*_posix.cpp"]           # More exclude patterns
+
+[target.'cfg(profile = "debug")'.build]
+extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
+include_dirs = ["debug/include"]    # More include directories
+
 # === Testing Configuration ===
 [test]
 framework = "catch2"                # catch2, gtest, custom
@@ -231,6 +245,136 @@ A literal triple key matches when it names the same target as the build,
 after normalising both (`aarch64-apple-darwin` matches `arm64-apple-darwin`).
 It must look like a triple: two or more `-`-separated parts.
 
+### Target dependencies: locked for every target, built for one
+
+`cmod.lock` covers `[dependencies]` and every `[target.*.dependencies]`
+block, matching or not, of the package (or of every workspace member) and
+of each dependency (ADR 0003, section 5; Cargo's rule). The lockfile is therefore the same on every host
+and with or without `--target`, and a lockfile made on one host satisfies
+`--locked` for any target. The lockfile format has no field for this.
+
+A build uses the packages its target needs: `[dependencies]` and the
+blocks whose key matches the build's triple (`--target`, else
+`[toolchain] target`, else the host), and the same for each dependency's
+own manifest, evaluated with that triple. Only those are fetched, built and
+linked; the others stay in the lockfile untouched. `cmod build`, `test`,
+`run`, `plan`, `compile-commands` and `emit-cmake` pick them the same way.
+
+A build picks them with one walk of its dependency graph, made once where
+the build sets up its context: from the package (or the workspace root and
+every member) it follows each manifest's dependencies for the build's
+triple, reading a path dependency's manifest from its directory and a git
+dependency's from its checkout, fetched only when the walk reaches it. A
+package whose manifest is not on disk keeps every dependency `cmod.lock`
+lists for it. The locked packages left out are those reachable, through
+`cmod.lock`, only from a non-matching block's dependencies; every other
+locked package stays. The features each dependency is built with (see
+[Target Build Blocks](#target-build-blocks-targetbuild)) are worked out
+over the packages of that walk, from the manifests it read, so a package
+only another target needs is never fetched for its manifest either. A path
+dependency's own `cmod.lock` is filtered by the same walk. `--dry-run`
+only looks at what is on disk, and `--offline` fails rather than fetch.
+Commands about the lockfile as a whole (`cmod vendor`, `sbom`, `deps`,
+`audit`, `verify`) cover every target's packages.
+
+The lockfile holds one package per name for every target, so a name
+declared in more than one place (`[dependencies]` and target blocks, or two
+target blocks) must name the same package each time: the same source
+(`git` or `path`), version requirement, `branch`/`tag`/`rev`, `optional`
+and `default_features`. Only `features` may differ; the features of every
+declaration are locked, and a build enables those of the declarations that
+match its target. A manifest that declares a name differently in two places
+does not load, and the error names both tables: declare the dependency once,
+or give one of the declarations another name.
+
+## Target Build Blocks: `[target.*.build]`
+
+A `[target.*]` table may have a `build` block (ADR 0003, section 2). It may
+set only these four lists, each appended to the `[build]` list of the same
+name when the key matches:
+
+| Key | Appended to |
+|---|---|
+| `sources` | `[build] sources` |
+| `exclude` | `[build] exclude` |
+| `include_dirs` | `[build] include_dirs` |
+| `extra_flags` | `[build] extra_flags` |
+
+Any other key (`type`, `optimization`, `lto`, `parallel`, `incremental`,
+`distributed`) is an error when the manifest is loaded, naming the block:
+a predicate never changes what kind of artifact the package is. Platform
+and config keys (`profile`, `compiler`, `feature`) are both allowed in a
+block that has no `dependencies`.
+
+Folding rules:
+
+- Matching blocks are applied in the order of their key strings, not their
+  order in the file: `cfg(profile = "debug")` before `cfg(unix)`.
+- When `[build]` names no `sources` (meaning `src`) and a matching block
+  adds some, `src` is kept and the block's directories follow it.
+- A file is compiled when it is under a base or matching `sources`
+  directory, no base or matching `exclude` pattern matches it, and the
+  deepest `sources` directory holding it is not one that only a
+  non-matching block names. So with the example above, `src/windows/` is
+  not compiled on Linux, although the default `src` holds it.
+- The blocks of a non-matching key add nothing: no sources, excludes,
+  include directories or flags.
+- A dependency's matching `include_dirs` reach the packages that use it,
+  as its base `include_dirs` do.
+
+The context a block is evaluated in:
+
+| | Triple | Profile | Compiler | Features |
+|---|---|---|---|---|
+| `cmod build`, `test`, `run`, `compile-commands`, `plan`, `explain` | `--target`, `[toolchain] target`, or the host's | `--release` or debug | the root package's (ADR 0002) | the root's `--features` and `default` |
+| A dependency (git or path) or workspace member in that build | the build's | the build's | the build's | its own, worked out for this build: the `features` every declaration of it lists, those its consumers' active features enable through `dep/feature` entries, and its `default` unless every declaration sets `default_features = false`, on down the graph (a workspace member keeps its `default`: it is also built on its own). Never the root's `--features` as such, and never the `features` recorded in `cmod.lock` |
+| `cmod emit-cmake` | `[toolchain] target`, or the host's | debug | the root package's | `default` (a dependency's own, as in a build) |
+| `cmod status`, `verify`, `graph`, the LSP | the host's | debug | `[toolchain] compiler`, or clang | `default` (a dependency's own, as in a build) |
+| `cmod fmt`, `lint`, `check`, `tidy` | every context at once: see below | | | |
+
+A feature counts as active with every feature it enables through
+`[features]`, transitively (`dep:` and `dep/feature` entries aside).
+`cmod build --verbose` lists the blocks that matched for the root and for
+each dependency and member. `cmod emit-cmake` writes the settings of its
+context and warns that the blocks are not translated to CMake conditions.
+
+The blocks enter no cache key themselves: what they select does, through
+the sources, flags and include directories every compile is already keyed
+on. A package without blocks keeps its keys.
+
+### Reading every platform's sources
+
+`cmod tidy`, `cmod fmt`, `cmod lint` and `cmod check` must see the files
+of every platform, not only the host's: `cmod tidy --apply` would
+otherwise remove a dependency that only another platform's sources use,
+and `fmt --check` would pass over that platform's files. They read every
+context at once, whatever their keys match:
+
+- **Directories:** the base `[build] sources` (or `src`), then every
+  block's `sources`, matching or not. `fmt` and `lint` also add `tests/`
+  and their own `include_dirs`, and keep their own `[format]` and `[lint]`
+  excludes. `tidy` also reads every block's `include_dirs` for the headers
+  the package includes.
+- **Files** (`tidy`, `check`): a file is read unless every place it could
+  be compiled from excludes it. A file under a directory that only blocks
+  name is read unless the base `exclude` or that block's own `exclude`
+  matches it; when several blocks name directories that hold it, it is
+  left out only if each of them excludes it. Any other file is read unless
+  the base `exclude` matches it. The `exclude` of a block without `sources`
+  never applies here: it only narrows what that block's context compiles,
+  and the file is compiled in another context.
+
+`cmod tidy` also counts a module or header a dependency provides on any
+platform. `cmod check` classifies every platform's files and matches their
+imports against every target's declared dependencies, but validates the
+module graph (cycles, one interface per module, partitions) of the host's
+default build: two platforms' files may each define the same module, which
+no single build sees. A file of that default build that imports a module
+only another platform's files define gets a warning, since building for the
+host would not find it; a file only another platform builds may import any
+platform's modules. The LSP keeps the default context: it describes the
+build the editor's host would run.
+
 ## Validation Rules
 
 1. **Module name must match `[module].name`**: The `export module` declaration must match the configured module name
@@ -239,6 +383,7 @@ It must look like a triple: two or more `-`-separated parts.
 4. **Compatibility constraints must be satisfiable**: Toolchain requirements must be compatible
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
+7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs` and `extra_flags`**: any other key is an error when the manifest is loaded, naming the block.
 
 ## Migration Path
 

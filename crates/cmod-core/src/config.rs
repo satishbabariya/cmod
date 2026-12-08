@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::CmodError;
-use crate::manifest::Manifest;
+use crate::manifest::{Build, Manifest};
 use crate::shell::Verbosity;
 use crate::types::Profile;
 
@@ -101,33 +101,30 @@ impl Config {
         self.root.join("build").join("deps")
     }
 
-    /// Source directory (legacy, prefer `src_dirs()`).
+    /// Source directory (legacy, prefer `default_src_dirs()` or a build's
+    /// `Build::source_dirs`).
     pub fn src_dir(&self) -> PathBuf {
         self.root.join("src")
     }
 
-    /// Source directories from `[build].sources`, defaulting to `["src"]`.
-    pub fn src_dirs(&self) -> Vec<PathBuf> {
-        if let Some(ref build) = self.manifest.build {
-            if !build.sources.is_empty() {
-                return build.sources.iter().map(|s| self.root.join(s)).collect();
-            }
-        }
-        vec![self.root.join("src")]
+    /// The `[build]` settings outside a build, with the matching
+    /// `[target.*.build]` blocks folded in (see [`Manifest::default_build`]).
+    /// A build folds them in its own context instead.
+    pub fn default_build(&self) -> Result<Build, CmodError> {
+        self.manifest.default_build()
     }
 
-    /// Exclude patterns from `[build].exclude`.
-    pub fn exclude_patterns(&self) -> Vec<String> {
-        self.manifest
-            .build
-            .as_ref()
-            .map(|b| b.exclude.clone())
-            .unwrap_or_default()
+    /// Source directories outside a build: `[build].sources` and those of
+    /// the matching `[target.*.build]` blocks, defaulting to `["src"]`.
+    pub fn default_src_dirs(&self) -> Result<Vec<PathBuf>, CmodError> {
+        Ok(self.default_build()?.source_dirs(&self.root))
     }
 
-    /// Directories to format: src_dirs() + tests/ + [format].include_dirs.
-    pub fn format_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = self.src_dirs();
+    /// Directories to format: the source directories of every context
+    /// ([`Manifest::all_contexts_build`]: base and every `[target.*.build]`
+    /// block's, matching or not) + tests/ + [format].include_dirs.
+    pub fn format_dirs(&self) -> Result<Vec<PathBuf>, CmodError> {
+        let mut dirs = self.manifest.all_contexts_build().source_dirs(&self.root);
         let tests_dir = self.root.join("tests");
         if tests_dir.is_dir() && !dirs.contains(&tests_dir) {
             dirs.push(tests_dir);
@@ -140,7 +137,7 @@ impl Config {
                 }
             }
         }
-        dirs
+        Ok(dirs)
     }
 
     /// Exclude patterns for formatting.
@@ -152,9 +149,10 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// Directories to lint: src_dirs() + tests/ + [lint].include_dirs.
-    pub fn lint_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = self.src_dirs();
+    /// Directories to lint: the source directories of every context
+    /// ([`Manifest::all_contexts_build`]) + tests/ + [lint].include_dirs.
+    pub fn lint_dirs(&self) -> Result<Vec<PathBuf>, CmodError> {
+        let mut dirs = self.manifest.all_contexts_build().source_dirs(&self.root);
         let tests_dir = self.root.join("tests");
         if tests_dir.is_dir() && !dirs.contains(&tests_dir) {
             dirs.push(tests_dir);
@@ -167,7 +165,7 @@ impl Config {
                 }
             }
         }
-        dirs
+        Ok(dirs)
     }
 
     /// Exclude patterns for linting.
@@ -256,7 +254,7 @@ version = "0.1.0"
     fn test_src_dirs_default() {
         let tmp = setup_project();
         let config = Config::load(tmp.path()).unwrap();
-        let dirs = config.src_dirs();
+        let dirs = config.default_src_dirs().unwrap();
         assert_eq!(dirs, vec![tmp.path().join("src")]);
     }
 
@@ -273,7 +271,7 @@ sources = ["Jolt/", "extra/"]
 "#;
         std::fs::write(tmp.path().join("cmod.toml"), toml).unwrap();
         let config = Config::load(tmp.path()).unwrap();
-        let dirs = config.src_dirs();
+        let dirs = config.default_src_dirs().unwrap();
         assert_eq!(
             dirs,
             vec![tmp.path().join("Jolt/"), tmp.path().join("extra/")]
@@ -284,7 +282,7 @@ sources = ["Jolt/", "extra/"]
     fn test_exclude_patterns_default() {
         let tmp = setup_project();
         let config = Config::load(tmp.path()).unwrap();
-        assert!(config.exclude_patterns().is_empty());
+        assert!(config.default_build().unwrap().exclude.is_empty());
     }
 
     #[test]
@@ -300,7 +298,7 @@ exclude = ["*_test.cc", "test/**"]
 "#;
         std::fs::write(tmp.path().join("cmod.toml"), toml).unwrap();
         let config = Config::load(tmp.path()).unwrap();
-        let patterns = config.exclude_patterns();
+        let patterns = config.default_build().unwrap().exclude;
         assert_eq!(patterns, vec!["*_test.cc", "test/**"]);
     }
 
@@ -327,7 +325,7 @@ local_path = "/custom/cache"
         // Create tests/ dir so it gets included
         std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
         let config = Config::load(tmp.path()).unwrap();
-        let dirs = config.format_dirs();
+        let dirs = config.format_dirs().unwrap();
         assert!(dirs.contains(&tmp.path().join("src")));
         assert!(dirs.contains(&tmp.path().join("tests")));
     }
@@ -336,7 +334,7 @@ local_path = "/custom/cache"
     fn test_format_dirs_no_tests_dir() {
         let tmp = setup_project();
         let config = Config::load(tmp.path()).unwrap();
-        let dirs = config.format_dirs();
+        let dirs = config.format_dirs().unwrap();
         assert!(dirs.contains(&tmp.path().join("src")));
         // tests/ doesn't exist, so it shouldn't be included
         assert!(!dirs.contains(&tmp.path().join("tests")));
@@ -355,7 +353,7 @@ include_dirs = ["benchmarks"]
 "#;
         std::fs::write(tmp.path().join("cmod.toml"), toml).unwrap();
         let config = Config::load(tmp.path()).unwrap();
-        let dirs = config.format_dirs();
+        let dirs = config.format_dirs().unwrap();
         assert!(dirs.contains(&tmp.path().join("src")));
         assert!(dirs.contains(&tmp.path().join("benchmarks")));
     }
@@ -365,7 +363,7 @@ include_dirs = ["benchmarks"]
         let tmp = setup_project();
         std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
         let config = Config::load(tmp.path()).unwrap();
-        let dirs = config.lint_dirs();
+        let dirs = config.lint_dirs().unwrap();
         assert!(dirs.contains(&tmp.path().join("src")));
         assert!(dirs.contains(&tmp.path().join("tests")));
     }
@@ -383,7 +381,7 @@ include_dirs = ["examples"]
 "#;
         std::fs::write(tmp.path().join("cmod.toml"), toml).unwrap();
         let config = Config::load(tmp.path()).unwrap();
-        let dirs = config.lint_dirs();
+        let dirs = config.lint_dirs().unwrap();
         assert!(dirs.contains(&tmp.path().join("src")));
         assert!(dirs.contains(&tmp.path().join("examples")));
     }

@@ -39,7 +39,7 @@ struct FmtReport {
 
 /// Format, or with `check` only check, the sources of one package.
 fn fmt_project(config: &Config, check: bool, shell: &Shell) -> Result<FmtReport, CmodError> {
-    let src_dirs = config.format_dirs();
+    let src_dirs = config.format_dirs()?;
     let exclude = config.format_exclude();
     let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
 
@@ -168,7 +168,7 @@ fn unformatted_error(files: &[PathBuf], root: &Path, members: Option<usize>) -> 
 }
 
 /// `path` relative to `root` when it is inside it, with `/` separators.
-fn relative_to(path: &Path, root: &Path) -> String {
+pub(super) fn relative_to(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()

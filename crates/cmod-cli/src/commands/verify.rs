@@ -147,14 +147,16 @@ fn validate_lockfile(
 ) {
     shell.verbose("Checking", "lockfile...");
 
-    if config.manifest.dependencies.is_empty() {
+    // The lockfile covers every target's dependencies, not only the host's.
+    let declared = config.manifest.all_dependencies();
+    if declared.is_empty() {
         shell.verbose("Lockfile", "no dependencies to check");
         return;
     }
 
     match Lockfile::load(&config.lockfile_path) {
         Ok(lockfile) => {
-            for name in config.manifest.dependencies.keys() {
+            for name in declared.keys() {
                 if lockfile.find_package(name).is_none() {
                     errors.push(format!(
                         "dependency '{}' is not in the lockfile; run `cmod resolve`",
@@ -164,7 +166,7 @@ fn validate_lockfile(
             }
 
             for pkg in &lockfile.packages {
-                if !config.manifest.dependencies.contains_key(&pkg.name) {
+                if !declared.contains_key(&pkg.name) {
                     warnings.push(format!(
                         "lockfile contains '{}' which is not in dependencies; run `cmod resolve`",
                         pkg.name
@@ -277,8 +279,15 @@ fn validate_sources(
 
     shell.verbose("Checking", "source files...");
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
+    // Outside a build: the default context's settings.
+    let build = match config.default_build() {
+        Ok(b) => b,
+        Err(e) => {
+            errors.push(e.to_string());
+            return;
+        }
+    };
+    let src_dirs = build.source_dirs(&config.root);
     let any_exists = src_dirs.iter().any(|d| d.exists());
     if !any_exists {
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
@@ -286,7 +295,7 @@ fn validate_sources(
         return;
     }
 
-    match cmod_build::runner::discover_sources_multi(&src_dirs, &exclude) {
+    match cmod_build::runner::discover_build_sources(&config.root, &build) {
         Ok(sources) => {
             if sources.is_empty() {
                 errors.push("no C++ source files found in source directories".to_string());

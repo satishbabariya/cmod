@@ -5,9 +5,11 @@ use cmod_build::graph::{ModuleGraph, ModuleNode};
 use cmod_build::incremental::HeaderState;
 use cmod_build::runner::{self, BuildRunner, BuildStats, DryRunReport};
 use cmod_cache::{ArtifactCache, RemoteCacheMode};
+use cmod_core::cfg::CfgContext;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
-use cmod_core::lockfile::Lockfile;
+use cmod_core::lockfile::{LockedPackage, Lockfile};
+use cmod_core::manifest::Build;
 use cmod_core::shell::{Shell, Verbosity};
 use cmod_core::types::{Compiler, Profile};
 use cmod_resolver::Resolver;
@@ -70,10 +72,15 @@ pub fn run(
         Profile::Release => "release",
     };
 
+    // The context every `[target.*]` block of this build is evaluated in:
+    // made once, here, and passed down to dependencies and members.
+    let cfg = build_cfg_context(&config, features, no_default_features);
+
     // Check if this is a workspace build
     if config.manifest.is_workspace() {
         return build_workspace(
             &config,
+            &cfg,
             shell,
             jobs,
             force,
@@ -147,6 +154,17 @@ pub fn run(
     // Step 1.7: Enforce signature policy from [security]
     enforce_signature_policy(&config, &lockfile, shell)?;
 
+    // Step 1.8: The root package in the build's context, the packages its
+    // target uses (one walk, which fetches those and only those) and the
+    // features of each.
+    let root = super::common::PackageCfg::root(
+        &config,
+        cfg,
+        Some(&lockfile),
+        dep_checkout(&config, shell, dry_run.is_some()),
+        shell,
+    )?;
+
     // Step 2: Run pre-build hook
     if !no_hooks {
         run_hook(
@@ -168,6 +186,7 @@ pub fn run(
     // Step 3: Build the single module
     let result = build_module(
         &config,
+        &root,
         shell,
         jobs,
         force,
@@ -248,10 +267,13 @@ fn make_remote_cache(
     )))
 }
 
-/// Build a single module project.
+/// Build a single module project. `pkg` is its context and folded
+/// `[build]`; its dependencies are evaluated in the same context with their
+/// own features.
 #[allow(clippy::too_many_arguments)]
 fn build_module(
     config: &Config,
+    pkg: &super::common::PackageCfg,
     shell: &Shell,
     jobs: usize,
     force: bool,
@@ -265,21 +287,21 @@ fn build_module(
     dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<(), CmodError> {
     // Build path dependencies first and collect their artifacts
-    let mut dep_artifacts =
-        build_path_dependencies(config, shell, jobs, force, remote_url, no_cache, dry_run)?;
+    let mut dep_artifacts = build_path_dependencies(
+        config, pkg, shell, jobs, force, remote_url, no_cache, dry_run,
+    )?;
 
     // Build vendored/resolved git dependencies and collect their artifacts
     if let Some(lockfile) = lockfile {
         let ven_artifacts = build_vendored_dependencies(
-            config, lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
+            config, pkg, lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
         )?;
         dep_artifacts.merge(&ven_artifacts);
     }
 
     // Discover source files
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
-    let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
+    let src_dirs = pkg.build.source_dirs(&config.root);
+    let sources = runner::discover_build_sources(&config.root, &pkg.build)?;
     let sources = runner::filter_included_sources(&sources);
 
     if sources.is_empty() {
@@ -295,7 +317,8 @@ fn build_module(
     }
 
     // Set up the compiler backend (with feature flags as -D defines)
-    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, activated_features);
+    let (mut backend_cfg, compiler_kind, target) =
+        setup_compiler(config, &pkg.build, activated_features);
 
     // Add dependency include directories as -I flags
     for inc_dir in &dep_artifacts.include_dirs {
@@ -334,12 +357,7 @@ fn build_module(
     // Set up cache
     let cache = ArtifactCache::new(config.cache_dir());
 
-    let build_type = config
-        .manifest
-        .build
-        .as_ref()
-        .and_then(|b| b.build_type)
-        .unwrap_or_default();
+    let build_type = pkg.build.build_type.unwrap_or_default();
 
     let mut runner = BuildRunner::new(backend, Some(cache))
         .with_jobs(jobs)
@@ -418,10 +436,15 @@ fn build_module(
 
 /// Build path dependencies and collect their PCMs, object files, and include dirs.
 ///
-/// For each dependency with `path = "..."`, load its config, build it,
-/// and return the aggregated artifacts for the parent project.
+/// For each dependency with `path = "..."` the build uses (`[dependencies]`
+/// and the `[target.*.dependencies]` blocks that match its target), load
+/// its config, build it, and return the aggregated artifacts for the parent
+/// project. Each is evaluated in `consumer`'s context with its own features
+/// (see [`dependency_package`]).
+#[allow(clippy::too_many_arguments)]
 fn build_path_dependencies(
     config: &Config,
+    consumer: &super::common::PackageCfg,
     shell: &Shell,
     jobs: usize,
     force: bool,
@@ -431,7 +454,10 @@ fn build_path_dependencies(
 ) -> Result<super::common::DepArtifacts, CmodError> {
     let mut artifacts = super::common::DepArtifacts::default();
 
-    for (dep_name, dep) in &config.manifest.dependencies {
+    // The consumer's context has the build's triple (`build_triple`), so
+    // these are the path dependencies the build's walk followed.
+    let deps = config.manifest.dependencies_for(&consumer.cfg);
+    for (dep_name, dep) in &deps {
         let dep_path = match dep.path() {
             Some(p) => config.root.join(p),
             None => continue,
@@ -452,13 +478,15 @@ fn build_path_dependencies(
         dep_config.profile = config.profile;
         dep_config.locked = config.locked;
         dep_config.offline = config.offline;
-        if let Some(t) = &config.target {
-            dep_config.target = Some(t.clone());
-        }
+        // The root's triple, wherever it came from (`--target` or its
+        // `[toolchain] target`): the dependency compiles for it, and picks
+        // its own target dependencies with it, as the root's walk does.
+        dep_config.target = Some(build_triple(config));
         use_root_compiler(&mut dep_config, config, dep_name, shell);
+        let dep_pkg = dependency_package(&dep_config, config, consumer, dep_name, shell)?;
 
         // Collect include directories from the dependency
-        let inc_dirs = super::common::detect_include_dirs(&dep_path, &dep_config);
+        let inc_dirs = super::common::detect_include_dirs(&dep_path, &dep_pkg.build);
         artifacts.include_dirs.extend(inc_dirs);
 
         // Load the path dep's own lockfile so its git dependencies get built
@@ -471,13 +499,13 @@ fn build_path_dependencies(
         // Check if the dependency has compilable sources; header-only deps
         // provide only include dirs and should not be passed to build_module().
         let dep_sources =
-            runner::discover_sources_multi(&dep_config.src_dirs(), &dep_config.exclude_patterns())
-                .unwrap_or_default();
+            runner::discover_build_sources(&dep_config.root, &dep_pkg.build).unwrap_or_default();
 
         if !dep_sources.is_empty() {
             // Recursively build the dependency (handles nested path deps)
             build_module(
                 &dep_config,
+                &dep_pkg,
                 shell,
                 jobs,
                 force,
@@ -500,7 +528,7 @@ fn build_path_dependencies(
         // Collect BMI files, named with the extension of the compiler that
         // built them
         let dep_build_dir = dep_config.build_dir();
-        let (backend_cfg, compiler_kind, _) = setup_compiler(&dep_config, &[]);
+        let (backend_cfg, compiler_kind, _) = setup_compiler(&dep_config, &dep_pkg.build, &[]);
         let bmi_ext =
             cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?.bmi_extension();
         artifacts.pcms.extend(super::common::collect_module_bmis(
@@ -533,13 +561,16 @@ fn build_path_dependencies(
 
 /// Build vendored/resolved git dependencies and collect their artifacts.
 ///
-/// Iterates over the lockfile packages in topological order (so transitive deps
-/// are built first), locates each git dependency on disk (in `vendor/` or
+/// Iterates over the lockfile packages the build's target uses
+/// ([`super::common::BuildPackages::packages`]) in topological order (so
+/// transitive deps are built first), locates each git dependency on disk (in `vendor/` or
 /// `build/deps/`), builds it, and accumulates the resulting PCM, object files,
-/// and include directories.
+/// and include directories. Each is evaluated in `consumer`'s context with
+/// its own features (see [`dependency_package`]).
 #[allow(clippy::too_many_arguments)]
 fn build_vendored_dependencies(
     config: &Config,
+    consumer: &super::common::PackageCfg,
     lockfile: &Lockfile,
     shell: &Shell,
     jobs: usize,
@@ -550,22 +581,23 @@ fn build_vendored_dependencies(
 ) -> Result<super::common::DepArtifacts, CmodError> {
     let mut artifacts = super::common::DepArtifacts::default();
 
-    let vendor_dir = config.root.join("vendor");
-    let deps_dir = config.deps_dir();
+    // Find (or fetch) a dependency on disk. A dry run only looks: a missing
+    // or stale checkout is reported, never cloned or removed.
+    let find = dep_checkout(config, shell, dry_run.is_some());
 
-    // Build packages in topological order so deps are ready before dependents
-    let ordered = super::common::topo_sort_packages(&lockfile.packages);
-
-    for pkg in &ordered {
+    // The packages this target uses, as the build's one walk picked them,
+    // in topological order so deps are ready before dependents: never one
+    // only another target needs.
+    for pkg in consumer.packages.packages(lockfile) {
         // Only handle git-sourced dependencies
         if pkg.source.as_deref() != Some("git") {
             continue;
         }
 
-        // Find (or fetch) the dependency on disk. A dry run only looks: a
-        // missing or stale checkout is reported, never cloned or removed.
+        // Where the walk found it, so a vendored copy is verified once.
+        let found = consumer.packages.checkout(config, pkg, || find(pkg))?;
         let dep_dir = if let Some(report) = dry_run {
-            match super::common::locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir) {
+            match found {
                 Some(d) => d,
                 // Path dependencies are built from their own directory, not
                 // fetched; the build skips them here too.
@@ -583,16 +615,9 @@ fn build_vendored_dependencies(
                 }
             }
         } else {
-            match super::common::ensure_dep_on_disk(
-                pkg,
-                &vendor_dir,
-                &deps_dir,
-                config.offline,
-                shell,
-            ) {
-                Ok(Some(d)) => d,
-                Ok(None) => continue,
-                Err(e) => return Err(e),
+            match found {
+                Some(d) => d,
+                None => continue,
             }
         };
 
@@ -603,17 +628,17 @@ fn build_vendored_dependencies(
 
         let mut dep_config = Config::load(&dep_dir)?;
         dep_config.profile = config.profile;
-        dep_config.target = config.target.clone();
+        // The root's triple, as for path dependencies.
+        dep_config.target = Some(build_triple(config));
         use_root_compiler(&mut dep_config, config, &pkg.name, shell);
+        let dep_pkg = dependency_package(&dep_config, config, consumer, &pkg.name, shell)?;
 
         // Auto-detect include directories for this dependency
-        let inc_dirs = super::common::detect_include_dirs(&dep_dir, &dep_config);
+        let inc_dirs = super::common::detect_include_dirs(&dep_dir, &dep_pkg.build);
         artifacts.include_dirs.extend(inc_dirs.clone());
 
         // Discover source files in the dependency
-        let src_dirs = dep_config.src_dirs();
-        let exclude = dep_config.exclude_patterns();
-        let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
+        let sources = runner::discover_build_sources(&dep_config.root, &dep_pkg.build)?;
 
         // Filter out source files that are #include'd by module interface files
         // to avoid duplicate compilation and link-time symbol conflicts.
@@ -634,7 +659,8 @@ fn build_vendored_dependencies(
 
         // Set up compiler from the dependency's toolchain config, which now
         // names the root's compiler
-        let (mut backend_cfg, compiler_kind, target) = setup_compiler(&dep_config, &[]);
+        let (mut backend_cfg, compiler_kind, target) =
+            setup_compiler(&dep_config, &dep_pkg.build, &[]);
 
         // Add auto-detected include dirs to the dep's own compiler flags
         for inc_dir in &inc_dirs {
@@ -662,12 +688,7 @@ fn build_vendored_dependencies(
 
         // Set up cache
         let cache = ArtifactCache::new(dep_config.cache_dir());
-        let build_type = dep_config
-            .manifest
-            .build
-            .as_ref()
-            .and_then(|b| b.build_type)
-            .unwrap_or_default();
+        let build_type = dep_pkg.build.build_type.unwrap_or_default();
 
         // Object file names encode the full source path, so a checkout that
         // moved leaves stale .o files behind. The runner prunes outputs the
@@ -744,7 +765,6 @@ fn build_vendored_dependencies(
     Ok(artifacts)
 }
 
-/// Build all members of a workspace.
 /// What a workspace member is built from, as `cmod build` sees it:
 /// shared by the build and `cmod compile-commands`.
 pub(crate) struct MemberBuild {
@@ -757,52 +777,46 @@ pub(crate) struct MemberBuild {
     /// Workspace members it depends on, directly or not, sorted: the
     /// order reaches its link command.
     pub transitive_deps: Vec<String>,
+    /// Include directories it offers the members that depend on it: its
+    /// `include/` and the folded `[build] include_dirs` that exist.
+    pub include_dirs: Vec<std::path::PathBuf>,
 }
 
 /// The sources and compiler configuration of `member`, or `None` when it
-/// has no sources. `git_include_dirs` are the git dependencies' include
-/// directories; `upstream_include_dirs` the include directories of the
-/// members already set up (see [`member_include_dirs_of`]).
+/// has no sources. `root` is the workspace root's context and folded
+/// `[build]`; the member's own `[target.*.build]` blocks are evaluated in
+/// that context with the member's features
+/// ([`super::common::PackageCfg::member_cfg`]: its defaults and what the
+/// members depending on it ask for). `git_include_dirs` are the git
+/// dependencies' include directories; `upstream_include_dirs` the include
+/// directories of the members already set up
+/// ([`MemberBuild::include_dirs`]).
 pub(crate) fn member_build(
     config: &Config,
+    root: &super::common::PackageCfg,
     ws: &WorkspaceManager,
     member: &cmod_workspace::workspace::WorkspaceMember,
     git_include_dirs: &[std::path::PathBuf],
     upstream_include_dirs: &std::collections::HashMap<String, Vec<std::path::PathBuf>>,
+    shell: &Shell,
 ) -> Result<Option<MemberBuild>, CmodError> {
-    let member_src_dirs: Vec<std::path::PathBuf> = match member
-        .manifest
-        .build
-        .as_ref()
-        .map(|b| &b.sources)
-        .filter(|s| !s.is_empty())
-    {
-        Some(dirs) => dirs.iter().map(|s| member.path.join(s)).collect(),
-        None => vec![member.path.join("src")],
-    };
-    let member_exclude: Vec<String> = member
-        .manifest
-        .build
-        .as_ref()
-        .map(|b| b.exclude.clone())
-        .unwrap_or_default();
-    let sources = runner::discover_sources_multi(&member_src_dirs, &member_exclude)?;
+    let member_cfg = root.member_cfg(&member.path, &member.manifest);
+    let build = super::common::package_build(&member.manifest, &member_cfg, shell)?;
+    let sources = runner::discover_build_sources(&member.path, &build)?;
     let sources = runner::filter_included_sources(&sources);
     if sources.is_empty() {
         return Ok(None);
     }
 
-    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &[]);
+    let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, &[]);
 
     // Member-specific include dirs and extra flags from its [build] section
-    if let Some(ref build) = member.manifest.build {
-        for dir in &build.include_dirs {
-            let abs = member.path.join(dir);
-            backend_cfg.extra_flags.push(format!("-I{}", abs.display()));
-        }
-        backend_cfg.extra_flags.extend(build.extra_flags.clone());
+    for dir in &build.include_dirs {
+        let abs = member.path.join(dir);
+        backend_cfg.extra_flags.push(format!("-I{}", abs.display()));
     }
-    if wants_pic(member.manifest.build.as_ref()) && pic_capable(config) {
+    backend_cfg.extra_flags.extend(build.extra_flags.clone());
+    if wants_pic(&build) && pic_capable(config) {
         add_pic_flag(&mut backend_cfg.extra_flags);
     }
 
@@ -836,12 +850,16 @@ pub(crate) fn member_build(
         }
     }
 
-    let build_type = member
-        .manifest
-        .build
-        .as_ref()
-        .and_then(|b| b.build_type)
-        .unwrap_or_default();
+    let mut include_dirs = Vec::new();
+    if member_include.is_dir() {
+        include_dirs.push(member_include);
+    }
+    for dir in &build.include_dirs {
+        let abs = member.path.join(dir);
+        if abs.is_dir() && !include_dirs.contains(&abs) {
+            include_dirs.push(abs);
+        }
+    }
 
     Ok(Some(MemberBuild {
         sources,
@@ -849,35 +867,19 @@ pub(crate) fn member_build(
         compiler_kind,
         target,
         build_dir: config.build_dir().join(&member.name),
-        build_type,
+        build_type: build.build_type.unwrap_or_default(),
         transitive_deps,
+        include_dirs,
     }))
 }
 
-/// Include directories a member offers the members that depend on it:
-/// its `include/` and its `[build] include_dirs` that exist.
-pub(crate) fn member_include_dirs_of(
-    member: &cmod_workspace::workspace::WorkspaceMember,
-) -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
-    let inc = member.path.join("include");
-    if inc.is_dir() {
-        dirs.push(inc);
-    }
-    if let Some(ref build) = member.manifest.build {
-        for dir in &build.include_dirs {
-            let abs = member.path.join(dir);
-            if abs.is_dir() && !dirs.contains(&abs) {
-                dirs.push(abs);
-            }
-        }
-    }
-    dirs
-}
-
+/// Build all members of a workspace. `cfg` is the build's context: the
+/// root's and the git dependencies' blocks are evaluated in it, and each
+/// member's in it with the member's own features.
 #[allow(clippy::too_many_arguments)]
 fn build_workspace(
     config: &Config,
+    cfg: &CfgContext,
     shell: &Shell,
     jobs: usize,
     force: bool,
@@ -907,14 +909,24 @@ fn build_workspace(
             }
         ),
     );
-
     // Ensure dependencies are resolved
     let lockfile = resolved_lockfile(config, shell, dry_run.is_some())?;
+
+    // The root in the build's context, the packages the members and the
+    // root use (one walk, which fetches those and only those) and the
+    // features of every member and dependency.
+    let root = super::common::PackageCfg::root(
+        config,
+        cfg.clone(),
+        Some(&lockfile),
+        dep_checkout(config, shell, dry_run.is_some()),
+        shell,
+    )?;
 
     // Build external git dependencies first (shared across all workspace members)
     let git_dep_artifacts = if !lockfile.packages.is_empty() {
         build_vendored_dependencies(
-            config, &lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
+            config, &root, &lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
         )?
     } else {
         super::common::DepArtifacts::default()
@@ -954,12 +966,15 @@ fn build_workspace(
             build_dir,
             build_type,
             transitive_deps,
+            include_dirs,
         }) = member_build(
             config,
+            &root,
             &ws,
             member,
             &git_dep_artifacts.include_dirs,
             &member_include_dirs,
+            shell,
         )?
         else {
             shell.verbose("Skipping", format!("{} (no source files)", member.name));
@@ -1038,7 +1053,7 @@ fn build_workspace(
                 member_obj_paths.insert(member.name.clone(), this_objs);
 
                 // Store include dirs from this member for downstream members
-                member_include_dirs.insert(member.name.clone(), member_include_dirs_of(member));
+                member_include_dirs.insert(member.name.clone(), include_dirs);
             }
             Err(e) => {
                 shell.error(format!("{}: {}", member.name, e));
@@ -1404,53 +1419,140 @@ fn use_root_compiler(dep_config: &mut Config, root: &Config, dep_name: &str, she
             });
         }
     }
-    // A dependency is linked into the root package: into a shared library,
-    // its objects must be position-independent too.
-    if wants_pic(root.manifest.build.as_ref())
-        && pic_capable(root)
-        && !wants_pic(dep_config.manifest.build.as_ref())
-    {
-        let build = dep_config
+}
+
+/// The context a build's `[target.*]` blocks are evaluated in (ADR 0003):
+/// the build's target triple, its profile, the root package's compiler
+/// (which builds every dependency, ADR 0002) and the root's active
+/// features (`features` and, unless `no_default_features`, `default`).
+///
+/// Made once per build, where the build resolves its compiler, and passed
+/// down; dependencies and members get it with their own features.
+pub(crate) fn build_cfg_context(
+    config: &Config,
+    features: &[String],
+    no_default_features: bool,
+) -> CfgContext {
+    CfgContext::new(
+        &build_triple(config),
+        config.profile,
+        manifest_compiler(config),
+        config
             .manifest
-            .build
-            .get_or_insert_with(|| cmod_core::manifest::Build {
-                build_type: None,
-                optimization: None,
-                lto: None,
-                parallel: None,
-                incremental: None,
-                include_dirs: Vec::new(),
-                extra_flags: Vec::new(),
-                sources: Vec::new(),
-                exclude: Vec::new(),
-                distributed: None,
-            });
+            .activated_features(features, !no_default_features),
+    )
+}
+
+/// The root package of a build that is not run (`cmod test` after its
+/// build, `compile-commands`, `explain`): [`build_cfg_context`], the
+/// root's `[build]` folded in it, the packages its target uses and the
+/// features of each (see [`super::common::PackageCfg::root`]), from
+/// `cmod.lock` when there is one. Nothing is fetched: the walk reads git
+/// dependencies where they already are on disk.
+pub(crate) fn root_package(
+    config: &Config,
+    features: &[String],
+    no_default_features: bool,
+    shell: &Shell,
+) -> Result<super::common::PackageCfg, CmodError> {
+    let cfg = build_cfg_context(config, features, no_default_features);
+    let lockfile = Lockfile::load(&config.lockfile_path).ok();
+    let vendor_dir = config.root.join("vendor");
+    let deps_dir = config.deps_dir();
+    super::common::PackageCfg::root(
+        config,
+        cfg,
+        lockfile.as_ref(),
+        |pkg| {
+            Ok(super::common::find_dep_on_disk(
+                &vendor_dir,
+                &deps_dir,
+                &pkg.name,
+            ))
+        },
+        shell,
+    )
+}
+
+/// How a build of `config` finds a locked git dependency's directory:
+/// fetched when it is not on disk at the locked commit (a vendored copy is
+/// verified), unless `dry_run`, which only looks and never clones or
+/// removes anything. `--offline` fails instead of fetching. The build's walk
+/// ([`super::common::BuildPackages`]) asks it only about the packages the
+/// build's target uses.
+fn dep_checkout<'a>(
+    config: &'a Config,
+    shell: &'a Shell,
+    dry_run: bool,
+) -> impl Fn(&LockedPackage) -> Result<Option<std::path::PathBuf>, CmodError> + 'a {
+    let vendor_dir = config.root.join("vendor");
+    let deps_dir = config.deps_dir();
+    move |pkg| {
+        if dry_run {
+            Ok(super::common::locked_checkout_on_disk(
+                pkg,
+                &vendor_dir,
+                &deps_dir,
+            ))
+        } else {
+            super::common::ensure_dep_on_disk(pkg, &vendor_dir, &deps_dir, config.offline, shell)
+        }
+    }
+}
+
+/// A dependency of `consumer` (whose config is `consumer_config`) as this
+/// build sees it: its blocks are evaluated with the consumer's triple,
+/// profile and compiler and its own features (see
+/// [`super::common::dependency_cfg_context`]), and when the consumer
+/// compiles position-independent code, so does the dependency: it is
+/// linked into it.
+fn dependency_package(
+    dep_config: &Config,
+    consumer_config: &Config,
+    consumer: &super::common::PackageCfg,
+    dep_name: &str,
+    shell: &Shell,
+) -> Result<super::common::PackageCfg, CmodError> {
+    let cfg = super::common::dependency_cfg_context(
+        &consumer.cfg,
+        &consumer.features,
+        &consumer_config.manifest,
+        dep_name,
+        &dep_config.root,
+        &dep_config.manifest,
+    );
+    let mut build = super::common::package_build(&dep_config.manifest, &cfg, shell)?;
+    if wants_pic(&consumer.build) && pic_capable(consumer_config) && !wants_pic(&build) {
         build.extra_flags.push(PIC_FLAG.to_string());
     }
+    Ok(super::common::PackageCfg {
+        cfg,
+        build,
+        packages: consumer.packages.clone(),
+        features: consumer.features.clone(),
+    })
 }
 
 /// How Clang and GCC compile position-independent code.
 const PIC_FLAG: &str = "-fPIC";
 
-/// Whether a package with this `[build]` section compiles to
+/// Whether a package with this (folded) `[build]` section compiles to
 /// position-independent code: a shared library does (as CMake's default),
-/// and so does one whose `extra_flags` ask for it, as `use_root_compiler`
-/// does for the dependencies of a shared library.
-fn wants_pic(build: Option<&cmod_core::manifest::Build>) -> bool {
-    build.is_some_and(|b| {
-        b.build_type == Some(cmod_core::types::BuildType::SharedLib)
-            || b.extra_flags.iter().any(|f| f == "-fPIC" || f == "-fpic")
-    })
+/// and so does one whose `extra_flags` ask for it, as
+/// `dependency_package` makes them for the dependencies of a shared
+/// library.
+fn wants_pic(build: &Build) -> bool {
+    build.build_type == Some(cmod_core::types::BuildType::SharedLib)
+        || build
+            .extra_flags
+            .iter()
+            .any(|f| f == "-fPIC" || f == "-fpic")
 }
 
 /// Whether `config`'s compiler takes `-fPIC`: MSVC and Windows targets
 /// have no such flag.
 fn pic_capable(config: &Config) -> bool {
-    let target = config
-        .target
-        .clone()
-        .or_else(|| config.manifest.toolchain.as_ref()?.target.clone())
-        .unwrap_or_else(default_target);
+    let target = build_triple(config);
     manifest_compiler(config) != Compiler::Msvc && !target.contains("windows")
 }
 
@@ -1461,9 +1563,12 @@ fn add_pic_flag(flags: &mut Vec<String>) {
     }
 }
 
-/// Set up the Clang compiler backend from config.
+/// Set up the compiler backend from config. `build` is the package's
+/// `[build]` folded for the build (`Manifest::effective_build`): its
+/// `include_dirs` and `extra_flags` include the matching blocks'.
 pub(crate) fn setup_compiler(
     config: &Config,
+    build: &Build,
     activated_features: &[String],
 ) -> (BackendConfig, Compiler, String) {
     let cxx_standard = config
@@ -1487,26 +1592,14 @@ pub(crate) fn setup_compiler(
     }
 
     // Apply build section settings from manifest
-    if let Some(ref build) = config.manifest.build {
-        if build.lto == Some(true) {
-            backend_cfg.lto = true;
-        }
-        if let Some(opt) = build.optimization {
-            backend_cfg.optimization = Some(opt);
-        }
+    if build.lto == Some(true) {
+        backend_cfg.lto = true;
+    }
+    if let Some(opt) = build.optimization {
+        backend_cfg.optimization = Some(opt);
     }
 
-    let target = config
-        .target
-        .clone()
-        .or_else(|| {
-            config
-                .manifest
-                .toolchain
-                .as_ref()
-                .and_then(|tc| tc.target.clone())
-        })
-        .unwrap_or_else(default_target);
+    let target = build_triple(config);
 
     backend_cfg.target = Some(target.clone());
 
@@ -1519,15 +1612,12 @@ pub(crate) fn setup_compiler(
         backend_cfg.extra_flags.push(flag);
     }
 
-    // Add include directories from [build] section
-    if let Some(ref build) = config.manifest.build {
-        let root = &config.root;
-        for dir in &build.include_dirs {
-            let abs = root.join(dir);
-            backend_cfg.extra_flags.push(format!("-I{}", abs.display()));
-        }
-        backend_cfg.extra_flags.extend(build.extra_flags.clone());
+    // Add include directories and flags from the folded [build] section
+    for dir in &build.include_dirs {
+        let abs = config.root.join(dir);
+        backend_cfg.extra_flags.push(format!("-I{}", abs.display()));
     }
+    backend_cfg.extra_flags.extend(build.extra_flags.clone());
 
     // Auto-detect include/ directory (convention)
     let include_dir = config.root.join("include");
@@ -1538,7 +1628,7 @@ pub(crate) fn setup_compiler(
         }
     }
 
-    if wants_pic(config.manifest.build.as_ref()) && pic_capable(config) {
+    if wants_pic(build) && pic_capable(config) {
         add_pic_flag(&mut backend_cfg.extra_flags);
     }
 
@@ -1548,7 +1638,7 @@ pub(crate) fn setup_compiler(
 /// Resolve which features are activated for the build.
 ///
 /// Returns a list of feature names that should be passed as `-DCMOD_FEATURE_*` flags.
-fn resolve_build_features(
+pub(crate) fn resolve_build_features(
     manifest: &cmod_core::manifest::Manifest,
     features: &[String],
     no_default_features: bool,
@@ -1609,7 +1699,8 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
     } else if config.locked {
         Err(CmodError::LockfileNotFound)
     } else {
-        // Auto-resolve with target-specific dependency filtering
+        // Auto-resolve. The lockfile covers every target; the build picks
+        // the packages its own target needs (see `BuildPackages::packages`).
         shell.status("Resolving", "dependencies...");
         // Use vendor dir as deps dir if vendored deps exist
         let deps_dir = if is_vendored {
@@ -1618,14 +1709,13 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
             config.deps_dir()
         };
         let mut resolver = Resolver::new(deps_dir);
-        let mut lockfile = resolver.resolve_with_target(
+        let mut lockfile = resolver.resolve_with_features(
             &config.manifest,
             None,
             false,
             config.offline,
             &[],
             false,
-            config.target.as_deref(),
         )?;
         lockfile.save(&config.lockfile_path)?;
         Ok(lockfile)
@@ -1705,6 +1795,16 @@ fn extract_imports_from_source(path: &std::path::Path) -> Result<Vec<String>, Cm
     }
 
     Ok(imports)
+}
+
+/// The target triple a build of `config` compiles for: `--target`, then
+/// `[toolchain] target`, then the host's.
+pub(crate) fn build_triple(config: &Config) -> String {
+    config
+        .target
+        .clone()
+        .or_else(|| config.manifest.toolchain.as_ref()?.target.clone())
+        .unwrap_or_else(default_target)
 }
 
 /// Detect the default target triple for the current platform.
@@ -1886,13 +1986,35 @@ pub(crate) fn enforce_signature_policy(
 }
 
 /// Output the build plan as JSON without executing a build.
-pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodError> {
+pub fn plan(
+    shell: &Shell,
+    target_override: Option<String>,
+    features: &[String],
+    no_default_features: bool,
+) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let mut config = Config::load(&cwd)?;
+    if target_override.is_some() {
+        config.target = target_override;
+    }
+    let lockfile = if config.lockfile_path.exists() {
+        Some(Lockfile::load(&config.lockfile_path)?)
+    } else {
+        None
+    };
+    // The blocks are evaluated as `cmod build` evaluates them (debug, and
+    // `--features`), over the packages it picks: the walk fetches those the
+    // target uses, as the build does, and no other.
+    let root = super::common::PackageCfg::root(
+        &config,
+        build_cfg_context(&config, features, no_default_features),
+        lockfile.as_ref(),
+        dep_checkout(&config, shell, false),
+        shell,
+    )?;
 
-    let src_dirs = config.src_dirs();
-    let exclude = config.exclude_patterns();
-    let sources = runner::discover_sources_multi(&src_dirs, &exclude)?;
+    let src_dirs = root.build.source_dirs(&config.root);
+    let sources = runner::discover_build_sources(&config.root, &root.build)?;
 
     if sources.is_empty() {
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
@@ -1901,65 +2023,45 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
         });
     }
 
-    let target = target_override
-        .or_else(|| {
-            config
-                .manifest
-                .toolchain
-                .as_ref()
-                .and_then(|tc| tc.target.clone())
-        })
-        .unwrap_or_else(default_target);
+    let target = build_triple(&config);
 
     let build_dir = config.build_dir();
     // Resolve the configured backend so plan output reflects its BMI naming
     // (and gcc/msvc fail fast, consistent with `cmod build`).
-    let (plan_backend_cfg, plan_compiler_kind, _) = setup_compiler(&config, &[]);
+    let (plan_backend_cfg, plan_compiler_kind, _) = setup_compiler(&config, &root.build, &[]);
     let plan_backend = cmod_build::compiler::make_backend(plan_compiler_kind, &plan_backend_cfg)?;
-    let build_type = config
-        .manifest
-        .build
-        .as_ref()
-        .and_then(|b| b.build_type)
-        .unwrap_or_default();
+    let build_type = root.build.build_type.unwrap_or_default();
 
     // Collect dependency build plan nodes
     let mut all_plan_nodes = Vec::new();
 
-    let lockfile = if config.lockfile_path.exists() {
-        Some(Lockfile::load(&config.lockfile_path)?)
-    } else {
-        None
-    };
-
     if let Some(ref lockfile) = lockfile {
-        let vendor_dir = config.root.join("vendor");
-        let deps_dir = config.deps_dir();
-        let ordered = super::common::topo_sort_packages(&lockfile.packages);
-
-        for pkg in &ordered {
+        let find = dep_checkout(&config, shell, false);
+        // The packages this target uses, as `cmod build` picks them.
+        for pkg in root.packages.packages(lockfile) {
             if pkg.source.as_deref() != Some("git") {
                 continue;
             }
 
-            let dep_dir = match super::common::ensure_dep_on_disk(
-                pkg,
-                &vendor_dir,
-                &deps_dir,
-                config.offline,
-                shell,
-            )? {
+            let dep_dir = match root.packages.checkout(&config, pkg, || find(pkg))? {
                 Some(d) => d,
                 None => continue,
             };
 
             let mut dep_config = Config::load(&dep_dir)?;
             dep_config.profile = config.profile;
+            let dep_cfg = super::common::dependency_cfg_context(
+                &root.cfg,
+                &root.features,
+                &config.manifest,
+                &pkg.name,
+                &dep_dir,
+                &dep_config.manifest,
+            );
+            let dep_build = super::common::package_build(&dep_config.manifest, &dep_cfg, shell)?;
 
-            let dep_src_dirs = dep_config.src_dirs();
-            let dep_exclude = dep_config.exclude_patterns();
             let dep_sources =
-                runner::discover_sources_multi(&dep_src_dirs, &dep_exclude).unwrap_or_default();
+                runner::discover_build_sources(&dep_config.root, &dep_build).unwrap_or_default();
 
             if dep_sources.is_empty() {
                 continue;
@@ -1969,12 +2071,7 @@ pub fn plan(shell: &Shell, target_override: Option<String>) -> Result<(), CmodEr
                 build_module_graph(&dep_sources, &dep_config.manifest.package.name, None)
             {
                 let dep_build_dir = dep_config.build_dir();
-                let dep_build_type = dep_config
-                    .manifest
-                    .build
-                    .as_ref()
-                    .and_then(|b| b.build_type)
-                    .unwrap_or_default();
+                let dep_build_type = dep_build.build_type.unwrap_or_default();
 
                 if let Ok(dep_plan) = cmod_build::plan::BuildPlan::from_graph(
                     &dep_graph,

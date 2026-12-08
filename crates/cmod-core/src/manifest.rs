@@ -93,7 +93,42 @@ pub struct Manifest {
 pub struct TargetSpec {
     #[serde(default)]
     pub dependencies: BTreeMap<String, Dependency>,
+
+    /// `[target.'cfg(...)'.build]`: lists appended to `[build]` when the
+    /// key matches (see [`Manifest::effective_build`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<TargetBuild>,
 }
+
+/// The keys a `[target.*.build]` block may set. Each list is appended to
+/// the `[build]` list of the same name when the block matches.
+///
+/// Any other key (`type`, `optimization`, `lto`, ...) is kept in
+/// [`TargetBuild::unknown`] so that loading can reject it and name the
+/// block (see [`Manifest::check_target_keys`]): a predicate never changes
+/// what kind of artifact a package is.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TargetBuild {
+    /// Source directories to add.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    /// Exclude patterns to add.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Include directories to add.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_dirs: Vec<String>,
+    /// Compiler flags to add.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_flags: Vec<String>,
+    /// Keys a target build block may not set. Loading fails when this is
+    /// not empty.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, toml::Value>,
+}
+
+/// The keys a `[target.*.build]` block may set.
+pub const TARGET_BUILD_KEYS: &[&str] = &["sources", "exclude", "include_dirs", "extra_flags"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Package {
@@ -223,7 +258,7 @@ pub struct Toolchain {
     pub sysroot: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Build {
     #[serde(default, rename = "type")]
     pub build_type: Option<BuildType>,
@@ -250,6 +285,50 @@ pub struct Build {
     /// Distributed build configuration.
     #[serde(default)]
     pub distributed: Option<DistributedBuildConfig>,
+    /// Source directories named only by `[target.*.build]` blocks that do
+    /// not match. [`Manifest::effective_build`] sets it; it is never read
+    /// from or written to `cmod.toml`. See [`Build::is_active_source`].
+    #[serde(skip)]
+    pub inactive_sources: Vec<String>,
+}
+
+impl Build {
+    /// The source directories under `root`: `sources`, or `src` when there
+    /// are none.
+    pub fn source_dirs(&self, root: &Path) -> Vec<PathBuf> {
+        if self.sources.is_empty() {
+            vec![root.join("src")]
+        } else {
+            self.sources.iter().map(|s| root.join(s)).collect()
+        }
+    }
+
+    /// Whether `file`, found under one of [`Build::source_dirs`], is
+    /// compiled. The deepest source directory that holds it decides: a file
+    /// under `src/windows`, which only a `cfg(windows)` block names, is not
+    /// compiled on Linux even though the default `src` holds it too. With
+    /// no non-matching block naming sources, every file is.
+    pub fn is_active_source(&self, root: &Path, file: &Path) -> bool {
+        if self.inactive_sources.is_empty() {
+            return true;
+        }
+        let deepest = |dirs: Vec<PathBuf>| {
+            dirs.into_iter()
+                .filter(|d| file.starts_with(d))
+                .map(|d| {
+                    d.components()
+                        .filter(|c| !matches!(c, std::path::Component::CurDir))
+                        .count()
+                })
+                .max()
+        };
+        let inactive = self.inactive_sources.iter().map(|d| root.join(d)).collect();
+        match (deepest(self.source_dirs(root)), deepest(inactive)) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(active), Some(inactive)) => active >= inactive,
+        }
+    }
 }
 
 /// Configuration for distributed builds in cmod.toml `[build.distributed]`.
@@ -558,13 +637,38 @@ impl Manifest {
     ///   optional dependency, which `--features` also accepts, is not enough:
     ///   such a feature is visible to `cfg` only once declared, as in
     ///   `opt = ["dep:opt"]`;
+    /// - a `build` block may only set `sources`, `exclude`, `include_dirs`
+    ///   and `extra_flags` ([`TARGET_BUILD_KEYS`]);
     /// - a block with dependencies may only use platform keys, so the set of
     ///   packages to fetch never depends on the profile, the compiler or the
-    ///   features (optional dependencies go under `[features]` and `dep:`).
+    ///   features (optional dependencies go under `[features]` and `dep:`);
+    /// - a dependency declared in more than one of `[dependencies]` and the
+    ///   `[target.*.dependencies]` blocks must name the same package each
+    ///   time: the same source, version requirement, pin, `optional` and
+    ///   `default_features` (only `features` may differ). `cmod.lock` holds
+    ///   one package per name for every target, so it could not honour a
+    ///   block that asks for another.
     pub fn check_target_keys(&self) -> Result<(), String> {
         let mut errors = Vec::new();
+        errors.extend(self.conflicting_declarations());
         for (key, spec) in &self.target {
             let at = format!("[target.'{}']", key);
+            if let Some(build) = &spec.build {
+                for name in build.unknown.keys() {
+                    errors.push(format!(
+                        "[target.'{}'.build]: `{}` cannot be set in a target build block; it \
+                         may only add to {} (set `{}` in [build])",
+                        key,
+                        name,
+                        TARGET_BUILD_KEYS
+                            .iter()
+                            .map(|k| format!("`{}`", k))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        name
+                    ));
+                }
+            }
             let expr = match TargetSelector::parse(key) {
                 Ok(TargetSelector::Cfg(expr)) => expr,
                 Ok(TargetSelector::Triple(_)) => continue,
@@ -609,6 +713,42 @@ impl Manifest {
         }
     }
 
+    /// One message per dependency declared differently in two places (see
+    /// [`Manifest::check_target_keys`]).
+    fn conflicting_declarations(&self) -> Vec<String> {
+        let mut first: BTreeMap<&str, (String, &Dependency)> = BTreeMap::new();
+        let mut errors = Vec::new();
+        let blocks = std::iter::once(("[dependencies]".to_string(), &self.dependencies)).chain(
+            self.target.iter().map(|(key, spec)| {
+                (
+                    format!("[target.'{}'.dependencies]", key),
+                    &spec.dependencies,
+                )
+            }),
+        );
+        for (at, deps) in blocks {
+            for (name, dep) in deps {
+                match first.get(name.as_str()) {
+                    None => {
+                        first.insert(name, (at.clone(), dep));
+                    }
+                    Some((first_at, first_dep)) => {
+                        if declaration_identity(first_dep) != declaration_identity(dep) {
+                            errors.push(format!(
+                                "dependency `{}` is declared differently in {} and {}: \
+                                 cmod.lock holds one `{}` for every target, so each declaration \
+                                 must name the same source, version and pin (only `features` \
+                                 may differ); declare it once, or give one of them another name",
+                                name, first_at, at, name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        errors
+    }
+
     /// Notes about `[target.*]` keys that still work but should change,
     /// such as the deprecated `target_os = "darwin"`. Keys that do not parse
     /// are skipped; loading reports them.
@@ -622,6 +762,170 @@ impl Manifest {
                     .map(move |w| format!("[target.'{}']: {}", key, w))
             })
             .collect()
+    }
+
+    /// Whether any `[target.*]` table has a `build` block.
+    pub fn has_target_build_blocks(&self) -> bool {
+        self.target.values().any(|spec| spec.build.is_some())
+    }
+
+    /// The keys of the `[target.*.build]` blocks that match `ctx`, in the
+    /// order they are applied (the order of their key strings).
+    pub fn matched_build_blocks(&self, ctx: &CfgContext) -> Result<Vec<&str>, CmodError> {
+        let mut matched = Vec::new();
+        for (key, spec) in &self.target {
+            if spec.build.is_some() && target_key_matches(key, ctx)? {
+                matched.push(key.as_str());
+            }
+        }
+        Ok(matched)
+    }
+
+    /// The `[build]` settings for a build in `ctx`: the base `[build]` table
+    /// with the `sources`, `exclude`, `include_dirs` and `extra_flags` of
+    /// every matching `[target.*.build]` block appended to it.
+    ///
+    /// Blocks are applied in the order of their key strings, so the result
+    /// does not depend on how the file is laid out. When `[build]` names no
+    /// `sources` (meaning `src`) and a matching block adds some, `src` is
+    /// kept first. The source directories of blocks that do not match are
+    /// recorded in [`Build::inactive_sources`].
+    ///
+    /// `manifest.build` itself is never changed: every reader of those four
+    /// lists goes through this. It fails when a key cannot be evaluated in
+    /// `ctx`, such as `profile` in a context without one.
+    pub fn effective_build(&self, ctx: &CfgContext) -> Result<Build, CmodError> {
+        let mut build = self.build.clone().unwrap_or_default();
+        let mut inactive = Vec::new();
+        for (key, spec) in &self.target {
+            let Some(block) = &spec.build else {
+                continue;
+            };
+            if !target_key_matches(key, ctx)? {
+                inactive.extend(block.sources.iter().cloned());
+                continue;
+            }
+            if build.sources.is_empty() && !block.sources.is_empty() {
+                build.sources.push("src".to_string());
+            }
+            build.sources.extend(block.sources.iter().cloned());
+            build.exclude.extend(block.exclude.iter().cloned());
+            build
+                .include_dirs
+                .extend(block.include_dirs.iter().cloned());
+            build.extra_flags.extend(block.extra_flags.iter().cloned());
+        }
+        inactive.retain(|dir| !build.sources.contains(dir));
+        build.inactive_sources = inactive;
+        Ok(build)
+    }
+
+    /// The `[build]` settings outside a build (`cmod status`, `cmod graph`,
+    /// the LSP): [`Manifest::effective_build`] in
+    /// [`Manifest::default_cfg_context`].
+    pub fn default_build(&self) -> Result<Build, CmodError> {
+        self.effective_build(&self.default_cfg_context())
+    }
+
+    /// The `[build]` settings of every context at once, for commands that
+    /// must see every platform's files (`cmod tidy`, `fmt`, `lint`,
+    /// `check`): the base `[build]` with the `sources`, `include_dirs` and
+    /// `extra_flags` of every `[target.*.build]` block appended, matching or
+    /// not, in key order. When `[build]` names no `sources` and a block
+    /// adds some, `src` is kept first, as [`Manifest::effective_build`]
+    /// does. Only the base `exclude` is kept: a block's excludes apply to
+    /// the files of that block's own directories (see
+    /// [`Manifest::target_source_scans`]).
+    pub fn all_contexts_build(&self) -> Build {
+        let mut build = self.build.clone().unwrap_or_default();
+        for block in self.target.values().filter_map(|spec| spec.build.as_ref()) {
+            if build.sources.is_empty() && !block.sources.is_empty() {
+                build.sources.push("src".to_string());
+            }
+            for dir in &block.sources {
+                if !build.sources.contains(dir) {
+                    build.sources.push(dir.clone());
+                }
+            }
+            build
+                .include_dirs
+                .extend(block.include_dirs.iter().cloned());
+            build.extra_flags.extend(block.extra_flags.iter().cloned());
+        }
+        build.inactive_sources = Vec::new();
+        build
+    }
+
+    /// The source directories that only `[target.*.build]` blocks name
+    /// (not the base `[build] sources`, nor `src` when that is the
+    /// default), each with the exclude patterns its files are scanned with
+    /// when every context is read at once: the base `exclude` and those of
+    /// the blocks naming that directory, block by block. A directory named
+    /// by two blocks appears once per block.
+    pub fn target_source_scans(&self) -> Vec<(String, Vec<String>)> {
+        let base = self.build.clone().unwrap_or_default();
+        let base_dirs: Vec<String> = if base.sources.is_empty() {
+            vec!["src".to_string()]
+        } else {
+            base.sources.clone()
+        };
+        let mut scans = Vec::new();
+        for block in self.target.values().filter_map(|spec| spec.build.as_ref()) {
+            for dir in &block.sources {
+                if base_dirs.contains(dir) {
+                    continue;
+                }
+                let exclude = base.exclude.iter().chain(&block.exclude).cloned().collect();
+                scans.push((dir.clone(), exclude));
+            }
+        }
+        scans
+    }
+
+    /// The context for reading this manifest outside a build: the host
+    /// triple, the debug profile, the configured compiler (clang when none
+    /// is) and the default features.
+    pub fn default_cfg_context(&self) -> CfgContext {
+        let compiler = self
+            .toolchain
+            .as_ref()
+            .and_then(|tc| tc.compiler.clone())
+            .unwrap_or(Compiler::Clang);
+        CfgContext::new(
+            &crate::types::ToolchainSpec::host_target(),
+            crate::types::Profile::Debug,
+            compiler,
+            self.activated_features(&[], true),
+        )
+    }
+
+    /// The features active when `requested` are enabled, plus `default`
+    /// when `default_features` is set: every feature they enable through
+    /// `[features]`, transitively. `dep:` and `dep/feature` entries enable
+    /// dependencies and their features, not features of this package, and
+    /// are left out.
+    pub fn activated_features(
+        &self,
+        requested: &[String],
+        default_features: bool,
+    ) -> std::collections::BTreeSet<String> {
+        let mut todo: Vec<String> = requested.to_vec();
+        if default_features && self.features.contains_key("default") {
+            todo.push("default".to_string());
+        }
+        let mut active = std::collections::BTreeSet::new();
+        while let Some(feature) = todo.pop() {
+            if feature.starts_with("dep:") || feature.contains('/') {
+                continue;
+            }
+            if let Some(enables) = self.features.get(&feature) {
+                if !active.contains(&feature) {
+                    todo.extend(enables.iter().cloned());
+                }
+            }
+            active.insert(feature);
+        }
+        active
     }
 
     /// Serialize manifest back to TOML.
@@ -742,40 +1046,59 @@ impl Manifest {
         Ok(())
     }
 
-    /// Get the effective set of dependencies for a given target triple.
+    /// Every dependency the manifest can name: `[dependencies]` and every
+    /// `[target.*.dependencies]` block, whatever they match.
     ///
-    /// Merges the base `[dependencies]` with any matching `[target.'cfg(...)'.dependencies]`.
-    ///
-    /// Optimized to avoid unnecessary cloning when there are no target-specific deps.
-    pub fn effective_dependencies(&self, target_triple: &str) -> BTreeMap<String, Dependency> {
-        // Fast path: if no target-specific deps, return a reference-based view
-        // or clone only once at the end
-        if self.target.is_empty() {
-            return self.dependencies.clone();
-        }
-
-        // Check if any target configs match before cloning
-        let matching_targets: Vec<_> = self
-            .target
-            .iter()
-            .filter(|(cfg_expr, _)| eval_cfg(cfg_expr, target_triple))
-            .collect();
-
-        if matching_targets.is_empty() {
-            // No matching targets, just return base deps
-            return self.dependencies.clone();
-        }
-
-        // Only clone if we actually need to merge
+    /// This is what the resolver locks (Cargo's rule), so `cmod.lock` does
+    /// not depend on `--target` or the host. A name declared more than once
+    /// names the same package each time (loading rejects anything else, see
+    /// [`Manifest::check_target_keys`]); its declarations' features add up.
+    pub fn all_dependencies(&self) -> BTreeMap<String, Dependency> {
         let mut deps = self.dependencies.clone();
-
-        for (_, spec) in matching_targets {
+        for spec in self.target.values() {
             for (name, dep) in &spec.dependencies {
-                deps.entry(name.clone()).or_insert_with(|| dep.clone());
+                merge_declaration(&mut deps, name, dep);
             }
         }
-
         deps
+    }
+
+    /// The dependencies a build in `ctx` uses: `[dependencies]` and the
+    /// `[target.*.dependencies]` blocks whose key matches `ctx`.
+    ///
+    /// Dependency blocks may only use platform keys (see
+    /// [`Manifest::check_target_keys`]), so [`CfgContext::platform`] of the
+    /// build's triple is enough. A key that cannot be evaluated does not
+    /// match. As in [`Manifest::all_dependencies`], the features of a name's
+    /// matching declarations add up.
+    pub fn dependencies_for(&self, ctx: &CfgContext) -> BTreeMap<String, Dependency> {
+        let mut deps = self.dependencies.clone();
+        for (key, spec) in &self.target {
+            if spec.dependencies.is_empty() {
+                continue;
+            }
+            let matches = TargetSelector::parse(key)
+                .and_then(|sel| sel.eval(ctx))
+                .unwrap_or(false);
+            if !matches {
+                continue;
+            }
+            for (name, dep) in &spec.dependencies {
+                merge_declaration(&mut deps, name, dep);
+            }
+        }
+        deps
+    }
+
+    /// Whether any `[target.*]` block declares dependencies.
+    pub fn has_target_dependencies(&self) -> bool {
+        self.target.values().any(|s| !s.dependencies.is_empty())
+    }
+
+    /// The dependencies a build for `target_triple` uses: shorthand for
+    /// [`Manifest::dependencies_for`] in [`CfgContext::platform`].
+    pub fn effective_dependencies(&self, target_triple: &str) -> BTreeMap<String, Dependency> {
+        self.dependencies_for(&CfgContext::platform(target_triple))
     }
 
     /// Resolve a dependency key to a Git URL.
@@ -804,6 +1127,97 @@ impl Manifest {
             }
         }
     }
+}
+
+/// What makes two declarations of a dependency name the same package, the
+/// same way: everything but `features`. `"^1"` and `{ version = "^1" }` are
+/// the same.
+#[derive(PartialEq)]
+struct DeclarationIdentity<'a> {
+    version: Option<&'a str>,
+    git: Option<&'a str>,
+    path: Option<&'a Path>,
+    branch: Option<&'a str>,
+    tag: Option<&'a str>,
+    rev: Option<&'a str>,
+    optional: bool,
+    default_features: bool,
+    workspace: bool,
+}
+
+fn declaration_identity(dep: &Dependency) -> DeclarationIdentity<'_> {
+    match dep {
+        Dependency::Simple(v) => DeclarationIdentity {
+            version: Some(v),
+            git: None,
+            path: None,
+            branch: None,
+            tag: None,
+            rev: None,
+            optional: false,
+            default_features: true,
+            workspace: false,
+        },
+        Dependency::Detailed(d) => DeclarationIdentity {
+            version: d.version.as_deref(),
+            git: d.git.as_deref(),
+            path: d.path.as_deref(),
+            branch: d.branch.as_deref(),
+            tag: d.tag.as_deref(),
+            rev: d.rev.as_deref(),
+            optional: d.optional,
+            default_features: d.default_features,
+            workspace: d.workspace,
+        },
+    }
+}
+
+/// Add `dep`, a declaration of `name`, to `deps`. A name already there is the
+/// same package ([`Manifest::check_target_keys`]), so only `dep`'s features
+/// are added to it.
+fn merge_declaration(deps: &mut BTreeMap<String, Dependency>, name: &str, dep: &Dependency) {
+    let Some(existing) = deps.get_mut(name) else {
+        deps.insert(name.to_string(), dep.clone());
+        return;
+    };
+    let Dependency::Detailed(extra) = dep else {
+        return;
+    };
+    if extra.features.is_empty() {
+        return;
+    }
+    if let Dependency::Simple(version) = existing {
+        *existing = Dependency::Detailed(DetailedDependency {
+            version: Some(version.clone()),
+            git: None,
+            branch: None,
+            rev: None,
+            tag: None,
+            path: None,
+            features: Vec::new(),
+            optional: false,
+            default_features: true,
+            workspace: false,
+        });
+    }
+    if let Dependency::Detailed(d) = existing {
+        for f in &extra.features {
+            if !d.features.contains(f) {
+                d.features.push(f.clone());
+            }
+        }
+    }
+}
+
+/// Whether the `[target.*]` key `key` matches `ctx`. A key that does not
+/// parse (which loading already rejects) or that `ctx` cannot decide is an
+/// error naming the block.
+fn target_key_matches(key: &str, ctx: &CfgContext) -> Result<bool, CmodError> {
+    TargetSelector::parse(key)
+        .and_then(|sel| sel.eval(ctx))
+        .map_err(|e| CmodError::InvalidManifest {
+            reason: format!("[target.'{}']: {}", key, e),
+        })
 }
 
 /// Evaluate a `[target.*]` key against a target triple alone.
@@ -862,11 +1276,7 @@ pub fn default_manifest(name: &str) -> Manifest {
             lto: Some(false),
             parallel: Some(true),
             incremental: Some(true),
-            include_dirs: Vec::new(),
-            extra_flags: Vec::new(),
-            sources: Vec::new(),
-            exclude: Vec::new(),
-            distributed: None,
+            ..Build::default()
         }),
         test: None,
         format: None,
@@ -2142,6 +2552,100 @@ dep = "^1.0""#,
     }
 
     #[test]
+    fn test_all_dependencies_is_every_targets() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[dependencies]
+base = "^1.0"
+
+[target.'cfg(unix)'.dependencies]
+base = { version = "^1.0", features = ["posix"] }
+unixy = "^1.0"
+
+[target.'cfg(windows)'.dependencies]
+base = { version = "^1.0", features = ["win32"] }
+win = "^1.0"
+
+[target.'cfg(windows)'.build]"#,
+        ))
+        .unwrap();
+        assert!(manifest.has_target_dependencies());
+        let features = |dep: &Dependency| match dep {
+            Dependency::Detailed(d) => d.features.clone(),
+            Dependency::Simple(_) => vec![],
+        };
+        let all = manifest.all_dependencies();
+        assert_eq!(
+            all.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["base", "unixy", "win"]
+        );
+        // One package, with every declaration's features.
+        assert_eq!(all["base"].version_req(), Some("^1.0"));
+        assert_eq!(features(&all["base"]), ["posix", "win32"]);
+
+        let linux = manifest.dependencies_for(&CfgContext::platform("x86_64-unknown-linux-gnu"));
+        assert_eq!(
+            linux.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["base", "unixy"]
+        );
+        assert_eq!(features(&linux["base"]), ["posix"]);
+        let windows = manifest.dependencies_for(&CfgContext::platform("x86_64-pc-windows-msvc"));
+        assert_eq!(
+            windows.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["base", "win"]
+        );
+        assert_eq!(features(&windows["base"]), ["win32"]);
+
+        let plain = Manifest::from_str(&manifest_with(
+            "[dependencies]\nbase = \"^1.0\"\n\n[target.'cfg(unix)']",
+        ))
+        .unwrap();
+        assert!(!plain.has_target_dependencies());
+        assert_eq!(plain.all_dependencies(), plain.dependencies);
+    }
+
+    /// `cmod.lock` holds one package per name for every target, so a name
+    /// declared in two places must name the same package both times.
+    #[test]
+    fn test_dependency_declared_differently_is_rejected() {
+        for (table, other) in [
+            // Another version in a target block than in [dependencies].
+            ("[dependencies]", "\"^2.0\""),
+            // Another pin in each of two target blocks.
+            (
+                "[target.'cfg(windows)'.dependencies]",
+                "{ git = \"https://github.com/acme/lib\", tag = \"v2.0.0\" }",
+            ),
+            // Another source.
+            ("[dependencies]", "{ path = \"../lib\" }"),
+        ] {
+            let first = if table == "[dependencies]" {
+                "\"^1.0\""
+            } else {
+                "{ git = \"https://github.com/acme/lib\", tag = \"v1.0.0\" }"
+            };
+            let text = manifest_with(&format!(
+                "{table}\nlib = {first}\n\n[target.'cfg(unix)'.dependencies]\nlib = {other}\n"
+            ));
+            let err = Manifest::from_str(&text).unwrap_err().to_string();
+            assert!(
+                err.contains("dependency `lib` is declared differently in")
+                    && err.contains(table)
+                    && err.contains("[target.'cfg(unix)'.dependencies]"),
+                "{}",
+                err
+            );
+        }
+
+        // The same package, written either way, with other features: fine.
+        Manifest::from_str(&manifest_with(
+            "[dependencies]\nlib = \"^1.0\"\n\n\
+             [target.'cfg(unix)'.dependencies]\nlib = { version = \"^1.0\", features = [\"x\"] }\n\n\
+             [target.'cfg(windows)'.dependencies]\nlib = \"^1.0\"\n",
+        ))
+        .unwrap();
+    }
+
+    #[test]
     fn test_load_names_the_manifest_file() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("cmod.toml");
@@ -2254,5 +2758,239 @@ version = "0.1.0"
         let manifest = default_manifest("hello");
         assert!(manifest.format.is_none());
         assert!(manifest.lint.is_none());
+    }
+
+    // --- [target.*.build] (ADR 0003 section 2) ---
+
+    fn ctx(triple: &str, profile: crate::types::Profile, features: &[&str]) -> CfgContext {
+        CfgContext::new(
+            triple,
+            profile,
+            Compiler::Clang,
+            features.iter().map(|f| f.to_string()),
+        )
+    }
+
+    const LINUX: &str = "x86_64-unknown-linux-gnu";
+    const MAC: &str = "arm64-apple-darwin";
+    const WINDOWS: &str = "x86_64-pc-windows-msvc";
+    use crate::types::Profile::{Debug, Release};
+
+    #[test]
+    fn test_effective_build_appends_matching_blocks() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[build]
+type = "static-lib"
+include_dirs = ["include"]
+extra_flags = ["-Wall"]
+
+[target.'cfg(unix)'.build]
+sources = ["src/unix"]
+extra_flags = ["-pthread"]
+
+[target.'cfg(windows)'.build]
+sources = ["src/windows"]
+exclude = ["*_posix.cpp"]
+
+[target.'cfg(profile = "debug")'.build]
+extra_flags = ["-DMODE=1"]
+include_dirs = ["debug/include"]"#,
+        ))
+        .unwrap();
+
+        let linux = manifest.effective_build(&ctx(LINUX, Debug, &[])).unwrap();
+        // The base `src` is kept ahead of the added directory.
+        assert_eq!(linux.sources, vec!["src", "src/unix"]);
+        assert!(linux.exclude.is_empty());
+        assert_eq!(linux.include_dirs, vec!["include", "debug/include"]);
+        // `cfg(profile = ...)` sorts before `cfg(unix)`.
+        assert_eq!(linux.extra_flags, vec!["-Wall", "-DMODE=1", "-pthread"]);
+        assert_eq!(linux.inactive_sources, vec!["src/windows"]);
+        assert_eq!(linux.build_type, Some(BuildType::StaticLib));
+
+        let win = manifest
+            .effective_build(&ctx(WINDOWS, Release, &[]))
+            .unwrap();
+        assert_eq!(win.sources, vec!["src", "src/windows"]);
+        assert_eq!(win.exclude, vec!["*_posix.cpp"]);
+        assert_eq!(win.include_dirs, vec!["include"]);
+        assert_eq!(win.extra_flags, vec!["-Wall"]);
+        assert_eq!(win.inactive_sources, vec!["src/unix"]);
+
+        // The manifest itself is untouched.
+        let base = manifest.build.as_ref().unwrap();
+        assert!(base.sources.is_empty());
+        assert_eq!(base.extra_flags, vec!["-Wall"]);
+        assert_eq!(
+            manifest
+                .matched_build_blocks(&ctx(LINUX, Debug, &[]))
+                .unwrap(),
+            vec!["cfg(profile = \"debug\")", "cfg(unix)"]
+        );
+    }
+
+    #[test]
+    fn test_effective_build_order_is_key_order_not_file_order() {
+        // Written z, then a: applied a, then z.
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(target_os = "macos")'.build]
+extra_flags = ["-DZ"]
+
+[target.'cfg(any(unix, windows))'.build]
+extra_flags = ["-DA"]"#,
+        ))
+        .unwrap();
+        let build = manifest.effective_build(&ctx(MAC, Debug, &[])).unwrap();
+        assert_eq!(build.extra_flags, vec!["-DA", "-DZ"]);
+    }
+
+    #[test]
+    fn test_effective_build_without_base_build() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(feature = "simd")'.build]
+extra_flags = ["-DSIMD"]
+sources = ["simd"]"#,
+        ))
+        .unwrap();
+        assert!(manifest.build.is_none());
+        let off = manifest.effective_build(&ctx(LINUX, Debug, &[])).unwrap();
+        assert!(off.extra_flags.is_empty());
+        assert!(off.sources.is_empty());
+        assert_eq!(off.inactive_sources, vec!["simd"]);
+        let on = manifest
+            .effective_build(&ctx(LINUX, Debug, &["simd"]))
+            .unwrap();
+        assert_eq!(on.extra_flags, vec!["-DSIMD"]);
+        assert_eq!(on.sources, vec!["src", "simd"]);
+        assert!(on.inactive_sources.is_empty());
+    }
+
+    #[test]
+    fn test_effective_build_keeps_explicit_base_sources() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[build]
+sources = ["lib"]
+
+[target.'cfg(unix)'.build]
+sources = ["lib/posix"]"#,
+        ))
+        .unwrap();
+        let build = manifest.effective_build(&ctx(LINUX, Debug, &[])).unwrap();
+        assert_eq!(build.sources, vec!["lib", "lib/posix"]);
+    }
+
+    #[test]
+    fn test_effective_build_needs_config_keys_in_context() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(profile = "release")'.build]
+extra_flags = ["-DNDEBUG"]"#,
+        ))
+        .unwrap();
+        let err = manifest
+            .effective_build(&CfgContext::platform(LINUX))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cfg(profile = \"release\")"), "{}", err);
+        assert!(err.contains("profile"), "{}", err);
+    }
+
+    #[test]
+    fn test_inactive_sources_hide_nested_directories() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(windows)'.build]
+sources = ["src/windows"]
+
+[target.'cfg(unix)'.build]
+sources = ["src/unix"]"#,
+        ))
+        .unwrap();
+        let root = Path::new("/pkg");
+        let linux = manifest.effective_build(&ctx(LINUX, Debug, &[])).unwrap();
+        assert!(linux.is_active_source(root, Path::new("/pkg/src/main.cpp")));
+        assert!(linux.is_active_source(root, Path::new("/pkg/src/unix/io.cpp")));
+        assert!(!linux.is_active_source(root, Path::new("/pkg/src/windows/io.cpp")));
+        assert!(!linux.is_active_source(root, Path::new("/pkg/src/windows/sub/x.cpp")));
+        let win = manifest.effective_build(&ctx(WINDOWS, Debug, &[])).unwrap();
+        assert!(win.is_active_source(root, Path::new("/pkg/src/windows/io.cpp")));
+        assert!(!win.is_active_source(root, Path::new("/pkg/src/unix/io.cpp")));
+    }
+
+    #[test]
+    fn test_target_build_rejects_other_keys() {
+        for key in [
+            "type = \"shared-lib\"",
+            "optimization = \"speed\"",
+            "lto = true",
+        ] {
+            let msg = load_err(&manifest_with(&format!(
+                "[target.'cfg(unix)'.build]\n{}\nextra_flags = [\"-x\"]",
+                key
+            )));
+            let name = key.split(' ').next().unwrap();
+            assert!(msg.contains("[target.'cfg(unix)'.build]"), "{}", msg);
+            assert!(msg.contains(&format!("`{}`", name)), "{}", msg);
+            assert!(msg.contains("extra_flags"), "{}", msg);
+        }
+    }
+
+    #[test]
+    fn test_target_build_with_config_keys_and_no_dependencies_loads() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(all(compiler = "clang", feature = "simd", profile = "release"))'.build]
+extra_flags = ["-O3"]"#,
+        ))
+        .unwrap();
+        assert!(manifest.has_target_build_blocks());
+        let build = manifest
+            .effective_build(&ctx(LINUX, Release, &["simd"]))
+            .unwrap();
+        assert_eq!(build.extra_flags, vec!["-O3"]);
+    }
+
+    #[test]
+    fn test_target_build_round_trips() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[target.'cfg(unix)'.build]
+extra_flags = ["-pthread"]"#,
+        ))
+        .unwrap();
+        let again = Manifest::from_str(&manifest.to_toml_string().unwrap()).unwrap();
+        assert_eq!(
+            again.target["cfg(unix)"]
+                .build
+                .as_ref()
+                .unwrap()
+                .extra_flags,
+            vec!["-pthread"]
+        );
+    }
+
+    #[test]
+    fn test_activated_features_follow_feature_entries() {
+        let manifest = Manifest::from_str(
+            r#"
+[package]
+name = "f"
+version = "0.1.0"
+
+[features]
+default = ["std"]
+std = ["alloc"]
+alloc = []
+fast = ["simd", "dep:opt", "other/feat"]
+simd = []
+"#,
+        )
+        .unwrap();
+        let names = |set: std::collections::BTreeSet<String>| set.into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            names(manifest.activated_features(&[], true)),
+            vec!["alloc", "default", "std"]
+        );
+        assert!(manifest.activated_features(&[], false).is_empty());
+        assert_eq!(
+            names(manifest.activated_features(&["fast".to_string()], false)),
+            vec!["fast", "simd"]
+        );
     }
 }

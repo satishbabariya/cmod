@@ -166,6 +166,10 @@ include_dirs = ["include/", "third_party/"]  # Additional include directories
 extra_flags = ["-Wall", "-Wextra"]           # Extra compiler flags
 ```
 
+`sources`, `exclude`, `include_dirs` and `extra_flags` can also depend on
+the platform, the profile, the compiler or a feature: see
+[Conditional build settings](#conditional-build-settings).
+
 ### `[build.distributed]`
 
 Distributed build configuration.
@@ -422,3 +426,73 @@ You can also use a literal target triple as the key:
 [target.'x86_64-unknown-linux-gnu'.dependencies]
 linux-x64-specific = "^1.0"
 ```
+
+## Conditional build settings
+
+A `[target.*]` table can also have a `build` block. When its key matches,
+its lists are appended to `[build]`:
+
+```toml
+[build]
+type = "static-lib"
+include_dirs = ["include"]
+
+[target.'cfg(unix)'.build]
+sources = ["src/unix"]
+extra_flags = ["-pthread"]
+
+[target.'cfg(windows)'.build]
+sources = ["src/windows"]
+exclude = ["*_posix.cpp"]
+
+[target.'cfg(profile = "debug")'.build]
+extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
+```
+
+- A block may set only `sources`, `exclude`, `include_dirs` and
+  `extra_flags`. `type`, `optimization`, `lto` and the other `[build]` keys
+  are an error in a block, so a condition never changes what kind of
+  artifact the package is.
+- Besides the platform keys above, a build block can test `profile`
+  (`"debug"`, `"release"`), `compiler` (`"clang"`, `"gcc"`, `"msvc"`) and
+  `feature` (a feature declared in `[features]`).
+- Matching blocks apply in the order of their keys as strings, whatever
+  their order in the file.
+- Without `[build] sources`, `src` stays a source directory when a block
+  adds more. A directory only a non-matching block names is left out even
+  inside `src`: above, `src/windows/` is not compiled on Linux.
+- A dependency's blocks are evaluated with your build's target, profile and
+  compiler, and with the dependency's own features: those your declaration
+  of it lists, those your active features turn on with `dep/feature`
+  entries, and its defaults unless `default_features = false`, and so on
+  down the graph. They are worked out for each build, over the packages
+  its target uses (a package only another target needs is never fetched
+  for them), not read from `cmod.lock`. Your `--features` themselves never reach it. Its matching
+  `include_dirs` reach your package too. A workspace member built for
+  another member gets its defaults plus what the members depending on it
+  ask for.
+- `cmod fmt`, `cmod lint`, `cmod check` and `cmod tidy` read every
+  platform's files: `[build] sources` and every block's `sources`, whatever
+  the keys match, so `cmod tidy --apply` never removes a dependency that
+  only another platform's files use. A file in a block's own directory is
+  skipped only when that block's `exclude` (or the base one) matches it.
+  `cmod check` still validates the module graph of the host's build, and
+  warns when one of its files imports a module that only another
+  platform's files define.
+- Other commands outside a build (`cmod status`, `cmod graph`, the LSP)
+  read the blocks as a debug build for the host with the default features
+  would.
+
+`cmod build --verbose` lists the blocks that matched for your package and
+each dependency:
+
+```text
+     Matched [target.'cfg(profile = "debug")'.build] for mylib
+     Matched [target.'cfg(unix)'.build] for mylib
+```
+
+`cmod emit-cmake` writes the settings for a debug build for your
+`[toolchain] target` (else the host) and
+warns that the blocks are not translated into CMake conditions. See the
+[schema reference](../rfc/rfc_unified_cmod_schema.md#target-build-blocks-targetbuild)
+for the full rules.

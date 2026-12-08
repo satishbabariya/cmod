@@ -1005,6 +1005,307 @@ fn test_resolve_with_target_flag() {
     );
 }
 
+/// `cmod.lock` covers every `[target.*.dependencies]` block, whatever
+/// `--target` says, and one made for any target passes `--locked` for
+/// another (ADR 0003, acceptance 4).
+#[test]
+fn test_resolve_locks_every_target_whatever_target_says() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(
+        tmp.path(),
+        &["init", "--name", "locktargets", "--vcs", "none"],
+    );
+    for (dir, inner) in [
+        (
+            "libs/unixdep",
+            "[target.'cfg(windows)'.dependencies]\nnested = { path = \"../nested\" }\n",
+        ),
+        ("libs/windep", ""),
+        ("libs/nested", ""),
+    ] {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        fs::write(
+            path.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{inner}"),
+        )
+        .unwrap();
+    }
+    append_target(
+        tmp.path(),
+        "[target.'cfg(unix)'.dependencies]\nunixdep = { path = \"libs/unixdep\" }\n\n\
+         [target.'cfg(windows)'.dependencies]\nwindep = { path = \"libs/windep\" }",
+    );
+
+    let lock_path = tmp.path().join("cmod.lock");
+    let mut locks = Vec::new();
+    for args in [
+        &["resolve"][..],
+        &["resolve", "--target", "x86_64-pc-windows-msvc"],
+        &["resolve", "--target", "aarch64-apple-darwin"],
+        &["resolve", "--target", "x86_64-unknown-linux-gnu"],
+    ] {
+        let _ = fs::remove_file(&lock_path);
+        let output = run_cmod(tmp.path(), args);
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        locks.push(fs::read_to_string(&lock_path).unwrap());
+    }
+    for name in ["unixdep", "windep", "nested"] {
+        assert!(
+            locks[0].contains(&format!("name = \"{name}\"")),
+            "{name} not locked:\n{}",
+            locks[0]
+        );
+    }
+    for lock in &locks[1..] {
+        assert_eq!(lock, &locks[0], "the lock depends on --target");
+    }
+
+    let output = run_cmod(
+        tmp.path(),
+        &["--locked", "resolve", "--target", "x86_64-pc-windows-msvc"],
+    );
+    assert!(
+        output.status.success(),
+        "--locked on another target: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), locks[0]);
+}
+
+/// A path dependency picks its own target dependencies with the root
+/// build's triple, also when that comes from the root's `[toolchain]
+/// target` rather than `--target`. No CI host is FreeBSD, so a dependency
+/// that used its own triple (the host's) would pick `c`.
+#[test]
+fn test_path_dependency_uses_the_roots_toolchain_target() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let package = |dir: &str, kind: &str, extra: &str| {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(path.join("src")).unwrap();
+        let module = if kind == "binary" {
+            fs::write(path.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+            String::new()
+        } else {
+            fs::write(
+                path.join("src/lib.cppm"),
+                format!("export module local.{dir};\n"),
+            )
+            .unwrap();
+            format!("[module]\nname = \"local.{dir}\"\nroot = \"src/lib.cppm\"\n\n")
+        };
+        fs::write(
+            path.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\n{module}\
+                 [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n{extra}\n\
+                 [build]\ntype = \"{kind}\"\n"
+            ),
+        )
+        .unwrap();
+    };
+    package(
+        "root",
+        "binary",
+        "target = \"x86_64-unknown-freebsd\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    package(
+        "a",
+        "static-lib",
+        "\n[target.'cfg(target_os = \"freebsd\")'.dependencies]\nb = { path = \"../b\" }\n\n\
+         [target.'cfg(not(target_os = \"freebsd\"))'.dependencies]\nc = { path = \"../c\" }\n",
+    );
+    package("b", "static-lib", "");
+    package("c", "static-lib", "");
+
+    let root = tmp.path().join("root");
+    let output = run_cmod_with_llvm(&root, &["--verbose", "build", "--dry-run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("path dependency: a ("),
+        "a was not built:\n{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("path dependency: b ("),
+        "a did not pick the root's FreeBSD block:\n{}",
+        stderr
+    );
+    assert!(
+        !stderr.contains("path dependency: c ("),
+        "a picked its block with the host's triple:\n{}",
+        stderr
+    );
+}
+
+/// A locked git package that only another target needs is never fetched:
+/// its repository does not exist, so fetching it would fail.
+#[test]
+fn test_plan_does_not_fetch_other_targets_packages() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(
+        tmp.path(),
+        &["init", "--name", "otherplan", "--vcs", "none"],
+    );
+    append_target(
+        tmp.path(),
+        "[target.'cfg(not(any(unix, windows)))'.dependencies]\n\"github.com/acme/never\" = \"^1\"",
+    );
+    fs::write(
+        tmp.path().join("cmod.lock"),
+        "version = 1\n\n[[package]]\nname = \"github.com/acme/never\"\nversion = \"1.0.0\"\n\
+         source = \"git\"\nrepo = \"file:///nonexistent/cmod-test/never\"\n\
+         commit = \"0123456789abcdef0123456789abcdef01234567\"\n",
+    )
+    .unwrap();
+
+    let output = run_cmod(tmp.path(), &["plan"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+    assert!(!tmp.path().join("build/deps").exists());
+}
+
+/// A full `cmod build`, with `--features` that reach toward a package
+/// only another target needs, never fetches it: the build's one walk picks
+/// the packages, and the feature plan is worked out over those alone. A
+/// dry run never fetches either, and a second, no-op `--offline` build
+/// succeeds without the network.
+#[test]
+fn test_build_with_features_does_not_fetch_other_targets_packages() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let output = run_cmod(
+        tmp.path(),
+        &["init", "--name", "otherbuild", "--vcs", "none"],
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let manifest_path = tmp.path().join("cmod.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replace(
+        "[features]\n",
+        "[features]\nturbo = [\"github.com/acme/never/fast\"]\n",
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    append_target(
+        tmp.path(),
+        "[target.'cfg(all(unix, windows))'.dependencies]\n\
+         \"github.com/acme/never\" = { version = \"^1\", features = [\"posix\"] }",
+    );
+    fs::write(
+        tmp.path().join("cmod.lock"),
+        "version = 1\n\n[[package]]\nname = \"github.com/acme/never\"\nversion = \"1.0.0\"\n\
+         source = \"git\"\nrepo = \"file:///nonexistent/cmod-test/never\"\n\
+         commit = \"0123456789abcdef0123456789abcdef01234567\"\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--features", "turbo", "build", "--dry-run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+    assert!(!tmp.path().join("build/deps").exists());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--features", "turbo", "build"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+    assert!(stderr.contains("Finished"), "{}", stderr);
+    assert!(!tmp.path().join("build/deps").exists());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--offline", "--features", "turbo", "build"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+}
+
+/// `cmod run` builds with the global `--offline`, as `cmod build` does: a
+/// locked git package the build uses and that is not on disk is an error,
+/// not a fetch.
+#[test]
+fn test_run_offline_does_not_fetch() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let output = run_cmod(tmp.path(), &["init", "--name", "offrun", "--vcs", "none"]);
+    assert!(output.status.success(), "{:?}", output);
+    let manifest_path = tmp.path().join("cmod.toml");
+    let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+    manifest = manifest.replace(
+        "[dependencies]\n",
+        "[dependencies]\n\"github.com/acme/dep\" = \"^1\"\n",
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    fs::write(
+        tmp.path().join("cmod.lock"),
+        "version = 1\n\n[[package]]\nname = \"github.com/acme/dep\"\nversion = \"1.0.0\"\n\
+         source = \"git\"\nrepo = \"file:///nonexistent/cmod-test/dep\"\n\
+         commit = \"0123456789abcdef0123456789abcdef01234567\"\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--offline", "run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", stderr);
+    assert!(stderr.contains("--offline does not fetch"), "{}", stderr);
+    assert!(!stderr.contains("Fetching"), "{}", stderr);
+}
+
+/// `cmod.lock` holds one package per name, so a dependency's manifest that
+/// declares a name differently in two target blocks is rejected, rather
+/// than locking one of them for both targets.
+#[test]
+fn test_resolve_rejects_a_name_declared_differently_per_target() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "twice", "--vcs", "none"]);
+    for dir in ["libs/inner", "libs/v1", "libs/v2"] {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        let extra = if name == "inner" {
+            "[target.'cfg(unix)'.dependencies]\nlib = { path = \"../v1\" }\n\n\
+             [target.'cfg(windows)'.dependencies]\nlib = { path = \"../v2\" }\n"
+        } else {
+            ""
+        };
+        fs::write(
+            path.join("cmod.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{extra}"),
+        )
+        .unwrap();
+    }
+    append_target(
+        tmp.path(),
+        "[target.'cfg(any(unix, windows))'.dependencies]\ninner = { path = \"libs/inner\" }",
+    );
+
+    let output = run_cmod(tmp.path(), &["resolve"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", stderr);
+    assert!(
+        stderr.contains("dependency `lib` is declared differently in")
+            && stderr.contains("[target.'cfg(unix)'.dependencies]")
+            && stderr.contains("[target.'cfg(windows)'.dependencies]"),
+        "{}",
+        stderr
+    );
+    assert!(!tmp.path().join("cmod.lock").exists());
+}
+
 /// Append a `[target.*]` table to the manifest `cmod init` wrote.
 fn append_target(dir: &Path, table: &str) {
     let path = dir.join("cmod.toml");
@@ -1048,6 +1349,547 @@ fn test_target_os_darwin_warns() {
         stderr
     );
     assert!(stderr.contains("use `target_os = \"macos\"`"), "{}", stderr);
+}
+
+// --- [target.'cfg(...)'.build] blocks (ADR 0003 section 2) ---
+
+/// A binary package whose `main` prints `MODE` and `platform()`. `MODE`
+/// defaults to 0; a `cfg(profile = "debug")` block sets it to 1. The unix
+/// block adds `extra/` (which defines `platform()` as 1) and excludes
+/// `skip_*.cpp` there; the windows block adds the nested `src/windows/`
+/// (which defines it as 2). Either block applied on the wrong host, or a
+/// skipped exclude, defines `platform()` twice and fails the link.
+fn write_cfg_build_package(root: &Path) {
+    fs::create_dir_all(root.join("src/windows")).unwrap();
+    fs::create_dir_all(root.join("extra")).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        r#"[package]
+name = "modes"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+cxx_standard = "20"
+
+[build]
+type = "binary"
+
+[target.'cfg(profile = "debug")'.build]
+extra_flags = ["-DMODE=1"]
+
+[target.'cfg(unix)'.build]
+sources = ["extra"]
+exclude = ["skip_*.cpp"]
+
+[target.'cfg(windows)'.build]
+sources = ["src/windows"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.cpp"),
+        "#include <cstdio>\n#ifndef MODE\n#define MODE 0\n#endif\nint platform();\n\
+         int main() { std::printf(\"MODE=%d platform=%d\\n\", MODE, platform()); return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("extra/unix.cpp"),
+        "int platform() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("extra/skip_me.cpp"),
+        "int platform() { return 99; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/windows/win.cpp"),
+        "int platform() { return 2; }\n",
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_profile_build_block_sets_flags_per_profile() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_cfg_build_package(tmp.path());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["run"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "debug run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("MODE=1"), "{}", stdout);
+
+    let output = run_cmod_with_llvm(tmp.path(), &["run", "--release"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "release run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("MODE=0"), "{}", stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_build_block_sources_and_exclude_follow_the_target() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_cfg_build_package(tmp.path());
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--verbose", "build"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "build failed: {}", stderr);
+    // The matching blocks are listed, in the order they apply.
+    let debug = stderr
+        .find("[target.'cfg(profile = \"debug\")'.build] for modes")
+        .unwrap_or_else(|| panic!("debug block not listed: {}", stderr));
+    let unix = stderr
+        .find("[target.'cfg(unix)'.build] for modes")
+        .unwrap_or_else(|| panic!("unix block not listed: {}", stderr));
+    assert!(debug < unix, "{}", stderr);
+    assert!(!stderr.contains("cfg(windows)'.build] for"), "{}", stderr);
+
+    // extra/unix.cpp is compiled; extra/skip_me.cpp (a matching exclude)
+    // and src/windows/win.cpp (a non-matching block's directory, though
+    // under the default `src`) are not.
+    let output = run_cmod_with_llvm(tmp.path(), &["run"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("platform=1"), "{}", stdout);
+
+    // Readers outside a build see the same sources (the default context).
+    let output = run_cmod(tmp.path(), &["--verbose", "status"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("unix.cpp"), "{}", stdout);
+    assert!(!stdout.contains("win.cpp"), "{}", stdout);
+    assert!(!stdout.contains("skip_me.cpp"), "{}", stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_feature_block_of_a_dependency_uses_its_own_features() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("app");
+    let dep = tmp.path().join("dep");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(dep.join("src")).unwrap();
+    // Both declare `slow`; the root asks for the dependency's `fast`.
+    fs::write(
+        dep.join("cmod.toml"),
+        r#"[package]
+name = "dep"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+
+[build]
+type = "static-lib"
+
+[features]
+fast = []
+slow = []
+
+[target.'cfg(feature = "fast")'.build]
+extra_flags = ["-DDEP_FAST=1"]
+
+[target.'cfg(feature = "slow")'.build]
+extra_flags = ["-DDEP_SLOW=1"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/dep.cpp"),
+        "#ifndef DEP_FAST\n#define DEP_FAST 0\n#endif\n#ifndef DEP_SLOW\n#define DEP_SLOW 0\n#endif\n\
+         int dep_fast() { return DEP_FAST; }\nint dep_slow() { return DEP_SLOW; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+
+[build]
+type = "binary"
+
+[features]
+slow = []
+
+[dependencies]
+dep = { path = "../dep", features = ["fast"] }
+
+[target.'cfg(feature = "slow")'.build]
+extra_flags = ["-DROOT_SLOW=1"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.cpp"),
+        "#include <cstdio>\n#ifndef ROOT_SLOW\n#define ROOT_SLOW 0\n#endif\n\
+         int dep_fast();\nint dep_slow();\n\
+         int main() { std::printf(\"root_slow=%d dep_fast=%d dep_slow=%d\\n\", \
+         ROOT_SLOW, dep_fast(), dep_slow()); return 0; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(&root, &["--verbose", "--features", "slow", "build"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "build failed: {}", stderr);
+    assert!(
+        stderr.contains("[target.'cfg(feature = \"slow\")'.build] for app"),
+        "{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("[target.'cfg(feature = \"fast\")'.build] for dep"),
+        "{}",
+        stderr
+    );
+    assert!(
+        !stderr.contains("[target.'cfg(feature = \"slow\")'.build] for dep"),
+        "the root's --features must not reach the dependency: {}",
+        stderr
+    );
+
+    // The binary the build reports last (the dependency's archive first).
+    let exe = stderr
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("Finished ").map(str::trim))
+        .unwrap_or_else(|| panic!("no Finished line: {}", stderr))
+        .to_string();
+    let run = Command::new(root.join(&exe))
+        .output()
+        .expect("run the built binary");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("root_slow=1 dep_fast=1 dep_slow=0"),
+        "{}",
+        stdout
+    );
+}
+
+#[test]
+fn test_cfg_build_block_rejects_type() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "cfgtype", "--vcs", "none"]);
+    append_target(
+        tmp.path(),
+        "[target.'cfg(unix)'.build]\ntype = \"shared-lib\"",
+    );
+
+    let output = run_cmod(tmp.path(), &["build"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", stderr);
+    assert!(stderr.contains("[target.'cfg(unix)'.build]"), "{}", stderr);
+    assert!(stderr.contains("`type` cannot be set"), "{}", stderr);
+}
+
+#[test]
+fn test_emit_cmake_warns_about_cfg_build_blocks() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "cfgcmake", "--vcs", "none"]);
+    append_target(
+        tmp.path(),
+        "[target.'cfg(profile = \"debug\")'.build]\nextra_flags = [\"-DMODE=1\"]",
+    );
+
+    let output = run_cmod(tmp.path(), &["emit-cmake"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(stderr.contains("[target.*.build] blocks"), "{}", stderr);
+    let cmake = fs::read_to_string(tmp.path().join("CMakeLists.txt")).unwrap();
+    // The default context is a debug build, so the block applies.
+    assert!(cmake.contains("-DMODE=1"), "{}", cmake);
+}
+
+/// `cmod emit-cmake` picks the dependencies `cmod build` picks: those of
+/// the build's triple, here the root's `[toolchain] target`, not the
+/// host's.
+#[test]
+fn test_emit_cmake_uses_the_roots_toolchain_target() {
+    let tmp = TempDir::new().unwrap();
+    let package = |dir: &str, kind: &str, extra: &str| {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(path.join("src")).unwrap();
+        fs::write(
+            path.join("src/lib.cppm"),
+            format!("export module local.{dir};\n"),
+        )
+        .unwrap();
+        fs::write(
+            path.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\n\
+                 [module]\nname = \"local.{dir}\"\nroot = \"src/lib.cppm\"\n\n\
+                 [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n{extra}\n\
+                 [build]\ntype = \"{kind}\"\n"
+            ),
+        )
+        .unwrap();
+    };
+    package(
+        "root",
+        "static-lib",
+        "target = \"x86_64-unknown-freebsd\"\n\n\
+         [target.'cfg(target_os = \"freebsd\")'.dependencies]\nb = { path = \"../b\" }\n\n\
+         [target.'cfg(not(target_os = \"freebsd\"))'.dependencies]\nc = { path = \"../c\" }\n",
+    );
+    package("b", "static-lib", "");
+    package("c", "static-lib", "");
+
+    let root = tmp.path().join("root");
+    let output = run_cmod(&root, &["emit-cmake"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    let cmake = fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("add_library(b"), "{}", cmake);
+    assert!(!cmake.contains("add_library(c"), "{}", cmake);
+}
+
+/// A static library `name` in `dir` with a feature `fast` whose
+/// `[target.'cfg(feature = "fast")'.build]` block defines `DEP_FAST=1`;
+/// `<name>_fast()` returns it (0 otherwise).
+fn write_fast_dep(dir: &Path, name: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("cmod.toml"),
+        format!(
+            r#"[package]
+name = "{name}"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+
+[build]
+type = "static-lib"
+
+[features]
+fast = []
+
+[target.'cfg(feature = "fast")'.build]
+extra_flags = ["-DDEP_FAST=1"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/dep.cpp"),
+        format!(
+            "#ifndef DEP_FAST\n#define DEP_FAST 0\n#endif\nint {name}_fast() {{ return DEP_FAST; }}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// A binary `app` in `dir` that prints `<dep>_fast=<n>`, with
+/// `manifest_tail` (its features and dependencies) ending its manifest.
+fn write_fast_consumer(dir: &Path, dep: &str, manifest_tail: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[toolchain]\ncompiler = \"clang\"\n\n\
+             [build]\ntype = \"binary\"\n\n{manifest_tail}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.cpp"),
+        format!(
+            "#include <cstdio>\nint {dep}_fast();\n\
+             int main() {{ std::printf(\"{dep}_fast=%d\\n\", {dep}_fast()); return 0; }}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_dependency_features_come_from_this_builds_features() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("app");
+    write_fast_dep(&tmp.path().join("dep"), "dep");
+    write_fast_consumer(
+        &root,
+        "dep",
+        "[features]\nturbo = [\"dep/fast\"]\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+
+    // The root's `turbo` enables the dependency's `fast` in this build.
+    let output = run_cmod_with_llvm(&root, &["--verbose", "--features", "turbo", "run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {}", stderr);
+    assert!(
+        stderr.contains("[target.'cfg(feature = \"fast\")'.build] for dep"),
+        "{}",
+        stderr
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("dep_fast=1"), "{}", stdout);
+
+    // A lock resolved with `turbo` does not carry it into a build without.
+    let output = run_cmod_with_llvm(&root, &["--features", "turbo", "resolve"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run_cmod_with_llvm(&root, &["--verbose", "run"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {}", stderr);
+    assert!(!stderr.contains("'.build] for dep"), "{}", stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("dep_fast=0"), "{}", stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_feature_blocks_follow_features_in_run_and_compile_commands() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+
+[toolchain]
+compiler = "clang"
+
+[build]
+type = "binary"
+
+[features]
+simd = []
+
+[target.'cfg(feature = "simd")'.build]
+extra_flags = ["-DSIMD=1"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/main.cpp"),
+        "#include <cstdio>\n#ifndef SIMD\n#define SIMD 0\n#endif\n\
+         int main() { std::printf(\"simd=%d\\n\", SIMD); return 0; }\n",
+    )
+    .unwrap();
+
+    for (args, want) in [
+        (&["--features", "simd", "run"][..], "simd=1"),
+        (&["run"][..], "simd=0"),
+    ] {
+        let output = run_cmod_with_llvm(tmp.path(), args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains(want), "{:?}: {}", args, stdout);
+    }
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--features", "simd", "compile-commands"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = fs::read_to_string(tmp.path().join("compile_commands.json")).unwrap();
+    assert!(json.contains("-DSIMD=1"), "{}", json);
+
+    let output = run_cmod_with_llvm(tmp.path(), &["compile-commands"]);
+    assert!(output.status.success());
+    let json = fs::read_to_string(tmp.path().join("compile_commands.json")).unwrap();
+    assert!(!json.contains("-DSIMD=1"), "{}", json);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cfg_workspace_member_gets_the_features_its_dependents_ask_for() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found (required for C++20 modules)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"lib\", \"app\"]\n",
+    )
+    .unwrap();
+    write_fast_dep(&tmp.path().join("lib"), "lib");
+    write_fast_consumer(
+        &tmp.path().join("app"),
+        "lib",
+        "[dependencies]\nlib = { path = \"../lib\", features = [\"fast\"] }\n",
+    );
+
+    let output = run_cmod_with_llvm(tmp.path(), &["--verbose", "run", "--package", "app"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {}", stderr);
+    assert!(
+        stderr.contains("[target.'cfg(feature = \"fast\")'.build] for lib"),
+        "{}",
+        stderr
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("lib_fast=1"), "{}", stdout);
+}
+
+#[test]
+fn test_emit_cmake_gives_a_dependency_the_features_its_consumer_asks_for() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("app");
+    write_fast_dep(&tmp.path().join("dep"), "dep");
+    write_fast_consumer(
+        &root,
+        "dep",
+        "[dependencies]\ndep = { path = \"../dep\", features = [\"fast\"] }\n",
+    );
+
+    let output = run_cmod(&root, &["emit-cmake"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cmake = fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("-DDEP_FAST=1"), "{}", cmake);
 }
 
 #[test]

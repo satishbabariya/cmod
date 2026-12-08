@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use cmod_build::runner;
+use cmod_core::cfg::CfgContext;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
@@ -23,7 +24,7 @@ use cmod_core::shell::Shell;
 use cmod_core::types::{BuildType, ModuleUnitKind};
 use cmod_workspace::WorkspaceManager;
 
-use super::common::{detect_include_dirs, locked_checkout_on_disk};
+use super::common::{detect_include_dirs, locked_checkout_on_disk, BuildPackages, FeaturePlan};
 
 /// Run `cmod emit-cmake`.
 pub fn run(shell: &Shell) -> Result<(), CmodError> {
@@ -49,7 +50,7 @@ pub fn run(shell: &Shell) -> Result<(), CmodError> {
         None
     };
 
-    let mut graph = PackageGraph::new(&config, lockfile.as_ref());
+    let mut graph = PackageGraph::new(&config, lockfile.as_ref())?;
     for root in &roots {
         graph.add(root, true, shell)?;
     }
@@ -92,6 +93,17 @@ enum TargetKind {
 /// where dependencies come first.
 struct PackageGraph<'a> {
     root: &'a Config,
+    /// The context every package's `[target.*]` blocks are evaluated in: a
+    /// debug build of the root with its default features, for the triple
+    /// `cmod build` compiles for (`build_triple`: `--target`, else
+    /// `[toolchain] target`, else the host), with each package's own
+    /// features from `features`. The dependencies are picked in it as the
+    /// build picks them.
+    cfg: CfgContext,
+    /// The features of every package reached from the root, as `cmod build`
+    /// works them out in `cfg`: what its consumers ask for, and its
+    /// defaults.
+    features: FeaturePlan,
     lockfile: Option<&'a Lockfile>,
     packages: Vec<Package>,
     index: HashMap<PathBuf, usize>,
@@ -99,14 +111,19 @@ struct PackageGraph<'a> {
 }
 
 impl<'a> PackageGraph<'a> {
-    fn new(root: &'a Config, lockfile: Option<&'a Lockfile>) -> Self {
-        PackageGraph {
+    fn new(root: &'a Config, lockfile: Option<&'a Lockfile>) -> Result<Self, CmodError> {
+        let cfg = super::build::build_cfg_context(root, &[], false);
+        let packages = BuildPackages::on_disk(root, &cfg, lockfile)?;
+        let features = FeaturePlan::new(root, &cfg, &packages)?;
+        Ok(PackageGraph {
             root,
+            cfg,
+            features,
             lockfile,
             packages: Vec::new(),
             index: HashMap::new(),
             taken: HashMap::new(),
-        }
+        })
     }
 
     /// Add the package in `dir` and, first, everything it depends on.
@@ -137,7 +154,10 @@ impl<'a> PackageGraph<'a> {
 
         let mut deps = Vec::new();
         if let Some(ref config) = config {
-            for (name, dep) in &config.manifest.dependencies {
+            // The dependencies of the context's target, as `cmod build`
+            // picks them: `[dependencies]` and the matching target blocks.
+            let used = config.manifest.dependencies_for(&self.cfg);
+            for (name, dep) in &used {
                 let dep_dir = match dep.path() {
                     Some(path) => Some(dir.join(path)),
                     None => self.admitted_checkout(name, shell),
@@ -149,6 +169,17 @@ impl<'a> PackageGraph<'a> {
             }
         }
 
+        if let Some(config) = config
+            .as_ref()
+            .filter(|c| c.manifest.has_target_build_blocks())
+        {
+            shell.warn(format!(
+                "{}: [target.*.build] blocks are written as they apply to this host's \
+                 debug build ({}); CMake gets no conditions for them",
+                config.manifest.package.name,
+                self.cfg.triple()
+            ));
+        }
         let package = self.describe(&dir, config.as_ref(), top, deps)?;
         let slot = self.packages.len();
         self.packages.push(package);
@@ -219,7 +250,13 @@ impl<'a> PackageGraph<'a> {
             });
         };
 
-        let found = runner::discover_sources_multi(&config.src_dirs(), &config.exclude_patterns())?;
+        let cfg = self.cfg.with_features(
+            self.features
+                .features_of(dir, &config.manifest.package.name, &config.manifest)
+                .unwrap_or_else(|| config.manifest.activated_features(&[], true)),
+        );
+        let build = config.manifest.effective_build(&cfg)?;
+        let found = runner::discover_build_sources(&config.root, &build)?;
         let mut module_units = Vec::new();
         let mut sources = Vec::new();
         for source in runner::filter_included_sources(&found) {
@@ -233,8 +270,7 @@ impl<'a> PackageGraph<'a> {
             }
         }
 
-        let build = config.manifest.build.as_ref();
-        let build_type = build.and_then(|b| b.build_type).unwrap_or_default();
+        let build_type = build.build_type.unwrap_or_default();
         let kind = if module_units.is_empty() && sources.is_empty() {
             TargetKind::Interface
         } else {
@@ -251,8 +287,8 @@ impl<'a> PackageGraph<'a> {
             kind,
             module_units,
             sources,
-            include_dirs: detect_include_dirs(dir, config),
-            extra_flags: build.map(|b| b.extra_flags.clone()).unwrap_or_default(),
+            include_dirs: detect_include_dirs(dir, &build),
+            extra_flags: build.extra_flags.clone(),
             deps,
         })
     }
@@ -499,7 +535,7 @@ mod tests {
         write_package(&tmp.path().join("b"), "b", "a = { path = \"../a\" }\n");
         let config = Config::load(&tmp.path().join("a")).unwrap();
         let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
-        let mut graph = PackageGraph::new(&config, None);
+        let mut graph = PackageGraph::new(&config, None).unwrap();
         let result = graph.add(&tmp.path().join("a"), true, &shell);
         assert!(
             matches!(result, Err(CmodError::CircularDependency { .. })),
@@ -517,7 +553,7 @@ mod tests {
         write_package(&root.join("build/deps/github.com_x_y"), "y", "");
         let config = Config::load(&root).unwrap();
         let shell = Shell::new(cmod_core::shell::Verbosity::Quiet);
-        let mut graph = PackageGraph::new(&config, None);
+        let mut graph = PackageGraph::new(&config, None).unwrap();
         graph.add(&root, true, &shell).unwrap();
         assert_eq!(graph.packages.len(), 1);
         assert!(!graph.render(&config).contains("add_library(y"));
