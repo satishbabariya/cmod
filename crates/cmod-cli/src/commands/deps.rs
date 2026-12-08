@@ -59,10 +59,21 @@ pub fn run(
     }
 
     if tree {
+        // The root's own tools, which no lock entry names; for a workspace,
+        // its members' too, as the lock was resolved from them.
+        let manifest = super::resolve::resolution_manifest(&config)?;
+        let declared = manifest.all_dependencies();
+        let root_tools: BTreeSet<&str> = manifest
+            .build_dependencies
+            .keys()
+            .filter(|name| !declared.contains_key(*name))
+            .map(String::as_str)
+            .collect();
         print_tree(
             &config.manifest.package.name,
             &config.manifest.package.version,
             &lockfile,
+            &root_tools,
         );
     } else {
         print_flat(&lockfile);
@@ -90,7 +101,16 @@ fn print_flat(lockfile: &Lockfile) {
 }
 
 /// Print dependencies as an indented tree with box-drawing characters.
-fn print_tree(root_name: &str, root_version: &str, lockfile: &Lockfile) {
+///
+/// A build-dependency (ADR 0006), reached through a `build_deps` edge or
+/// one of the root's `root_tools`, is marked `(build)`: a tool the build
+/// runs, not a library linked in.
+fn print_tree(
+    root_name: &str,
+    root_version: &str,
+    lockfile: &Lockfile,
+    root_tools: &BTreeSet<&str>,
+) {
     // Build an index of packages by name
     let pkg_map: BTreeMap<&str, &LockedPackage> = lockfile
         .packages
@@ -102,7 +122,7 @@ fn print_tree(root_name: &str, root_version: &str, lockfile: &Lockfile) {
     let all_transitive: BTreeSet<&str> = lockfile
         .packages
         .iter()
-        .flat_map(|p| p.deps.iter().map(|d| d.as_str()))
+        .flat_map(|p| p.deps.iter().chain(&p.build_deps).map(|d| d.as_str()))
         .collect();
 
     let root_deps: Vec<&LockedPackage> = lockfile
@@ -116,7 +136,8 @@ fn print_tree(root_name: &str, root_version: &str, lockfile: &Lockfile) {
     let total = root_deps.len();
     for (i, pkg) in root_deps.iter().enumerate() {
         let is_last = i == total - 1;
-        print_tree_node(pkg, &pkg_map, "", is_last, &mut BTreeSet::new());
+        let build = root_tools.contains(pkg.name.as_str());
+        print_tree_node(pkg, &pkg_map, "", is_last, build, &mut BTreeSet::new());
     }
 }
 
@@ -126,6 +147,7 @@ fn print_tree_node(
     pkg_map: &BTreeMap<&str, &LockedPackage>,
     indent: &str,
     is_last: bool,
+    build: bool,
     visited: &mut BTreeSet<String>,
 ) {
     let connector = if is_last { "└── " } else { "├── " };
@@ -135,18 +157,28 @@ fn print_tree_node(
         format!("{}│   ", indent)
     };
 
-    println!("{}{}{} v{}", indent, connector, pkg.name, pkg.version);
+    let kind = if build { " (build)" } else { "" };
+    println!(
+        "{}{}{} v{}{}",
+        indent, connector, pkg.name, pkg.version, kind
+    );
 
     // Avoid infinite recursion on cycles
     if !visited.insert(pkg.name.clone()) {
         return;
     }
 
-    let total = pkg.deps.len();
-    for (j, dep_name) in pkg.deps.iter().enumerate() {
+    let edges: Vec<(&String, bool)> = pkg
+        .deps
+        .iter()
+        .map(|d| (d, false))
+        .chain(pkg.build_deps.iter().map(|d| (d, true)))
+        .collect();
+    let total = edges.len();
+    for (j, (dep_name, build)) in edges.into_iter().enumerate() {
         let dep_is_last = j == total - 1;
         if let Some(dep_pkg) = pkg_map.get(dep_name.as_str()) {
-            print_tree_node(dep_pkg, pkg_map, &child_indent, dep_is_last, visited);
+            print_tree_node(dep_pkg, pkg_map, &child_indent, dep_is_last, build, visited);
         } else {
             let dep_connector = if dep_is_last {
                 "└── "

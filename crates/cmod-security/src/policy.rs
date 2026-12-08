@@ -440,6 +440,7 @@ mod tests {
                 targets: std::collections::BTreeMap::new(),
                 deps: vec![],
                 features: vec![],
+                build_deps: Vec::new(),
             },
             LockedPackage {
                 name: "bad-dep".to_string(),
@@ -452,6 +453,7 @@ mod tests {
                 targets: std::collections::BTreeMap::new(),
                 deps: vec![],
                 features: vec![],
+                build_deps: Vec::new(),
             },
         ];
 
@@ -477,6 +479,7 @@ mod tests {
             targets: std::collections::BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         };
         let packages = vec![
             package("path:../sibling"),
@@ -517,6 +520,7 @@ mod tests {
             targets: std::collections::BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         }];
 
         let violations = policy.enforce(&packages, std::path::Path::new("/tmp"), None);

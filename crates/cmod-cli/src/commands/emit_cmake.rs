@@ -166,6 +166,13 @@ impl<'a> PackageGraph<'a> {
             None
         };
 
+        // A tool step cannot be exported yet (ADR 0006): turning the tool
+        // into a library, or dropping the step, would export a tree that
+        // does not build.
+        if let Some(ref config) = config {
+            super::common::reject_tool_steps(&config.manifest)?;
+        }
+
         let mut deps = Vec::new();
         if let Some(ref config) = config {
             // The dependencies of the context's target, as `cmod build`
@@ -647,7 +654,7 @@ fn generated_headers(config: &Config, cfg: &CfgContext) -> Result<Vec<GeneratedH
     }
     let vars = config.manifest.effective_configure(cfg)?;
     let mut headers = Vec::new();
-    for entry in &config.manifest.generate {
+    for entry in &config.manifest.templates() {
         let template = config.root.join(&entry.template);
         let failed = |reason: String| CmodError::BuildFailed {
             reason: format!(

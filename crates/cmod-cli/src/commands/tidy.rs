@@ -346,7 +346,8 @@ fn dep_is_used(dep_dir: &Path, imports: &BTreeSet<String>, includes: &BTreeSet<S
         .manifest
         .generate
         .iter()
-        .any(|entry| includes.contains(&entry.normalized_output()))
+        .flat_map(|entry| entry.normalized_outputs())
+        .any(|output| includes.contains(&output))
     {
         return true;
     }

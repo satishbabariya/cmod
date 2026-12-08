@@ -81,6 +81,11 @@ pub struct SbomComponent {
     /// Content hashes.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub hashes: Vec<SbomHash>,
+    /// CycloneDX `scope`: `excluded` for a package only host tools need
+    /// (ADR 0006), which is built and run during the build and not shipped
+    /// in what it produces. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scope: Option<String>,
 }
 
 /// External reference to a resource (repo, docs, etc.).
@@ -134,7 +139,15 @@ pub fn generate_sbom(manifest: &Manifest, lockfile: &Lockfile) -> Result<Sbom, C
             })
             .unwrap_or_default(),
         hashes: vec![],
+        scope: None,
     };
+
+    // Packages only `[build-dependencies]` reach (ADR 0006): tools, not
+    // part of what the root ships.
+    let build_only = lockfile.build_only_packages(
+        manifest.all_dependencies().keys().map(String::as_str),
+        manifest.build_dependencies.keys().map(String::as_str),
+    );
 
     // Build components from lockfile
     let mut components = Vec::new();
@@ -174,9 +187,14 @@ pub fn generate_sbom(manifest: &Manifest, lockfile: &Lockfile) -> Result<Sbom, C
             description: None,
             external_references: ext_refs,
             hashes,
+            scope: build_only
+                .contains(&pkg.name)
+                .then(|| "excluded".to_string()),
         });
 
-        dep_map.insert(pkg.name.clone(), pkg.deps.clone());
+        // A tool is a dependency too: of the package whose steps run it.
+        let deps = pkg.deps.iter().chain(&pkg.build_deps).cloned().collect();
+        dep_map.insert(pkg.name.clone(), deps);
     }
 
     // Build dependency graph. A reference must name a component of the
@@ -188,6 +206,12 @@ pub fn generate_sbom(manifest: &Manifest, lockfile: &Lockfile) -> Result<Sbom, C
     let root_deps: Vec<String> = manifest
         .dependencies
         .keys()
+        .chain(
+            manifest
+                .build_dependencies
+                .keys()
+                .filter(|name| !manifest.dependencies.contains_key(*name)),
+        )
         .filter(|name| listed(name))
         .cloned()
         .collect();
@@ -319,6 +343,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         }
     }
 

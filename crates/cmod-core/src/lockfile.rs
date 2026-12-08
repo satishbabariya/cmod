@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::error::CmodError;
@@ -63,6 +63,14 @@ pub struct LockedPackage {
     /// Activated features for this package.
     #[serde(default)]
     pub features: Vec<String>,
+
+    /// The package's build-dependencies (ADR 0006): the names of its
+    /// `[build-dependencies]`, the host tools its `[[generate]]` steps run.
+    /// A tool is not linked into the package, so these are kept apart from
+    /// `deps`. Written only when there are some, so a lock without
+    /// build-dependencies is the file it was before they existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_deps: Vec<String>,
 }
 
 /// Toolchain info locked in the lockfile.
@@ -164,6 +172,52 @@ impl Lockfile {
         self.packages.is_empty()
     }
 
+    /// The packages only host tools need (ADR 0006), for readers of the
+    /// lock: those reachable, through `deps` and `build_deps`, from a
+    /// build-dependency (`root_tools`, the root manifest's, or a package's
+    /// `build_deps`), and not through `deps` alone from what the target
+    /// builds: `root_deps` and every package no build edge reaches. A
+    /// package used both ways is not in it.
+    pub fn build_only_packages<'a>(
+        &'a self,
+        root_deps: impl IntoIterator<Item = &'a str>,
+        root_tools: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeSet<String> {
+        let closure = |seeds: Vec<&str>, follow_tools: bool| {
+            let mut seen = BTreeSet::new();
+            let mut todo = seeds;
+            while let Some(name) = todo.pop() {
+                let Some(pkg) = self.find_package(name) else {
+                    continue;
+                };
+                if seen.insert(name.to_string()) {
+                    todo.extend(pkg.deps.iter().map(String::as_str));
+                    if follow_tools {
+                        todo.extend(pkg.build_deps.iter().map(String::as_str));
+                    }
+                }
+            }
+            seen
+        };
+        let tools = self
+            .packages
+            .iter()
+            .flat_map(|p| p.build_deps.iter().map(String::as_str));
+        let host = closure(root_tools.into_iter().chain(tools).collect(), true);
+        if host.is_empty() {
+            return host;
+        }
+        let others = self
+            .packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .filter(|name| !host.contains(*name));
+        let target = closure(root_deps.into_iter().chain(others).collect(), false);
+        host.into_iter()
+            .filter(|name| !target.contains(name))
+            .collect()
+    }
+
     /// Compute the integrity hash string from the package data.
     ///
     /// The hash covers all package names, versions, commits, content hashes,
@@ -187,6 +241,15 @@ impl Lockfile {
             for dep in &pkg.deps {
                 hasher.update(dep.as_bytes());
                 hasher.update(b",");
+            }
+            // Build edges only when there are some: a lock without them
+            // keeps the integrity hash it had before they existed.
+            if !pkg.build_deps.is_empty() {
+                hasher.update(b"build:");
+                for dep in &pkg.build_deps {
+                    hasher.update(dep.as_bytes());
+                    hasher.update(b",");
+                }
             }
             hasher.update(b":");
             // Include toolchain info
@@ -277,6 +340,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
 
         let toml_str = lock.to_toml_string().unwrap();
@@ -302,6 +366,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lock.upsert_package(LockedPackage {
             name: "pkg_b".to_string(),
@@ -314,6 +379,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         assert_eq!(lock.packages.len(), 2);
 
@@ -329,6 +395,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         assert_eq!(lock.packages.len(), 2);
         assert_eq!(lock.find_package("pkg_a").unwrap().version, "1.1.0");
@@ -352,6 +419,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lock.compute_integrity();
 
@@ -377,6 +445,7 @@ mod tests {
                 targets: BTreeMap::new(),
                 deps: Vec::new(),
                 features: Vec::new(),
+                build_deps: Vec::new(),
             });
         }
         lock.compute_integrity();
@@ -416,6 +485,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lock.compute_integrity();
 
@@ -440,6 +510,7 @@ mod tests {
             targets: BTreeMap::new(),
             deps: vec![],
             features: vec![],
+            build_deps: Vec::new(),
         });
         lock1.compute_integrity();
 
@@ -450,9 +521,117 @@ mod tests {
         assert_eq!(lock1.integrity, lock2.integrity);
     }
 
+    /// Every committed example lock reads and writes back to the same
+    /// bytes, integrity included: `build_deps` (ADR 0006) changes nothing
+    /// for a lock without build-dependencies.
+    #[test]
+    fn test_example_locks_are_unchanged_by_build_deps() {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&examples).unwrap() {
+            let path = entry.unwrap().path().join("cmod.lock");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            // A Windows checkout may have converted the line endings.
+            let text = text.replace("\r\n", "\n");
+            let mut lock = Lockfile::from_str(&text).unwrap();
+            assert!(lock.packages.iter().all(|p| p.build_deps.is_empty()));
+            if lock.integrity.is_some() {
+                lock.verify_integrity()
+                    .unwrap_or_else(|e| panic!("{}: {}", path.display(), e));
+                assert_eq!(lock.to_toml_string().unwrap(), text, "{}", path.display());
+            }
+            lock.compute_integrity();
+            assert!(!lock.to_toml_string().unwrap().contains("build_deps"));
+            checked += 1;
+        }
+        assert!(checked >= 4, "found {} example locks", checked);
+    }
+
+    #[test]
+    fn test_build_deps_are_written_and_hashed_only_when_present() {
+        let pkg = |build_deps: Vec<String>| LockedPackage {
+            name: "calc".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("git".to_string()),
+            repo: Some("https://example.com/calc".to_string()),
+            commit: Some("abc".to_string()),
+            hash: Some("sha256:00".to_string()),
+            toolchain: None,
+            targets: BTreeMap::new(),
+            deps: vec!["lib".to_string()],
+            features: vec![],
+            build_deps,
+        };
+        let mut without = Lockfile::new();
+        without.upsert_package(pkg(vec![]));
+        without.compute_integrity();
+        let mut with = Lockfile::new();
+        with.upsert_package(pkg(vec!["mkinc".to_string()]));
+        with.compute_integrity();
+
+        let text = without.to_toml_string().unwrap();
+        assert!(!text.contains("build_deps"), "{text}");
+        let text = with.to_toml_string().unwrap();
+        assert!(text.contains("build_deps = [\"mkinc\"]"), "{text}");
+        assert_ne!(with.integrity, without.integrity);
+
+        let parsed = Lockfile::from_str(&text).unwrap();
+        assert_eq!(parsed.packages[0].build_deps, vec!["mkinc".to_string()]);
+        parsed.verify_integrity().unwrap();
+        // A build edge is not a link edge: moving the name changes the hash.
+        let mut moved = parsed.clone();
+        moved.packages[0].build_deps.clear();
+        moved.packages[0].deps.push("mkinc".to_string());
+        assert!(moved.verify_integrity().is_err());
+    }
+
     #[test]
     fn test_verify_integrity_no_hash_passes() {
         let lock = Lockfile::new();
         assert!(lock.verify_integrity().is_ok());
+    }
+
+    /// `app -> calc -[build]-> mkinc -> {support, shared}`, `calc ->
+    /// shared`, and the root's own tool `gen`: what only tools need is
+    /// `gen`, `mkinc` and `support`.
+    #[test]
+    fn test_build_only_packages() {
+        let pkg = |name: &str, deps: &[&str], build_deps: &[&str]| LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            source: None,
+            repo: None,
+            commit: None,
+            hash: None,
+            toolchain: None,
+            targets: BTreeMap::new(),
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            features: vec![],
+            build_deps: build_deps.iter().map(|d| d.to_string()).collect(),
+        };
+        let mut lock = Lockfile::new();
+        for p in [
+            pkg("calc", &["shared"], &["mkinc"]),
+            pkg("mkinc", &["support", "shared"], &[]),
+            pkg("support", &[], &[]),
+            pkg("shared", &[], &[]),
+            pkg("gen", &[], &[]),
+        ] {
+            lock.upsert_package(p);
+        }
+        let only = lock.build_only_packages(["calc"], ["gen"]);
+        assert_eq!(
+            only.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["gen", "mkinc", "support"]
+        );
+        // A tool the root also depends on is the target's too.
+        let only = lock.build_only_packages(["calc", "mkinc"], []);
+        assert!(only.is_empty(), "{only:?}");
+        // Without build edges, nothing is.
+        let mut plain = lock.clone();
+        plain.packages.iter_mut().for_each(|p| p.build_deps.clear());
+        assert!(plain.build_only_packages(["calc"], []).is_empty());
     }
 }

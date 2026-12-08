@@ -63,6 +63,9 @@ impl PackageCfg {
     ) -> Result<Self, CmodError> {
         let build = package_build(&config.manifest, &cfg, shell)?;
         let packages = BuildPackages::new(config, &cfg, lockfile, checkout)?;
+        // Before anything is built or generated: this version cannot run
+        // a tool step, and a build without its outputs would fail later.
+        packages.reject_tool_steps()?;
         let features = FeaturePlan::new(config, &cfg, &packages)?;
         Ok(PackageCfg {
             cfg,
@@ -903,6 +906,9 @@ struct DependencyWalk {
     /// Names a manifest the walk read declares only in `[target.*]` blocks
     /// that do not match.
     seeds: BTreeSet<String>,
+    /// The `[build-dependencies]` of every manifest the walk read: host
+    /// tools (ADR 0006), which the walk does not follow.
+    tools: BTreeSet<String>,
     /// Every manifest the walk read, the roots' included, by canonical
     /// directory: the [`FeaturePlan`] reads them from here.
     manifests: HashMap<PathBuf, Manifest>,
@@ -955,7 +961,8 @@ impl DependencyWalk {
                       dir: &Path,
                       fetched: Option<&Path>,
                       queue: &mut Vec<Queued>,
-                      seeds: &mut BTreeSet<String>|
+                      seeds: &mut BTreeSet<String>,
+                      tools: &mut BTreeSet<String>|
          -> Result<(), CmodError> {
             let used = manifest.dependencies_for(ctx);
             for name in manifest.all_dependencies().keys() {
@@ -963,6 +970,10 @@ impl DependencyWalk {
                     seeds.insert(name.clone());
                 }
             }
+            // A build-dependency is a host tool (ADR 0006), never built for
+            // the target: not followed, and left out unless the target uses
+            // it too (see `DependencyWalk::inactive`).
+            tools.extend(manifest.build_dependencies.keys().cloned());
             // Reversed so the walk pops them in key order.
             for (name, dep) in used.into_iter().rev() {
                 let path_dir = match dep.path() {
@@ -981,7 +992,14 @@ impl DependencyWalk {
         };
 
         for (manifest, dir) in roots {
-            follow(manifest, dir, None, &mut queue, &mut walk.seeds)?;
+            follow(
+                manifest,
+                dir,
+                None,
+                &mut queue,
+                &mut walk.seeds,
+                &mut walk.tools,
+            )?;
             walk.manifests.insert(canonical(dir), manifest.clone());
         }
 
@@ -1023,6 +1041,7 @@ impl DependencyWalk {
                         fetched.as_deref(),
                         &mut queue,
                         &mut walk.seeds,
+                        &mut walk.tools,
                     )?;
                     walk.manifests.insert(key, manifest);
                 }
@@ -1064,7 +1083,51 @@ impl DependencyWalk {
             }
             todo.extend(pkg.deps.iter().cloned());
         }
+        inactive.extend(self.host_only(lockfile, &inactive));
         inactive
+    }
+
+    /// The packages of `lockfile` only host tools need (ADR 0006): those
+    /// reachable, through `deps` and `build_deps`, from a build-dependency
+    /// (of a manifest the walk read, or of a locked package), and not
+    /// through `deps` alone from what the target builds: the packages the
+    /// walk reached, and every other package that stays
+    /// (`inactive` being those already left out). The target build never
+    /// compiles or links them; a package used both ways stays.
+    fn host_only(&self, lockfile: &Lockfile, inactive: &BTreeSet<String>) -> BTreeSet<String> {
+        let tools = lockfile.packages.iter().flat_map(|p| p.build_deps.iter());
+        let mut host = BTreeSet::new();
+        let mut todo: Vec<&String> = self.tools.iter().chain(tools).collect();
+        while let Some(name) = todo.pop() {
+            let Some(pkg) = lockfile.find_package(name) else {
+                continue;
+            };
+            if host.insert(name.clone()) {
+                todo.extend(pkg.deps.iter().chain(&pkg.build_deps));
+            }
+        }
+        if host.is_empty() {
+            return host;
+        }
+        let mut target = BTreeSet::new();
+        let mut todo: Vec<&String> = lockfile
+            .packages
+            .iter()
+            .map(|p| &p.name)
+            .filter(|name| {
+                self.active.contains(*name) || !(host.contains(*name) || inactive.contains(*name))
+            })
+            .collect();
+        while let Some(name) = todo.pop() {
+            let Some(pkg) = lockfile.find_package(name) else {
+                continue;
+            };
+            if target.insert(name.clone()) {
+                todo.extend(&pkg.deps);
+            }
+        }
+        host.retain(|name| !target.contains(name));
+        host
     }
 }
 
@@ -1175,6 +1238,16 @@ impl BuildPackages {
         })
     }
 
+    /// Fail, naming the package and the step, when a package the build
+    /// uses has a `[[generate]]` step that runs a tool (ADR 0006): this
+    /// version parses and locks them, and does not run them yet. Packages
+    /// are checked in name order, so the error does not depend on the walk.
+    pub fn reject_tool_steps(&self) -> Result<(), CmodError> {
+        let mut manifests: Vec<&Manifest> = self.walk.manifests.values().collect();
+        manifests.sort_by(|a, b| a.package.name.cmp(&b.package.name));
+        manifests.into_iter().try_for_each(reject_tool_steps)
+    }
+
     /// The directory the walk found for the locked package `name`, if it
     /// asked for one and got one.
     fn checkout_of(&self, name: &str) -> Option<&Path> {
@@ -1193,6 +1266,22 @@ impl BuildPackages {
         } else {
             Ok(None)
         }
+    }
+}
+
+/// The error for the first `[[generate]]` step of `manifest` that runs a
+/// tool, if it has one: this version parses and locks them (ADR 0006), and
+/// does not run them yet.
+pub fn reject_tool_steps(manifest: &Manifest) -> Result<(), CmodError> {
+    match manifest.tool_steps().next() {
+        None => Ok(()),
+        Some((index, step)) => Err(CmodError::Other(format!(
+            "{}: {} runs the tool `{}`: [[generate]] steps with `tool` are not supported by \
+             this version yet (ADR 0006); they are parsed and locked, but not run",
+            manifest.package.name,
+            step.label(index),
+            step.tool
+        ))),
     }
 }
 
@@ -2033,6 +2122,104 @@ mod tests {
                     .unwrap();
             assert!(inactive.is_empty(), "{:?}", inactive);
         }
+    }
+
+    /// `base` with build edges: `calc`'s tool `mkinc` (which needs
+    /// `support`), and the root's own tool `gen`.
+    fn with_tools(mkinc: LockedPackage) -> Lockfile {
+        let mut calc = locked("calc", &["shared"]);
+        calc.build_deps = vec!["github.com/acme/mkinc".into()];
+        lock_of(vec![
+            calc,
+            mkinc,
+            locked("support", &[]),
+            locked("shared", &[]),
+            locked("gen", &[]),
+        ])
+    }
+
+    /// ADR 0006: a build-dependency, of the root or of a locked package,
+    /// and what only it needs, are host tools, never built for the target
+    /// (from the lock alone, when no manifest is on disk); a package the
+    /// target also uses stays.
+    #[test]
+    fn build_dependencies_are_left_out_of_the_target_build() {
+        let tmp = TempDir::new().unwrap();
+        let root = manifest(
+            &tmp.path().join("app"),
+            "[dependencies]\n\"github.com/acme/calc\" = \"^1\"\n\n\
+             [build-dependencies]\n\"github.com/acme/gen\" = \"^1\"\n",
+        );
+        let roots = vec![(root, tmp.path().join("app"))];
+        let lock = with_tools(locked("mkinc", &["support", "shared"]));
+        let mut asked = Vec::new();
+        let inactive = inactive_lock_packages(&roots, &lock, &CfgContext::platform(LINUX), |pkg| {
+            asked.push(pkg.name.clone());
+            Ok(None)
+        })
+        .unwrap();
+        // `shared` is linked into `calc` too, so it stays.
+        assert_eq!(names(&inactive), ["gen", "mkinc", "support"]);
+        // The walk never asks for a tool's checkout.
+        assert_eq!(asked, ["github.com/acme/calc", "github.com/acme/shared"]);
+
+        // A tool the target also links stays, with what it needs; `gen`,
+        // no longer anyone's tool, is an ordinary locked package again.
+        let root = manifest(
+            &tmp.path().join("app2"),
+            "[dependencies]\n\"github.com/acme/calc\" = \"^1\"\n\"github.com/acme/mkinc\" = \"^1\"\n",
+        );
+        let roots = vec![(root, tmp.path().join("app2"))];
+        let inactive =
+            inactive_lock_packages(&roots, &lock, &CfgContext::platform(LINUX), |_| Ok(None))
+                .unwrap();
+        assert!(inactive.is_empty(), "{:?}", inactive);
+    }
+
+    /// ADR 0006: until tool steps run, a build whose graph has one fails
+    /// before anything is built, naming the package and the step.
+    #[test]
+    fn tool_steps_are_refused_up_front() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("calc");
+        manifest(
+            &dir,
+            "[build-dependencies]\nmkinc = { path = \"../mkinc\" }\n\n\
+             [[generate]]\ntemplate = \"cfg.h.in\"\noutput = \"cfg.h\"\n\n\
+             [[generate]]\ntool = \"mkinc\"\nargs = [\"{input}\", \"{output}\"]\n\
+             inputs = [\"ops.def\"]\noutputs = [\"calc/ops.inc\"]\n",
+        );
+        let config = Config::load(&dir).unwrap();
+        let cfg = CfgContext::platform(LINUX);
+        let err = PackageCfg::root(
+            &config,
+            cfg.clone(),
+            None,
+            |_| Ok(None),
+            &Shell::new(cmod_core::shell::Verbosity::Quiet),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("p: [[generate]] step 2 (`calc/ops.inc`) runs the tool `mkinc`")
+                && err.contains("not supported by this version yet (ADR 0006)"),
+            "{err}"
+        );
+
+        // A [build-dependencies] table without a tool step builds as before.
+        manifest(
+            &dir,
+            "[build-dependencies]\nmkinc = { path = \"../mkinc\" }\n",
+        );
+        let config = Config::load(&dir).unwrap();
+        PackageCfg::root(
+            &config,
+            cfg,
+            None,
+            |_| Ok(None),
+            &Shell::new(cmod_core::shell::Verbosity::Quiet),
+        )
+        .unwrap();
     }
 
     /// The walk finds each used package's checkout once, and the build

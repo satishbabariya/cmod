@@ -316,7 +316,9 @@ pub(crate) fn generate_package_headers(
             origin,
             root,
             gen_dir: &gen_dir,
-            entries: &manifest.generate,
+            // Only templates: a graph with tool steps is refused before
+            // anything is generated (`common::reject_tool_steps`).
+            entries: &manifest.templates(),
             vars: &vars,
         },
         dry_run.is_none(),
@@ -2022,7 +2024,10 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
             )?;
         }
         Ok(lockfile)
-    } else if config.manifest.dependencies.is_empty() && config.manifest.target.is_empty() {
+    } else if config.manifest.dependencies.is_empty()
+        && config.manifest.target.is_empty()
+        && config.manifest.build_dependencies.is_empty()
+    {
         Ok(Lockfile::new())
     } else if config.locked {
         Err(CmodError::LockfileNotFound)

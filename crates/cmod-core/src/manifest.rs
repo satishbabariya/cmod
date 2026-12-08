@@ -94,11 +94,14 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "ConfigureTable::is_empty")]
     pub configure: ConfigureTable,
 
-    /// `[[generate]]`: headers rendered from templates before the build
-    /// scans its sources, into the package's generated include directory
-    /// (see [`generated_include_dir`]).
+    /// `[[generate]]`: headers written before the build scans its sources,
+    /// into the package's generated include directory (see
+    /// [`generated_include_dir`]), in manifest order. Each is a template
+    /// cmod renders (ADR 0003, [`Manifest::templates`]) or a step that runs
+    /// a host tool from `[build-dependencies]` (ADR 0006,
+    /// [`Manifest::tool_steps`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub generate: Vec<GenerateEntry>,
+    pub generate: Vec<GenerateStep>,
 }
 
 /// Target-specific configuration block.
@@ -177,7 +180,171 @@ impl<const N: usize> From<[(&str, ConfigValue); N]> for ConfigureTable {
     }
 }
 
-/// One `[[generate]]` entry: render `template` into `output`.
+/// One `[[generate]]` entry: a template cmod renders (ADR 0003), or a step
+/// that runs a host tool (ADR 0006). An entry has exactly one of `template`
+/// and `tool`; the keys of the other form are an error, so neither form is
+/// half-read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerateStep {
+    /// `template` + `output`.
+    Template(GenerateEntry),
+    /// `tool` + `args`, `inputs`, `outputs`, `depfile`.
+    Tool(ToolStep),
+}
+
+impl GenerateStep {
+    /// The headers the entry writes, as written in the manifest.
+    pub fn outputs(&self) -> Vec<&str> {
+        match self {
+            GenerateStep::Template(entry) => vec![entry.output.as_str()],
+            GenerateStep::Tool(step) => step.outputs.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// [`GenerateStep::outputs`] with `.` components and repeated `/`
+    /// dropped, as [`GenerateEntry::normalized_output`].
+    pub fn normalized_outputs(&self) -> Vec<String> {
+        self.outputs().into_iter().map(normalize_relative).collect()
+    }
+}
+
+impl Serialize for GenerateStep {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            GenerateStep::Template(entry) => entry.serialize(serializer),
+            GenerateStep::Tool(step) => step.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GenerateStep {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        /// Every key either form may have; which form it is is decided
+        /// below, so an unknown key is still named as before.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            template: Option<String>,
+            output: Option<String>,
+            tool: Option<String>,
+            args: Option<Vec<String>>,
+            inputs: Option<Vec<String>>,
+            outputs: Option<Vec<String>>,
+            depfile: Option<bool>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        match (raw.template, raw.tool) {
+            (Some(_), Some(_)) => Err(D::Error::custom(
+                "a [[generate]] entry has either `template` (a template cmod renders, ADR \
+                 0003) or `tool` (a step that runs a [build-dependencies] tool, ADR 0006), \
+                 not both",
+            )),
+            (Some(template), None) => {
+                let tool_keys: Vec<&str> = [
+                    ("args", raw.args.is_some()),
+                    ("inputs", raw.inputs.is_some()),
+                    ("outputs", raw.outputs.is_some()),
+                    ("depfile", raw.depfile.is_some()),
+                ]
+                .into_iter()
+                .filter_map(|(key, set)| set.then_some(key))
+                .collect();
+                if !tool_keys.is_empty() {
+                    return Err(D::Error::custom(format!(
+                        "the [[generate]] entry for template `{}` sets {}, which only a step \
+                         with `tool` has; a template is rendered into its `output`",
+                        template,
+                        tool_keys
+                            .iter()
+                            .map(|k| format!("`{}`", k))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+                let output = raw
+                    .output
+                    .ok_or_else(|| D::Error::missing_field("output"))?;
+                Ok(GenerateStep::Template(GenerateEntry { template, output }))
+            }
+            (None, Some(tool)) => {
+                if raw.output.is_some() {
+                    return Err(D::Error::custom(format!(
+                        "the [[generate]] step running `{}` sets `output`; a step with `tool` \
+                         lists the files it writes in `outputs`",
+                        tool
+                    )));
+                }
+                let outputs = raw
+                    .outputs
+                    .ok_or_else(|| D::Error::missing_field("outputs"))?;
+                Ok(GenerateStep::Tool(ToolStep {
+                    tool,
+                    args: raw.args.unwrap_or_default(),
+                    inputs: raw.inputs.unwrap_or_default(),
+                    outputs,
+                    depfile: raw.depfile.unwrap_or(false),
+                }))
+            }
+            // An entry with one form's other keys misses that form's key,
+            // as ADR 0003 reported it.
+            (None, None) if raw.output.is_some() => Err(D::Error::missing_field("template")),
+            (None, None)
+                if raw.args.is_some()
+                    || raw.inputs.is_some()
+                    || raw.outputs.is_some()
+                    || raw.depfile.is_some() =>
+            {
+                Err(D::Error::missing_field("tool"))
+            }
+            (None, None) => Err(D::Error::custom(
+                "a [[generate]] entry needs `template` (with `output`, ADR 0003) or `tool` \
+                 (with `outputs`, ADR 0006)",
+            )),
+        }
+    }
+}
+
+/// A `[[generate]]` step that runs a host tool (ADR 0006 section 2):
+/// `tool`, a key of the package's `[build-dependencies]`, run with `args`
+/// (no shell), reading `inputs` and writing `outputs`.
+///
+/// Arguments may use placeholders, which expand to absolute paths when the
+/// step runs: `{input}`, `{inputs}`, `{output}`, `{outputs}`, `{depfile}`,
+/// `{root}`, `{dep:<name>}` and `{gen}`; `{{` and `}}` are literal braces.
+/// [`Manifest::check_generate`] checks them when the manifest is loaded.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ToolStep {
+    /// The `[build-dependencies]` key of the tool to run.
+    pub tool: String,
+    /// The argument vector.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Files the step reads: relative to the package root, or starting
+    /// with `{dep:<name>}/` for a file of another package.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    /// The headers the step writes, relative to the generated include
+    /// directory, like a template's `output`.
+    pub outputs: Vec<String>,
+    /// Whether the tool writes a Make-format depfile at `{depfile}`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub depfile: bool,
+}
+
+impl ToolStep {
+    /// How messages name the step: its place among the package's
+    /// `[[generate]]` entries (`index`, from 0, shown from 1) and its first
+    /// output.
+    pub fn label(&self, index: usize) -> String {
+        match self.outputs.first() {
+            Some(output) => format!("[[generate]] step {} (`{}`)", index + 1, output),
+            None => format!("[[generate]] step {} (no outputs)", index + 1),
+        }
+    }
+}
+
+/// One `[[generate]]` template: render `template` into `output`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GenerateEntry {
@@ -241,6 +408,72 @@ fn relative_path_problem(path: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The placeholders a tool step's arguments may use, as messages list them.
+const PLACEHOLDERS: &str = "`{input}`, `{inputs}`, `{output}`, `{outputs}`, `{depfile}`, \
+                            `{root}`, `{dep:<name>}` and `{gen}`";
+
+/// The placeholders in `arg`, a tool step's argument, by name (`input`,
+/// `dep:llvm`), in order. `{{` and `}}` are literal braces; a brace with
+/// no partner is an error, as is an empty name.
+fn placeholders(arg: &str) -> Result<Vec<&str>, String> {
+    let mut names = Vec::new();
+    let mut rest = arg;
+    while let Some(at) = rest.find(['{', '}']) {
+        let after = &rest[at + 1..];
+        if rest[at..].starts_with("{{") || rest[at..].starts_with("}}") {
+            rest = &after[1..];
+            continue;
+        }
+        if rest[at..].starts_with('}') {
+            return Err(
+                "has a `}` with no opening `{`; write `}}` for a literal brace".to_string(),
+            );
+        }
+        let Some(end) = after.find('}') else {
+            return Err(
+                "has a `{` with no closing `}`; write `{{` for a literal brace".to_string(),
+            );
+        };
+        let name = &after[..end];
+        if name.is_empty() || name.contains('{') {
+            return Err(format!(
+                "has `{{{}}}`, which is not a placeholder; write `{{{{` and `}}}}` for literal \
+                 braces",
+                name
+            ));
+        }
+        names.push(name);
+        rest = &after[end + 1..];
+    }
+    Ok(names)
+}
+
+/// Who writes a `[[generate]]` output: a template, or a tool step by its
+/// [`ToolStep::label`].
+enum Writer {
+    Template(String),
+    Step(String),
+}
+
+impl std::fmt::Display for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Writer::Template(template) => write!(f, "template `{}`", template),
+            Writer::Step(label) => f.write_str(label),
+        }
+    }
+}
+
+/// The error for `output`, written by `first` and again by `second`.
+fn written_twice(output: &str, first: &Writer, second: &Writer) -> String {
+    format!(
+        "[[generate]] output `{}` is written by two entries ({} and {}; outputs that differ \
+         only in case are one file on macOS and Windows); each output must come from one \
+         entry",
+        output, first, second
+    )
 }
 
 /// A configure value as it is written in TOML, for messages.
@@ -811,12 +1044,81 @@ impl Manifest {
         if let Err(e) = self.check_target_keys() {
             errors.push(e);
         }
+        errors.extend(self.check_build_dependencies());
         errors.extend(self.check_generate());
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors.join("\n"))
         }
+    }
+
+    /// The `[[generate]]` templates (ADR 0003), in manifest order.
+    pub fn templates(&self) -> Vec<GenerateEntry> {
+        self.generate
+            .iter()
+            .filter_map(|step| match step {
+                GenerateStep::Template(entry) => Some(entry.clone()),
+                GenerateStep::Tool(_) => None,
+            })
+            .collect()
+    }
+
+    /// The `[[generate]]` steps that run a tool (ADR 0006), each with its
+    /// index among all `[[generate]]` entries (see [`ToolStep::label`]).
+    pub fn tool_steps(&self) -> impl Iterator<Item = (usize, &ToolStep)> {
+        self.generate
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| match step {
+                GenerateStep::Tool(step) => Some((index, step)),
+                GenerateStep::Template(_) => None,
+            })
+    }
+
+    /// Problems with `[build-dependencies]` (ADR 0006 section 1), one
+    /// message each:
+    ///
+    /// - a name it shares with `[dependencies]` or a
+    ///   `[target.*.dependencies]` block must name the same package there:
+    ///   the same repository or path (`cmod.lock` holds one package per
+    ///   name; the resolver checks the versions agree);
+    /// - an entry cannot be `optional`: no feature selects a tool.
+    pub fn check_build_dependencies(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let blocks = std::iter::once(("[dependencies]".to_string(), &self.dependencies)).chain(
+            self.target.iter().map(|(key, spec)| {
+                (
+                    format!("[target.'{}'.dependencies]", key),
+                    &spec.dependencies,
+                )
+            }),
+        );
+        let blocks: Vec<_> = blocks.collect();
+        for (name, dep) in &self.build_dependencies {
+            if matches!(dep, Dependency::Detailed(d) if d.optional) {
+                errors.push(format!(
+                    "[build-dependencies]: `{}` is `optional`; a build-dependency is a tool \
+                     the package's [[generate]] steps run, and no feature selects it",
+                    name
+                ));
+            }
+            for (at, deps) in &blocks {
+                let Some(other) = deps.get(name) else {
+                    continue;
+                };
+                if !same_package(name, dep, other) {
+                    errors.push(format!(
+                        "dependency `{}` is declared as different packages in \
+                         [build-dependencies] and {}: a name is one package (one checkout, \
+                         one cmod.lock entry), so both must name the same repository or \
+                         path; give one of them another name",
+                        name, at
+                    ));
+                }
+            }
+        }
+        errors
     }
 
     /// Problems with `[configure]`, `[target.*.configure]` and
@@ -849,8 +1151,16 @@ impl Manifest {
                 ));
             }
         }
-        let mut outputs: BTreeMap<String, &str> = BTreeMap::new();
-        for entry in &self.generate {
+        // Who writes each output: one namespace for templates and steps.
+        let mut outputs: BTreeMap<String, Writer> = BTreeMap::new();
+        for (index, step) in self.generate.iter().enumerate() {
+            let entry = match step {
+                GenerateStep::Template(entry) => entry,
+                GenerateStep::Tool(step) => {
+                    errors.extend(self.check_tool_step(index, step, &mut outputs));
+                    continue;
+                }
+            };
             if let Some(problem) = relative_path_problem(&entry.template) {
                 errors.push(format!(
                     "[[generate]] template `{}` {}: a template is a path relative to the \
@@ -871,18 +1181,215 @@ impl Manifest {
             // file, and a manifest is shared across platforms.
             let key = entry.normalized_output().to_lowercase();
             match outputs.get(key.as_str()) {
-                Some(first) => errors.push(format!(
+                Some(Writer::Template(first)) => errors.push(format!(
                     "[[generate]] output `{}` is written by two entries (templates `{}` and \
                      `{}`; outputs that differ only in case are one file on macOS and \
                      Windows); each output must come from one template",
                     entry.output, first, entry.template
                 )),
+                Some(first) => errors.push(written_twice(
+                    &entry.output,
+                    first,
+                    &Writer::Template(entry.template.clone()),
+                )),
                 None => {
-                    outputs.insert(key, &entry.template);
+                    outputs.insert(key, Writer::Template(entry.template.clone()));
                 }
             }
         }
         errors
+    }
+
+    /// The problems with the tool step `step`, the `index`th `[[generate]]`
+    /// entry (ADR 0006 section 2), one message each, naming the step
+    /// ([`ToolStep::label`]) and the offending value. Its outputs are added
+    /// to `outputs`, which templates share.
+    fn check_tool_step(
+        &self,
+        index: usize,
+        step: &ToolStep,
+        outputs: &mut BTreeMap<String, Writer>,
+    ) -> Vec<String> {
+        let label = step.label(index);
+        let mut errors = Vec::new();
+        if !self.build_dependencies.contains_key(&step.tool) {
+            errors.push(format!(
+                "{}: tool `{}` is not a key of [build-dependencies]; a step runs a tool its \
+                 own package declares there",
+                label, step.tool
+            ));
+        }
+        if step.outputs.is_empty() {
+            errors.push(format!(
+                "{}: `outputs` is empty; a step with `tool` writes at least one header",
+                label
+            ));
+        }
+        for output in &step.outputs {
+            if let Some(problem) = relative_path_problem(output) {
+                errors.push(format!(
+                    "{}: output `{}` {}: an output is a path relative to the generated \
+                     include directory (build/<profile>/gen/include), inside it",
+                    label, output, problem
+                ));
+                continue;
+            }
+            let key = normalize_relative(output).to_lowercase();
+            let this = Writer::Step(label.clone());
+            match outputs.get(&key) {
+                Some(first) => errors.push(written_twice(output, first, &this)),
+                None => {
+                    outputs.insert(key, this);
+                }
+            }
+        }
+        for input in &step.inputs {
+            if let Err(problem) = self.check_step_input(input) {
+                errors.push(format!("{}: input `{}` {}", label, input, problem));
+            }
+        }
+        let mut uses_depfile = false;
+        for arg in &step.args {
+            let names = match placeholders(arg) {
+                Ok(names) => names,
+                Err(problem) => {
+                    errors.push(format!("{}: argument `{}` {}", label, arg, problem));
+                    continue;
+                }
+            };
+            for name in names {
+                let problem = match name {
+                    "input" | "output" => {
+                        let (count, plural) = if name == "input" {
+                            (step.inputs.len(), "inputs")
+                        } else {
+                            (step.outputs.len(), "outputs")
+                        };
+                        (count != 1).then(|| {
+                            format!(
+                                "uses `{{{}}}`, which is the only declared {}, and the step \
+                                 declares {}; use `{{{}}}` for each as its own argument",
+                                name, name, count, plural
+                            )
+                        })
+                    }
+                    "inputs" | "outputs" => (arg != &format!("{{{}}}", name)).then(|| {
+                        format!(
+                            "uses `{{{}}}` inside a longer argument; it expands to one \
+                             argument per file, so it must be a whole argument",
+                            name
+                        )
+                    }),
+                    "depfile" => {
+                        uses_depfile = true;
+                        (!step.depfile).then(|| {
+                            "uses `{depfile}`, but the step does not set `depfile = true`"
+                                .to_string()
+                        })
+                    }
+                    "root" | "gen" => None,
+                    _ => match name.strip_prefix("dep:") {
+                        Some(dep) => self.check_step_dep(dep).err(),
+                        None => Some(format!(
+                            "uses the unknown placeholder `{{{}}}`; the placeholders are \
+                             {}, and `{{{{` and `}}}}` are literal braces",
+                            name, PLACEHOLDERS
+                        )),
+                    },
+                };
+                if let Some(problem) = problem {
+                    errors.push(format!("{}: argument `{}` {}", label, arg, problem));
+                }
+            }
+        }
+        if step.depfile && !uses_depfile {
+            errors.push(format!(
+                "{}: sets `depfile = true`, but no argument passes `{{depfile}}`, where the \
+                 tool writes it",
+                label
+            ));
+        }
+        errors
+    }
+
+    /// What is wrong with `input`, an input of a tool step: a path
+    /// relative to the package root, or `{dep:<name>}/` and a path relative
+    /// to that package's root, with no globs, `..`, absolute path or `\`,
+    /// and not under `build/`. Whether it exists is checked when the step
+    /// runs: a `{dep:<name>}` root is not known before that.
+    fn check_step_input(&self, input: &str) -> Result<(), String> {
+        let rel = match input.strip_prefix("{dep:") {
+            Some(rest) => {
+                let Some((dep, rel)) = rest.split_once('}') else {
+                    return Err("has a `{` with no closing `}`".to_string());
+                };
+                self.check_step_dep(dep)?;
+                match rel.strip_prefix('/') {
+                    Some(rel) => rel,
+                    None => {
+                        return Err(format!(
+                            "must name a file under `{{dep:{}}}`, as `{{dep:{}}}/<path>`",
+                            dep, dep
+                        ))
+                    }
+                }
+            }
+            None => input,
+        };
+        if rel.contains(['{', '}']) {
+            return Err(
+                "has a placeholder; an input is a path relative to the package root, or \
+                 starts with `{dep:<name>}/`"
+                    .to_string(),
+            );
+        }
+        if rel.contains(['*', '?', '[', ']']) {
+            return Err("has a glob character; list each input file".to_string());
+        }
+        if let Some(problem) = relative_path_problem(rel) {
+            return Err(format!(
+                "{}: an input is a path relative to the package root, inside it",
+                problem
+            ));
+        }
+        if normalize_relative(rel)
+            .split('/')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("build"))
+        {
+            return Err(
+                "is under `build/`, which cmod writes; an input is a source file".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `{dep:<name>}` may name `name`: a key of this manifest's
+    /// `[dependencies]` or `[build-dependencies]`. A dependency only
+    /// `[target.*.dependencies]` declares is refused: a step runs for every
+    /// target, and such a package is not there for every target.
+    fn check_step_dep(&self, name: &str) -> Result<(), String> {
+        if self.dependencies.contains_key(name) || self.build_dependencies.contains_key(name) {
+            return Ok(());
+        }
+        let target_only = self
+            .target
+            .values()
+            .any(|spec| spec.dependencies.contains_key(name));
+        Err(if target_only {
+            format!(
+                "uses `{{dep:{}}}`, but `{}` is declared only in [target.*.dependencies]; a \
+                 step runs for every target, so it can read only a package declared in \
+                 [dependencies] or [build-dependencies]",
+                name, name
+            )
+        } else {
+            format!(
+                "uses `{{dep:{}}}`, but `{}` is not a key of this package's [dependencies] \
+                 or [build-dependencies]",
+                name, name
+            )
+        })
     }
 
     /// The keys of the `[target.*.configure]` blocks that match `ctx`, in
@@ -1367,7 +1874,7 @@ impl Manifest {
         }
 
         // Check for duplicate dependency keys
-        for (name, dep) in &self.dependencies {
+        for (name, dep) in self.dependencies.iter().chain(&self.build_dependencies) {
             if let Dependency::Detailed(d) = dep {
                 // A dep can't be both git and path
                 if d.git.is_some() && d.path.is_some() {
@@ -1518,6 +2025,27 @@ fn declaration_identity(dep: &Dependency) -> DeclarationIdentity<'_> {
             default_features: d.default_features,
             workspace: d.workspace,
         },
+    }
+}
+
+/// Whether two declarations of `name` name the same package: the same path,
+/// or the same repository ([`crate::types::normalize_repo_url`]). Version
+/// requirements and pins are left to the resolver, which checks every
+/// declaration accepts the commit it chose.
+fn same_package(name: &str, a: &Dependency, b: &Dependency) -> bool {
+    match (a.path(), b.path()) {
+        (Some(a), Some(b)) => {
+            normalize_relative(&a.to_string_lossy().replace('\\', "/"))
+                == normalize_relative(&b.to_string_lossy().replace('\\', "/"))
+        }
+        (None, None) => {
+            let url = |dep| {
+                let url = Manifest::resolve_dep_url(name, dep);
+                crate::types::normalize_repo_url(&url).unwrap_or(url)
+            };
+            url(a) == url(b)
+        }
+        _ => false,
     }
 }
 
@@ -3490,12 +4018,13 @@ output = "llvm/Config/abi-breaking.h""#;
         assert_eq!(manifest.configure.values["NAME"], ConfigValue::from("x"));
         assert_eq!(manifest.configure.values["LEVEL"], ConfigValue::Int(2));
         assert_eq!(
-            manifest.generate,
+            manifest.templates(),
             vec![GenerateEntry {
                 template: "include/llvm/Config/abi-breaking.h.cmake".to_string(),
                 output: "llvm/Config/abi-breaking.h".to_string(),
             }]
         );
+        assert_eq!(manifest.tool_steps().count(), 0);
         let again = Manifest::from_str(&manifest.to_toml_string().unwrap()).unwrap();
         assert_eq!(again.configure, manifest.configure);
         assert_eq!(again.generate, manifest.generate);
@@ -3720,6 +4249,320 @@ output = "cfg/config.h""#,
         .unwrap_err()
         .to_string();
         assert!(err.contains("outptu"), "{err}");
+    }
+
+    // --- [build-dependencies] and tool steps (ADR 0006 sections 1, 2) ---
+
+    /// A manifest with `mkinc` as a build-dependency, `llvm` as a
+    /// dependency, `extra` after them, and the step `step`.
+    fn with_step(step: &str, extra: &str) -> String {
+        manifest_with(&format!(
+            r#"[dependencies]
+llvm = {{ path = "../llvm" }}
+
+[build-dependencies]
+mkinc = {{ path = "../mkinc" }}
+
+{}
+
+[[generate]]
+{}"#,
+            extra, step
+        ))
+    }
+
+    const CALC_STEP: &str = r#"tool = "mkinc"
+args = ["{input}", "{output}"]
+inputs = ["ops.def"]
+outputs = ["calc/ops.inc"]"#;
+
+    #[test]
+    fn test_tool_step_parses_and_round_trips() {
+        let manifest = Manifest::from_str(&with_step(CALC_STEP, "")).unwrap();
+        let steps: Vec<_> = manifest.tool_steps().collect();
+        assert_eq!(steps.len(), 1);
+        let (index, step) = steps[0];
+        assert_eq!(index, 0);
+        assert_eq!(step.tool, "mkinc");
+        assert_eq!(step.args, vec!["{input}", "{output}"]);
+        assert_eq!(step.inputs, vec!["ops.def"]);
+        assert_eq!(step.outputs, vec!["calc/ops.inc"]);
+        assert!(!step.depfile);
+        assert!(manifest.templates().is_empty());
+        assert_eq!(step.label(index), "[[generate]] step 1 (`calc/ops.inc`)");
+
+        let text = manifest.to_toml_string().unwrap();
+        assert!(!text.contains("depfile"), "{text}");
+        let again = Manifest::from_str(&text).unwrap();
+        assert_eq!(again.generate, manifest.generate);
+    }
+
+    /// The `llvm-tblgen` example of ADR 0006 section 2 loads, with a
+    /// template before it: both forms in one table, in order.
+    #[test]
+    fn test_tblgen_step_with_a_template_loads() {
+        let step = r#"tool = "mkinc"
+args = ["-gen-intrinsic-enums", "-I", "{root}/include/llvm/IR", "-I", "{root}/include",
+        "-I", "{dep:llvm}/include", "{input}", "-o", "{output}", "-d", "{depfile}",
+        "--x={{literal}}", "{gen}"]
+inputs = ["include/llvm/IR/Intrinsics.td", "{dep:llvm}/include/llvm/CodeGen/ValueTypes.td"]
+outputs = ["llvm/IR/IntrinsicEnums.inc"]
+depfile = true"#;
+        let manifest = Manifest::from_str(&with_step(
+            &step.replace("{input}", "{inputs}"),
+            "[[generate]]\ntemplate = \"cfg.h.in\"\noutput = \"cfg.h\"",
+        ))
+        .unwrap();
+        assert_eq!(manifest.templates().len(), 1);
+        let (index, step) = manifest.tool_steps().next().unwrap();
+        assert_eq!(index, 1);
+        assert!(step.depfile);
+        let again = Manifest::from_str(&manifest.to_toml_string().unwrap()).unwrap();
+        assert_eq!(again.generate, manifest.generate);
+    }
+
+    /// Acceptance 5 (ADR 0006): an unknown placeholder and a tool not in
+    /// [build-dependencies] fail loading, naming the step and the value.
+    #[test]
+    fn test_tool_step_errors_name_the_step_and_the_value() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"tool = "mkinc"
+args = ["{inptu}"]
+inputs = ["ops.def"]
+outputs = ["calc/ops.inc"]"#,
+                "[[generate]] step 1 (`calc/ops.inc`): argument `{inptu}` uses the unknown \
+                 placeholder `{inptu}`",
+            ),
+            (
+                r#"tool = "yacc"
+outputs = ["calc/ops.inc"]"#,
+                "[[generate]] step 1 (`calc/ops.inc`): tool `yacc` is not a key of \
+                 [build-dependencies]",
+            ),
+            (
+                r#"tool = "mkinc"
+args = ["-o{outputs}"]
+outputs = ["a.inc"]"#,
+                "argument `-o{outputs}` uses `{outputs}` inside a longer argument",
+            ),
+            (
+                r#"tool = "mkinc"
+args = ["{input}"]
+inputs = ["a.def", "b.def"]
+outputs = ["a.inc"]"#,
+                "argument `{input}` uses `{input}`, which is the only declared input, and \
+                 the step declares 2",
+            ),
+            (
+                r#"tool = "mkinc"
+args = ["{output}"]
+outputs = ["a.inc", "b.inc"]"#,
+                "uses `{output}`, which is the only declared output, and the step declares 2",
+            ),
+            (
+                r#"tool = "mkinc"
+args = ["-d", "{depfile}"]
+outputs = ["a.inc"]"#,
+                "argument `{depfile}` uses `{depfile}`, but the step does not set \
+                 `depfile = true`",
+            ),
+            (
+                r#"tool = "mkinc"
+outputs = ["a.inc"]
+depfile = true"#,
+                "sets `depfile = true`, but no argument passes `{depfile}`",
+            ),
+            (
+                r#"tool = "mkinc"
+args = ["{dep:zlib}/include"]
+outputs = ["a.inc"]"#,
+                "uses `{dep:zlib}`, but `zlib` is not a key of this package's",
+            ),
+            (
+                r#"tool = "mkinc"
+args = ["{dep:winonly}/x"]
+outputs = ["a.inc"]"#,
+                "`winonly` is declared only in [target.*.dependencies]",
+            ),
+            (
+                r#"tool = "mkinc"
+args = ["a{b"]
+outputs = ["a.inc"]"#,
+                "argument `a{b` has a `{` with no closing `}`",
+            ),
+            (
+                r#"tool = "mkinc"
+args = ["a}b"]
+outputs = ["a.inc"]"#,
+                "argument `a}b` has a `}` with no opening `{`",
+            ),
+            (
+                r#"tool = "mkinc"
+outputs = []"#,
+                "[[generate]] step 1 (no outputs): `outputs` is empty",
+            ),
+            (
+                r#"tool = "mkinc"
+outputs = ["../x.inc"]"#,
+                "step 1 (`../x.inc`): output `../x.inc` contains `..`",
+            ),
+            (
+                r#"tool = "mkinc"
+inputs = ["/etc/x.def"]
+outputs = ["a.inc"]"#,
+                "input `/etc/x.def` is absolute",
+            ),
+            (
+                r#"tool = "mkinc"
+inputs = ["src/../../x.def"]
+outputs = ["a.inc"]"#,
+                "input `src/../../x.def` contains `..`",
+            ),
+            (
+                r#"tool = "mkinc"
+inputs = ["defs/*.def"]
+outputs = ["a.inc"]"#,
+                "input `defs/*.def` has a glob character",
+            ),
+            (
+                r#"tool = "mkinc"
+inputs = ["build/debug/x.def"]
+outputs = ["a.inc"]"#,
+                "input `build/debug/x.def` is under `build/`",
+            ),
+            (
+                r#"tool = "mkinc"
+inputs = ["{dep:llvm}/build/x.td"]
+outputs = ["a.inc"]"#,
+                "input `{dep:llvm}/build/x.td` is under `build/`",
+            ),
+            (
+                r#"tool = "mkinc"
+inputs = ["{dep:nope}/x.td"]
+outputs = ["a.inc"]"#,
+                "input `{dep:nope}/x.td` uses `{dep:nope}`, but `nope` is not a key",
+            ),
+            (
+                r#"tool = "mkinc"
+inputs = ["{root}/x.td"]
+outputs = ["a.inc"]"#,
+                "input `{root}/x.td` has a placeholder",
+            ),
+        ];
+        let winonly = "[target.'cfg(windows)'.dependencies]\nwinonly = { path = \"../w\" }";
+        for (step, message) in cases {
+            let err = load_err(&with_step(step, winonly));
+            assert!(err.contains(message), "{step}\n-> {err}");
+        }
+        // Literal braces are not placeholders.
+        Manifest::from_str(&with_step(
+            "tool = \"mkinc\"\nargs = [\"{{x}}\", \"}}{{\"]\noutputs = [\"a.inc\"]",
+            "",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn test_generate_entry_is_one_form_or_the_other() {
+        let cases = [
+            (
+                "template = \"a.h.in\"\ntool = \"mkinc\"\noutput = \"a.h\"",
+                "either `template`",
+            ),
+            (
+                "template = \"a.h.in\"\noutput = \"a.h\"\nargs = [\"x\"]",
+                "sets `args`, which only a step with `tool` has",
+            ),
+            (
+                "tool = \"mkinc\"\noutput = \"a.h\"",
+                "a step with `tool` lists the files it writes in `outputs`",
+            ),
+            ("tool = \"mkinc\"", "missing field `outputs`"),
+            ("template = \"a.h.in\"", "missing field `output`"),
+            // As ADR 0003 reported it.
+            ("output = \"a.h\"", "missing field `template`"),
+            ("outputs = [\"a.h\"]", "missing field `tool`"),
+        ];
+        for (entry, message) in cases {
+            let err = Manifest::from_str(&with_step(entry, ""))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(message), "{entry}\n-> {err}");
+        }
+        let err = Manifest::from_str(&manifest_with("[[generate]]"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs `template` (with `output`"), "{err}");
+    }
+
+    /// Templates and steps write into one generated include directory.
+    #[test]
+    fn test_template_and_step_outputs_share_one_namespace() {
+        let err = load_err(&with_step(
+            "tool = \"mkinc\"\noutputs = [\"cfg/X.h\"]",
+            "[[generate]]\ntemplate = \"a.h.in\"\noutput = \"cfg/x.h\"",
+        ));
+        assert!(
+            err.contains(
+                "output `cfg/X.h` is written by two entries (template `a.h.in` and \
+                 [[generate]] step 2 (`cfg/X.h`)"
+            ),
+            "{err}"
+        );
+        let err = load_err(&with_step(
+            "tool = \"mkinc\"\noutputs = [\"a.inc\", \"./a.inc\"]",
+            "",
+        ));
+        assert!(
+            err.contains("output `./a.inc` is written by two entries"),
+            "{err}"
+        );
+    }
+
+    /// A name in [build-dependencies] and [dependencies] is one package.
+    #[test]
+    fn test_build_dependency_shares_names_with_dependencies() {
+        // The same package both ways loads.
+        Manifest::from_str(&manifest_with(
+            r#"[dependencies]
+support = { git = "https://example.com/support.git", version = "^1" }
+
+[build-dependencies]
+support = { git = "https://example.com/support", version = "^1.2" }"#,
+        ))
+        .unwrap();
+        let err = load_err(&manifest_with(
+            r#"[dependencies]
+mkinc = { path = "../a" }
+
+[build-dependencies]
+mkinc = { path = "../b" }"#,
+        ));
+        assert!(
+            err.contains(
+                "dependency `mkinc` is declared as different packages in [build-dependencies] \
+                 and [dependencies]"
+            ),
+            "{err}"
+        );
+        let err = load_err(&manifest_with(
+            r#"[target.'cfg(unix)'.dependencies]
+mkinc = { git = "https://example.com/other" }
+
+[build-dependencies]
+mkinc = { git = "https://example.com/mkinc" }"#,
+        ));
+        assert!(
+            err.contains("[build-dependencies] and [target.'cfg(unix)'.dependencies]"),
+            "{err}"
+        );
+        let err = load_err(&manifest_with(
+            "[build-dependencies]\nmkinc = { path = \"../m\", optional = true }",
+        ));
+        assert!(err.contains("`mkinc` is `optional`"), "{err}");
+        let err = load_err(&manifest_with("[build-dependencies]\n\"..\" = \"^1\""));
+        assert!(err.contains(".."), "{err}");
     }
 
     #[test]

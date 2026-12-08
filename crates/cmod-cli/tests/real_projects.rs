@@ -3037,3 +3037,266 @@ fn test_real_github_nlohmann_json_resolve() {
         "lockfile should contain json entry"
     );
 }
+
+// ─── ADR 0006: build-dependencies in the lock ───────────────────────────────
+
+/// `app -> calc (git) -> mkinc (git, build-dependency)` as local git
+/// repositories, `app` resolved. Returns `app`'s directory.
+fn setup_calc_with_tool(dir: &Path) -> PathBuf {
+    let package = |name: &str, ty: &str, rest: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n[toolchain]\n\
+             compiler = \"clang\"\ncxx_standard = \"20\"\n\n[build]\ntype = \"{ty}\"\n{rest}"
+        )
+    };
+    let mkinc = dir.join("mkinc");
+    create_local_git_repo(
+        &mkinc,
+        &[
+            ("cmod.toml", &package("mkinc", "binary", "")),
+            ("src/main.cpp", "int main() { return 0; }\n"),
+        ],
+        &[("v1.0.0", &[])],
+    );
+    let calc_toml = package(
+        "calc",
+        "static-lib",
+        &format!(
+            "\n[build-dependencies]\nmkinc = {{ git = \"{}\", version = \"^1\" }}\n",
+            local_file_url(&mkinc)
+        ),
+    );
+    create_local_git_repo(
+        &dir.join("calc"),
+        &[
+            ("cmod.toml", &calc_toml),
+            ("src/calc.cpp", "int calc() { return 2; }\n"),
+        ],
+        &[("v1.0.0", &[])],
+    );
+    let app = dir.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        package(
+            "app",
+            "binary",
+            &format!(
+                "\n[dependencies]\ncalc = {{ git = \"{}\", version = \"^1\" }}\n",
+                local_file_url(&dir.join("calc"))
+            ),
+        ),
+    )
+    .unwrap();
+    fs::write(app.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+    app
+}
+
+/// ADR 0006 acceptance 7: a resolve without a lock and a re-resolve write
+/// the same file, with `mkinc` in it and `calc`'s entry naming it in
+/// `build_deps`; without `mkinc`'s entry, `--locked` says the lock is out
+/// of date. The readers of the lock see the build edge: `deps --tree`
+/// marks it, `sbom` excludes `mkinc` from what ships, `audit` and `vendor`
+/// include it.
+#[test]
+fn test_real_git_build_dependencies_are_locked() {
+    let tmp = TempDir::new().unwrap();
+    let app = setup_calc_with_tool(tmp.path());
+    let lock_path = app.join("cmod.lock");
+
+    let output = run_cmod_with_local_git(&app, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let first = fs::read_to_string(&lock_path).unwrap();
+    let lock = cmod_core::lockfile::Lockfile::from_str(&first).unwrap();
+    let names: Vec<&str> = lock.packages.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["calc", "mkinc"]);
+    let calc = lock.find_package("calc").unwrap();
+    assert_eq!(calc.build_deps, ["mkinc"]);
+    assert!(calc.deps.is_empty());
+    assert!(first.contains("build_deps = [\"mkinc\"]"), "{first}");
+    lock.verify_integrity().unwrap();
+
+    let output = run_cmod_with_local_git(&app, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+    let output = run_cmod_with_local_git(&app, &["--locked", "resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // deps --tree: the tool under `calc`, marked.
+    let output = run_cmod(&app, &["deps", "--tree"]);
+    let tree = stdout(&output);
+    assert!(
+        tree.contains("└── calc v1.0.0\n    └── mkinc v1.0.0 (build)"),
+        "{tree}"
+    );
+
+    // sbom: `mkinc` is excluded from what `app` ships; `calc` is not.
+    let output = run_cmod(&app, &["sbom"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let bom: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let scope = |name: &str| {
+        bom["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .map(|c| c["scope"].clone())
+            .unwrap()
+    };
+    assert_eq!(scope("mkinc"), "excluded");
+    assert!(scope("calc").is_null());
+
+    // audit and vendor cover the tool.
+    let output = run_cmod(&app, &["--verbose", "audit"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        report.contains("note: mkinc: package in lockfile"),
+        "{report}"
+    );
+    let output = run_cmod_with_local_git(&app, &["vendor", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(app.join("vendor/mkinc/cmod.toml").is_file());
+    fs::remove_dir_all(app.join("vendor")).unwrap();
+
+    // Without `mkinc`'s entry the lock is out of date.
+    let mut lock = cmod_core::lockfile::Lockfile::from_str(&first).unwrap();
+    lock.remove_package("mkinc");
+    lock.save(&lock_path).unwrap();
+    let output = run_cmod_with_local_git(&app, &["--locked", "resolve", "--untrusted"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("lockfile is outdated"),
+        "{}",
+        stderr(&output)
+    );
+    // A resolve completes it, as without a lock.
+    let output = run_cmod_with_local_git(&app, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+    fs::remove_file(&lock_path).unwrap();
+    fs::remove_dir_all(app.join("build")).unwrap();
+    let output = run_cmod_with_local_git(&app, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), first);
+
+    // The target build builds `calc` and never `mkinc` (no host builds yet).
+    if has_llvm_clang() {
+        let llvm = format!(
+            "/opt/homebrew/opt/llvm/bin:{}",
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(["build", "--untrusted", "--no-cache"])
+            .current_dir(&app)
+            .env("CMOD_ALLOW_LOCAL_GIT_URLS", "1")
+            .env("PATH", llvm)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(app.join("build/deps/calc/build").exists());
+        assert!(!app.join("build/deps/mkinc/build").exists());
+    }
+}
+
+/// ADR 0006 in a workspace: a member's build-dependency is locked under
+/// the workspace root, and the lock's readers treat it as a tool, as for
+/// a single package: `deps --tree` marks it, `sbom` excludes it and what
+/// only it reaches from what the workspace ships.
+#[test]
+fn test_real_git_workspace_member_build_dependencies_are_tools() {
+    let tmp = TempDir::new().unwrap();
+    let package = |name: &str, ty: &str, rest: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n[build]\ntype = \"{ty}\"\n{rest}"
+        )
+    };
+    let support = tmp.path().join("support");
+    create_local_git_repo(
+        &support,
+        &[("cmod.toml", &package("support", "static-lib", ""))],
+        &[("v1.0.0", &[])],
+    );
+    let mkinc = tmp.path().join("mkinc");
+    let mkinc_toml = package(
+        "mkinc",
+        "binary",
+        &format!(
+            "\n[dependencies]\nsupport = {{ git = \"{}\", version = \"^1\" }}\n",
+            local_file_url(&support)
+        ),
+    );
+    create_local_git_repo(
+        &mkinc,
+        &[
+            ("cmod.toml", &mkinc_toml),
+            ("src/main.cpp", "int main() { return 0; }\n"),
+        ],
+        &[("v1.0.0", &[])],
+    );
+    let lib = tmp.path().join("lib");
+    create_local_git_repo(
+        &lib,
+        &[("cmod.toml", &package("lib", "static-lib", ""))],
+        &[("v1.0.0", &[])],
+    );
+    let ws = tmp.path().join("ws");
+    for (member, rest) in [
+        (
+            "calc",
+            format!(
+                "\n[build-dependencies]\nmkinc = {{ git = \"{}\", version = \"^1\" }}\n",
+                local_file_url(&mkinc)
+            ),
+        ),
+        (
+            "app",
+            format!(
+                "\n[dependencies]\nlib = {{ git = \"{}\", version = \"^1\" }}\n",
+                local_file_url(&lib)
+            ),
+        ),
+    ] {
+        fs::create_dir_all(ws.join(member).join("src")).unwrap();
+        fs::write(
+            ws.join(member).join("cmod.toml"),
+            package(member, "static-lib", &rest),
+        )
+        .unwrap();
+    }
+    fs::write(
+        ws.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"1.0.0\"\n\n[workspace]\nmembers = [\"calc\", \"app\"]\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_local_git(&ws, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod_with_local_git(&ws, &["--locked", "resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = run_cmod(&ws, &["deps", "--tree"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let tree = stdout(&output);
+    assert!(tree.contains("├── lib v1.0.0\n"), "{tree}");
+    assert!(
+        tree.contains("└── mkinc v1.0.0 (build)\n    └── support v1.0.0\n"),
+        "{tree}"
+    );
+
+    let output = run_cmod(&ws, &["sbom"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let bom: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let scope = |name: &str| {
+        bom["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .map(|c| c["scope"].clone())
+            .unwrap()
+    };
+    assert_eq!(scope("mkinc"), "excluded");
+    assert_eq!(scope("support"), "excluded");
+    assert!(scope("lib").is_null());
+}
