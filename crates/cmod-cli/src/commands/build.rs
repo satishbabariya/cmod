@@ -2171,7 +2171,10 @@ pub(crate) fn build_cfg_context(
 /// root's `[build]` folded in it, the packages its target uses and the
 /// features of each (see [`super::common::PackageCfg::root`]), from
 /// `cmod.lock` when there is one. Nothing is fetched: the walk reads git
-/// dependencies where they already are on disk.
+/// dependencies where they already are on disk, and only at the commits
+/// the lock pins ([`super::common::locked_checkout_on_disk`]): a checkout
+/// moved to another commit (as a refused `cmod update` may leave it) is
+/// not read, with a warning, so no step of an unlocked commit runs.
 pub(crate) fn root_package(
     config: &Config,
     features: &[String],
@@ -2187,11 +2190,19 @@ pub(crate) fn root_package(
         cfg,
         lockfile.as_ref(),
         |pkg| {
-            Ok(super::common::find_dep_on_disk(
-                &vendor_dir,
-                &deps_dir,
-                &pkg.name,
-            ))
+            let found = super::common::locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir);
+            if found.is_none() {
+                let on_disk = super::common::find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name);
+                if let Some(dir) = on_disk.filter(|d| d.join("cmod.toml").exists()) {
+                    shell.warn(format!(
+                        "{} in {} is not the commit cmod.lock locks, and is not read; run \
+                         `cmod build` to check out the locked commit",
+                        pkg.name,
+                        dir.display()
+                    ));
+                }
+            }
+            Ok(found)
         },
         shell,
         // These commands run no step without consent: `compile-commands`

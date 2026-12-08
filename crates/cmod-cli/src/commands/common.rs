@@ -1614,7 +1614,8 @@ pub fn collect_path_dep_artifacts(
 /// `bmi_ext` is the root backend's BMI extension, and each dependency's
 /// blocks are evaluated in `root`'s context with its own features, as for
 /// [`collect_path_dep_artifacts`]. As there, a dependency whose `cmod.toml`
-/// does not load is an error.
+/// does not load is an error. A dependency is read only at its locked
+/// commit ([`locked_checkout_on_disk`]): its steps may run.
 pub fn collect_dep_artifacts(
     config: &Config,
     root: &PackageCfg,
@@ -1630,7 +1631,7 @@ pub fn collect_dep_artifacts(
             continue;
         }
 
-        let find = || Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name));
+        let find = || Ok(locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir));
         let dep_dir = match root.packages.checkout(config, pkg, find)? {
             Some(d) if d.join("cmod.toml").exists() => d,
             _ => continue,
