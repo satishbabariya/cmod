@@ -356,6 +356,21 @@ pub(crate) fn generate_package_headers(
     // The tools first, built for the host.
     let mut steps: Vec<(usize, ToolStep)> =
         manifest.tool_steps().map(|(i, s)| (i, s.clone())).collect();
+    if !steps.is_empty() {
+        // Fail closed here, where the steps would run, whatever the walk
+        // before the build found (ADR 0006 section 9).
+        if origin == PackageOrigin::Fetched {
+            return Err(CmodError::SecurityViolation {
+                reason: format!(
+                    "{} is a fetched package and may not run [[generate]] tool steps \
+                     without consent ([security] build_tools), which arrives in a later \
+                     version of cmod",
+                    name
+                ),
+            });
+        }
+        gen.host.check_may_run(name, root, false)?;
+    }
     let tools = step_tools(manifest, root, &mut steps, shell, gen)?;
 
     for key in manifest.matched_configure_blocks(cfg)? {

@@ -668,6 +668,57 @@ impl HostBuilds {
         refuse_fetched(&self.build_time)
     }
 
+    /// Fail closed where code is about to run: the package in `dir` (named
+    /// `name`) may run its tool steps (`role` [`Role::RunsTools`]) or be
+    /// built as a tool only if the walk before the build found it in that
+    /// directory as a local package with that role. [`refuse_fetched`]
+    /// refused every fetched one then; this check does not depend on every
+    /// path into the build having been walked. A directory inside the
+    /// root's `build/deps/` or `vendor/` is fetched code whatever the walk
+    /// said.
+    pub fn check_may_run(&self, name: &str, dir: &Path, as_tool: bool) -> Result<(), CmodError> {
+        let dir = canonical(dir);
+        let what = if as_tool {
+            "built as a tool"
+        } else {
+            "run its [[generate]] tool steps"
+        };
+        let fetched_dirs = [
+            self.root.join("build").join("deps"),
+            self.root.join("vendor"),
+        ];
+        if fetched_dirs.iter().any(|f| dir.starts_with(canonical(f))) {
+            return Err(CmodError::SecurityViolation {
+                reason: format!(
+                    "{} in {} is fetched code and may not be {} without consent \
+                     ([security] build_tools), which arrives in a later version of cmod",
+                    name,
+                    dir.display(),
+                    what
+                ),
+            });
+        }
+        let checked = self.build_time.iter().any(|p| {
+            matches!(&p.origin, Origin::Local { dir: d } if canonical(d) == dir)
+                && p.roles.iter().any(|r| match r {
+                    Role::RunsTools => !as_tool,
+                    Role::Tool { .. } | Role::InClosureOf { .. } => as_tool,
+                })
+        });
+        if checked {
+            return Ok(());
+        }
+        Err(CmodError::SecurityViolation {
+            reason: format!(
+                "{} in {} was not checked as a local build-time package before the \
+                 build, so it may not be {}",
+                name,
+                dir.display(),
+                what
+            ),
+        })
+    }
+
     /// When the build has tool steps, check that it is native
     /// ([`check_native`]), before anything is built.
     pub fn check_native(&self, config: &Config) -> Result<(), CmodError> {
@@ -891,6 +942,7 @@ impl HostBuilds {
         shell: &Shell,
         opts: HostBuildOptions<'_>,
     ) -> Result<HostTool, CmodError> {
+        self.check_may_run(key, dir, true)?;
         let ctx = self.context()?;
         let mut config = Config::load_package(dir)?;
         let name = config.manifest.package.name.clone();
@@ -1432,6 +1484,50 @@ mod tests {
                 ),
                 "{at}: {err}"
             );
+        }
+    }
+
+    /// Where steps run and tools are built, the check fails closed: only a
+    /// directory the walk found as a local build-time package with the
+    /// matching role passes, and nothing under `build/deps/` or `vendor/`.
+    #[test]
+    fn running_code_needs_a_local_package_the_walk_checked() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write(
+            &t.join("app"),
+            "app",
+            &format!(
+                "[build-dependencies]\nmkinc = {{ path = \"../mkinc\" }}\n\n{}",
+                step("mkinc")
+            ),
+        );
+        write(&t.join("mkinc"), "mkinc", BINARY);
+        write(&t.join("other"), "other", BINARY);
+        write(&t.join("app/build/deps/x"), "x", BINARY);
+        write(&t.join("app/vendor/y"), "y", BINARY);
+        let config = Config::load(&t.join("app")).unwrap();
+        let cfg = CfgContext::platform(LINUX);
+        let packages = Arc::new(BuildPackages::new(&config, &cfg, None, |_| Ok(None)).unwrap());
+        let host = HostBuilds::new(&config, &cfg, packages, None).unwrap();
+
+        host.check_may_run("app", &t.join("app"), false).unwrap();
+        host.check_may_run("mkinc", &t.join("mkinc"), true).unwrap();
+        // The right package in the wrong role.
+        assert!(host.check_may_run("app", &t.join("app"), true).is_err());
+        assert!(host
+            .check_may_run("mkinc", &t.join("mkinc"), false)
+            .is_err());
+        // A package the walk never found.
+        let err = host
+            .check_may_run("other", &t.join("other"), true)
+            .unwrap_err();
+        assert!(matches!(err, CmodError::SecurityViolation { .. }), "{err}");
+        assert!(err.to_string().contains("was not checked"), "{err}");
+        // Fetched code, whatever the walk said.
+        for dir in ["app/build/deps/x", "app/vendor/y"] {
+            let err = host.check_may_run("x", &t.join(dir), false).unwrap_err();
+            assert!(err.to_string().contains("is fetched code"), "{dir}: {err}");
         }
     }
 
