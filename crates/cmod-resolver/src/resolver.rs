@@ -360,7 +360,7 @@ impl Resolver {
         }
 
         let url = Manifest::resolve_dep_url(name, dep);
-        let repo_dir = self.dep_repo_dir(name);
+        let repo_dir = self.dep_repo_dir(name)?;
 
         // The root pins this package: resolve it to the root's pin, then
         // check this declaration against that.
@@ -442,7 +442,7 @@ impl Resolver {
                     // A reused package is still followed: its own
                     // dependencies are resolved from its manifest at the
                     // locked commit, as without a lock.
-                    match locked_checkout(&url, &repo_dir, locked_pkg, offline)? {
+                    match locked_checkout(&url, &self.deps_dir, &repo_dir, locked_pkg, offline)? {
                         LockedCheckout::Ready => {
                             state
                                 .claims
@@ -493,7 +493,7 @@ impl Resolver {
         }
 
         // Fetch or clone the repository
-        let repo = git::fetch_repo(&url, &repo_dir)?;
+        let repo = git::fetch_checkout(&url, &self.deps_dir, &repo_dir)?;
 
         // TOFU trust verification: check that this dep's origin matches trust DB
         if !self.untrusted {
@@ -902,16 +902,17 @@ impl Resolver {
         {
             return None;
         }
-        let dir = self.dep_repo_dir(name);
+        let dir = self.dep_repo_dir(name).ok()?;
         let repo = git2::Repository::open(&dir).ok()?;
         let head = repo.head().ok()?.peel_to_commit().ok()?.id();
         (head.to_string() == commit).then_some(dir)
     }
 
-    /// Compute the local directory for a dependency's repo clone.
-    fn dep_repo_dir(&self, name: &str) -> PathBuf {
-        self.deps_dir
-            .join(cmod_core::types::sanitize_package_name_for_path(name))
+    /// Compute the local directory for a dependency's repo clone: one
+    /// directory directly in the deps dir, for a name that can name one
+    /// ([`cmod_core::types::check_dependency_name`]).
+    fn dep_repo_dir(&self, name: &str) -> Result<PathBuf, CmodError> {
+        dep_dir_in(&self.deps_dir, name)
     }
 
     /// The root manifest's version requirement on the git package `name`
@@ -1133,11 +1134,12 @@ enum LockedCheckout {
     Missing,
 }
 
-/// Check out the locked commit of `locked` in `repo_dir`: as it is when
-/// already there, from the objects on disk when they have it, or else
-/// fetched from `url` (except `offline`).
+/// Check out the locked commit of `locked` in `repo_dir`, its checkout in
+/// `deps_dir`: as it is when already there, from the objects on disk when
+/// they have it, or else fetched from `url` (except `offline`).
 fn locked_checkout(
     url: &str,
+    deps_dir: &Path,
     repo_dir: &Path,
     locked: &LockedPackage,
     offline: bool,
@@ -1172,12 +1174,20 @@ fn locked_checkout(
     if offline {
         return Ok(LockedCheckout::Offline);
     }
-    let repo = git::fetch_repo(url, repo_dir)?;
+    let repo = git::fetch_checkout(url, deps_dir, repo_dir)?;
     Ok(if at_commit(&repo)? {
         LockedCheckout::Ready
     } else {
         LockedCheckout::Missing
     })
+}
+
+/// The checkout directory of the package `name` in `deps_dir`, if `name`
+/// can name one ([`cmod_core::types::check_dependency_name`]).
+fn dep_dir_in(deps_dir: &Path, name: &str) -> Result<PathBuf, CmodError> {
+    cmod_core::types::check_dependency_name(name)
+        .map_err(|reason| CmodError::InvalidManifest { reason })?;
+    Ok(deps_dir.join(cmod_core::types::sanitize_package_name_for_path(name)))
 }
 
 /// Carry the lock entries of `deps` (the locked dependencies of `name`),
@@ -1213,7 +1223,7 @@ fn carry_locked_deps(
         let (local_path, source) = match repo_url.strip_prefix("path:") {
             Some(path) => (PathBuf::from(path), Source::LockedPath),
             None => (
-                deps_dir.join(cmod_core::types::sanitize_package_name_for_path(&dep)),
+                dep_dir_in(deps_dir, &dep)?,
                 Source::Git(normalize_repo_url(&repo_url)),
             ),
         };
@@ -2648,7 +2658,7 @@ mod tests {
     fn clone_as(upstream: &Path, resolver: &Resolver, name: &str) {
         clone_from(
             upstream,
-            &resolver.dep_repo_dir(name),
+            &resolver.dep_repo_dir(name).unwrap(),
             &format!("https://{name}"),
         );
     }
@@ -3088,7 +3098,7 @@ mod tests {
         let mut resolver = Resolver::new(tmp.path().join("deps"));
         let evil = tmp.path().join("upstream/evil");
         commit_tagged(&evil, &[("cmod.toml", &package_toml("zz", ""))], "v1.0.0");
-        clone_from(&evil, &resolver.dep_repo_dir("zz"), EVIL);
+        clone_from(&evil, &resolver.dep_repo_dir("zz").unwrap(), EVIL);
         upstream_package(
             tmp.path(),
             &resolver,
@@ -3139,6 +3149,63 @@ mod tests {
             )
             .unwrap();
         assert_eq!(lock.find_package("zz").unwrap().repo.as_deref(), Some(EVIL));
+    }
+
+    /// A dependency named `..` names the directory above the checkouts:
+    /// with `vendor/` as the checkouts' directory, the project itself,
+    /// whose own repository has another origin. It used to be replaced by
+    /// a clone of the dependency, deleting the project; the name now fails
+    /// the resolve, and the project is left as it was.
+    #[test]
+    fn test_resolve_never_replaces_the_directory_above_the_checkouts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("proj");
+        commit_tagged(&project, &[("NOTES.txt", "mine\n")], "v0.1.0");
+        git2::Repository::open(&project)
+            .unwrap()
+            .remote("origin", "https://example.invalid/other")
+            .unwrap();
+        let mut resolver = Resolver::new(project.join("vendor"));
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            DEP_A,
+            &[(
+                "cmod.toml",
+                &package_toml(
+                    "a",
+                    "[dependencies]\n\"..\" = { git = \"https://github.com/cmod-test/zzz\", \
+                     version = \"^1\" }\n",
+                ),
+            )],
+        );
+        let mut manifest = minimal_manifest();
+        manifest
+            .dependencies
+            .insert(DEP_A.to_string(), Dependency::Simple("^1".to_string()));
+
+        let err = resolver
+            .resolve(&manifest, None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'..'"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(project.join("NOTES.txt")).unwrap(),
+            "mine\n"
+        );
+        assert!(project.join(".git").is_dir());
+
+        // A root manifest made in code, which no loading checked.
+        let mut manifest = minimal_manifest();
+        manifest
+            .dependencies
+            .insert("..".to_string(), Dependency::Simple("^1".to_string()));
+        let err = resolver
+            .resolve(&manifest, None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'..'"), "{err}");
+        assert!(project.join("NOTES.txt").is_file());
     }
 
     /// `root -> {a, b}`, `a -> b`, where `b` has `v1.0.0` and `v1.1.0`.

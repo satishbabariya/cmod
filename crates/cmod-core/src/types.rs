@@ -135,6 +135,39 @@ pub fn sanitize_package_name_for_path(name: &str) -> String {
     name.replace(['/', '\\'], "_")
 }
 
+/// Check that the dependency name `name` names one directory of its own
+/// once sanitised ([`sanitize_package_name_for_path`]), as its checkout in
+/// `build/deps/` or `vendor/` does, on every platform: not empty, no `.` or
+/// `..` (or other all-dot) segment between `/` or `\`, no drive (`C:`), no
+/// control character, and no trailing `.` or space, which Windows drops.
+///
+/// `Err` says why, for an error naming the manifest.
+pub fn check_dependency_name(name: &str) -> Result<(), String> {
+    let why = if name.is_empty() {
+        Some("it is empty")
+    } else if name
+        .split(['/', '\\'])
+        .any(|segment| !segment.is_empty() && segment.chars().all(|c| c == '.'))
+    {
+        Some("it has a `.` or `..` segment")
+    } else if name.chars().any(char::is_control) {
+        Some("it has a control character")
+    } else if name.ends_with(['.', ' ']) {
+        Some("it ends in `.` or a space")
+    } else if matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
+        Some("it starts with a drive (`C:`)")
+    } else {
+        None
+    };
+    match why {
+        Some(why) => Err(format!(
+            "dependency name '{}' cannot name its directory in build/deps/: {}",
+            name, why
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The repository a git URL names, for comparing URLs: without the scheme
 /// (`https`, `http`, `ssh`, `git`, `file`) or a user, `git@host:path` as
 /// `host/path`, the host lower-cased, and no trailing `/` or `.git`.
@@ -542,6 +575,28 @@ mod tests {
             normalize_repo_url("file:///tmp/good"),
             normalize_repo_url("file:///tmp/evil")
         );
+    }
+
+    // ─── check_dependency_name ──────────────────────────────────
+
+    #[test]
+    fn check_dependency_name_takes_one_directory() {
+        for name in [
+            "fmt",
+            "github.com/fmtlib/fmt",
+            "github.com\\fmtlib\\fmt",
+            "https://github.com/fmtlib/fmt",
+            "my-lib_2",
+            "a.b",
+        ] {
+            assert!(check_dependency_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "", ".", "..", "...", "../x", "a/../b", "a/./b", "a\\..\\b", "./a", "C:", "c:x",
+            "Z:/x", "a.", "a ", "a\0b", "a\nb",
+        ] {
+            assert!(check_dependency_name(name).is_err(), "{name:?}");
+        }
     }
 
     // ─── ModuleId ───────────────────────────────────────────────

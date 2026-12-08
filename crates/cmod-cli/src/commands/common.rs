@@ -787,6 +787,9 @@ pub fn ensure_dep_on_disk(
     offline: bool,
     shell: &cmod_core::shell::Shell,
 ) -> Result<Option<PathBuf>, cmod_core::error::CmodError> {
+    // Its name names its directory: never `..` or a drive.
+    cmod_core::types::check_dependency_name(&pkg.name)
+        .map_err(|reason| CmodError::InvalidManifest { reason })?;
     // Try finding it on disk first
     if let Some(d) = find_dep_on_disk(vendor_dir, deps_dir, &pkg.name) {
         if d.join("cmod.toml").exists() {
@@ -848,7 +851,7 @@ pub fn ensure_dep_on_disk(
     );
 
     std::fs::create_dir_all(deps_dir)?;
-    let repo = cmod_resolver::git::fetch_repo(&repo_url, &dest)?;
+    let repo = cmod_resolver::git::fetch_checkout(&repo_url, deps_dir, &dest)?;
 
     let oid =
         git2::Oid::from_str(&commit_hex).map_err(|e| cmod_core::error::CmodError::GitError {

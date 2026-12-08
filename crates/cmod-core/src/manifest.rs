@@ -790,10 +790,24 @@ impl Manifest {
     }
 
     /// The checks loading runs, every problem reported at once: the
+    /// dependency names ([`crate::types::check_dependency_name`]), the
     /// `[target.*]` keys ([`Manifest::check_target_keys`]) and the
     /// generated headers ([`Manifest::check_generate`]).
     pub fn check(&self) -> Result<(), String> {
         let mut errors: Vec<String> = Vec::new();
+        // A dependency's name names its checkout directory.
+        let names = self
+            .dependencies
+            .keys()
+            .chain(self.dev_dependencies.keys())
+            .chain(self.build_dependencies.keys())
+            .chain(
+                self.target
+                    .values()
+                    .flat_map(|spec| spec.dependencies.keys()),
+            )
+            .chain(self.workspace.iter().flat_map(|ws| ws.dependencies.keys()));
+        errors.extend(names.filter_map(|name| crate::types::check_dependency_name(name).err()));
         if let Err(e) = self.check_target_keys() {
             errors.push(e);
         }
@@ -2757,6 +2771,34 @@ simd = []
             Err(CmodError::InvalidManifest { reason }) => reason,
             other => panic!("expected an invalid manifest, got {:?}", other.map(|_| ())),
         }
+    }
+
+    /// A dependency name names its directory in `build/deps/`: one that
+    /// cannot (`..`, a drive) stops the manifest from loading, in every
+    /// dependency table.
+    #[test]
+    fn test_load_rejects_dependency_names_that_are_not_a_directory() {
+        for table in [
+            "[dependencies]",
+            "[dev-dependencies]",
+            "[target.'cfg(unix)'.dependencies]",
+        ] {
+            for name in ["..", ".", "C:", "a/../b", ""] {
+                let err = load_err(&format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{table}\n\
+                     \"{name}\" = {{ git = \"https://example.com/x\", version = \"^1\" }}\n"
+                ));
+                assert!(
+                    err.contains(&format!("'{name}'")) && err.contains("dependency name"),
+                    "{table} {name}: {err}"
+                );
+            }
+        }
+        assert!(Manifest::from_str(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+             \"github.com/fmtlib/fmt\" = \"^10\"\n"
+        )
+        .is_ok());
     }
 
     #[test]

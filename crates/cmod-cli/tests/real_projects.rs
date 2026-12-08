@@ -2667,6 +2667,62 @@ fn test_real_git_root_optional_name_is_the_roots() {
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), evil_lock);
 }
 
+/// A dependency named `..`: a build without a lock in a project with
+/// `vendor/config.toml` resolves into `vendor/`, where `..` is the project
+/// itself, a repository of another origin. It used to be replaced by a
+/// clone, deleting the project; the name is now an error, and the project
+/// is left as it was.
+#[test]
+fn test_real_git_dependency_named_dot_dot_leaves_the_project() {
+    let tmp = TempDir::new().unwrap();
+    let zzz = tmp.path().join("zzz");
+    write_package(
+        &zzz,
+        "zzz",
+        "static-lib",
+        &[("z.cpp", "int z_f() { return 0; }\n")],
+        &[],
+    );
+    tag_v1(&zzz);
+    let aaa = tmp.path().join("aaa");
+    write_package(
+        &aaa,
+        "aaa",
+        "static-lib",
+        &[("a.cpp", "int a_f() { return 0; }\n")],
+        &[git_dep("\"..\"", &zzz)],
+    );
+    tag_v1(&aaa);
+    let proj = tmp.path().join("proj");
+    write_package(
+        &proj,
+        "proj",
+        "binary",
+        &[("main.cpp", "int main() { return 0; }\n")],
+        &[git_dep("aaa", &aaa)],
+    );
+    fs::write(proj.join("NOTES.txt"), "mine\n").unwrap();
+    create_local_git_repo(&proj, &[], &[]);
+    let output = Command::new("git")
+        .args(["remote", "add", "origin", "file:///elsewhere/other"])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    fs::create_dir_all(proj.join("vendor")).unwrap();
+    fs::write(proj.join("vendor/config.toml"), "").unwrap();
+
+    let output = run_cmod_with_local_git(&proj, &["build", "--untrusted"]);
+    let err = stderr(&output);
+    assert!(!output.status.success(), "{err}");
+    assert!(err.contains("'..'"), "{err}");
+    assert_eq!(
+        fs::read_to_string(proj.join("NOTES.txt")).unwrap(),
+        "mine\n"
+    );
+    assert!(proj.join(".git").is_dir() && proj.join("cmod.toml").is_file());
+}
+
 /// `cmod --locked build` checks the lock with the build's `--features`
 /// and `--no-default-features`, as `cmod --locked resolve` does with the
 /// same flags: it used to check with the default features, so a lock made
