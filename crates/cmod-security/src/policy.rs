@@ -247,35 +247,44 @@ impl Default for SecurityPolicy {
 
 /// Match a URL against a glob-like source pattern.
 ///
-/// Both are compared as the resolver compares repositories
-/// ([`normalize_repo_url`]), so a scheme, a user, `git@host:path`, the
-/// host's case and a trailing `/` or `.git` make no difference. Supports:
-/// - `github.com/*` → matches any repo on github.com
+/// Both are parsed strictly and compared as the resolver compares
+/// repositories ([`normalize_repo_url`]), so a scheme, a user,
+/// `git@host:path`, the host's case and a trailing `/` or `.git` make no
+/// difference, and then matched segment by segment: the host (with its
+/// port) exactly, then each path segment. Supports:
+/// - `github.com/*` → matches any repo on github.com (not `github.com.evil.com`)
 /// - `github.com/myorg/*` → matches any repo under myorg (not `myorg2`)
 /// - `*` → matches everything
 /// - Exact URL match
+///
+/// A `*` anywhere else (`github.com*`, `github.com/org*`) matches nothing,
+/// as does a URL or pattern that does not parse.
 fn source_matches_pattern(url: &str, pattern: &str) -> bool {
-    if pattern.trim() == "*" {
+    let pattern = pattern.trim();
+    if pattern == "*" {
         return true;
     }
-    // A URL or pattern that does not parse matches nothing.
     let Ok(url) = normalize_repo_url(url) else {
         return false;
     };
-
-    // Handle a trailing wildcard: `prefix/*` matches below `prefix`.
-    if let Some(prefix) = pattern.trim().strip_suffix('*') {
-        let Ok(normalized) = normalize_repo_url(prefix) else {
-            return false;
-        };
-        if prefix.ends_with('/') {
-            return url.starts_with(&format!("{}/", normalized));
-        }
-        return url.starts_with(&normalized);
+    // `prefix/*`: the repositories below `prefix`.
+    let (prefix, below) = match pattern.strip_suffix("/*") {
+        Some(prefix) => (prefix, true),
+        None => (pattern, false),
+    };
+    if prefix.contains('*') {
+        return false;
     }
-
-    // Exact match
-    normalize_repo_url(pattern).is_ok_and(|pattern| url == pattern)
+    let Ok(prefix) = normalize_repo_url(prefix) else {
+        return false;
+    };
+    let url: Vec<&str> = url.split('/').collect();
+    let prefix: Vec<&str> = prefix.split('/').collect();
+    if below {
+        url.len() > prefix.len() && url.starts_with(&prefix)
+    } else {
+        url == prefix
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +356,38 @@ mod tests {
             "https://github.com/MyOrg/lib",
             "github.com/myorg/*"
         ));
+    }
+
+    /// A pattern matches the strictly parsed host and path segment by
+    /// segment, never as a string prefix: `github.com*` used to match
+    /// `github.com.evil.com/...` and `github.com/org*` the repositories of
+    /// `org-evil`. A `*` that is not the whole last segment matches nothing,
+    /// and neither does a URL that does not parse.
+    #[test]
+    fn test_source_matches_pattern_by_host_and_segments() {
+        for (url, pattern) in [
+            ("https://github.com.evil.com/x", "github.com*"),
+            ("https://github.com:8443/x", "github.com*"),
+            ("https://github.com/myorg-evil/x", "github.com/myorg*"),
+            ("https://github.com/myorg/x", "github.com/my*/x"),
+            ("https://github.com/myorg", "github.com/myorg/*"),
+            ("https://github.com/myorg/../evil/x", "github.com/myorg/*"),
+            ("https://evil.com?@github.com/myorg/x", "github.com/myorg/*"),
+            ("git@evil.com:github.com/myorg/x", "github.com/myorg/*"),
+            ("https://github.com/myorg/x", "github.com/myorg/../*"),
+        ] {
+            assert!(!source_matches_pattern(url, pattern), "{url} {pattern}");
+        }
+        for (url, pattern) in [
+            ("https://github.com/myorg/x", "github.com/*"),
+            ("https://github.com/myorg/x", "github.com/myorg/*"),
+            ("https://github.com/myorg/sub/x", "github.com/myorg/*"),
+            ("git@GitHub.com:myorg/x.git", "https://github.com/myorg/*"),
+            ("https://github.com/myorg/x", "git@github.com:myorg/x"),
+            ("https://evil.com/x", "*"),
+        ] {
+            assert!(source_matches_pattern(url, pattern), "{url} {pattern}");
+        }
     }
 
     #[test]

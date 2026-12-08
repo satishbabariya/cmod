@@ -128,7 +128,7 @@ verify_checksums = true
 ```
 
 - `verify_checksums = true` — verify content hashes on every dependency fetch
-- `trusted_sources` — wildcard patterns for sources that bypass extra scrutiny. URLs and patterns are compared as the resolver compares repositories (no scheme or user, `git@host:path` as `host/path`, the host's case ignored, no trailing `/` or `.git`), and `org/*` matches the repositories under `org/` only
+- `trusted_sources` — wildcard patterns for sources that bypass extra scrutiny. URLs and patterns are compared as the resolver compares repositories (no scheme or user, `git@host:path` as `host/path`, the host's case ignored, no trailing `/` or `.git`), and matched by host and path segment: `github.com/*` matches the repositories on `github.com` (not `github.com.evil.com`), `org/*` the repositories under `org/` only, and `*` alone everything. A `*` anywhere else (`github.com*`, `org*`) matches nothing, and neither does a URL refused as ambiguous
 
 ## Publishing with Signatures
 
