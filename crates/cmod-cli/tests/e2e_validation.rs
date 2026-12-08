@@ -3620,7 +3620,10 @@ fn test_e2e_moved_checkout_prunes_stale_objects() {
 
     let obj_dir = moved.join("libs/dep/build/debug/obj");
     for entry in fs::read_dir(&obj_dir).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        let entry = entry.unwrap();
+        // Outputs are flat (#176): a subdirectory would hide stale objects.
+        assert!(entry.file_type().unwrap().is_file(), "{:?}", entry.path());
+        let name = entry.file_name().to_string_lossy().into_owned();
         assert!(
             !name.contains("first"),
             "stale object from the old location survived: {}",

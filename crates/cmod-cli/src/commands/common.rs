@@ -550,7 +550,7 @@ pub fn collect_module_bmis(
     }
     for source in sources {
         if let Ok(Some(mod_name)) = runner::extract_module_name(source) {
-            let sanitized = mod_name.replace(['.', ':', '/'], "_");
+            let sanitized = cmod_build::plan::sanitize_name(&mod_name);
             let bmi_path = bmi_dir.join(format!("{}.{}", sanitized, bmi_ext));
             if bmi_path.exists() {
                 bmis.insert(mod_name, bmi_path);
