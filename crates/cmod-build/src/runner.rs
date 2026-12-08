@@ -1193,7 +1193,6 @@ impl BuildRunner {
         &self,
         node: &BuildNode,
         plan: &BuildPlan,
-        pcm_map: &HashMap<String, PathBuf>,
         build_state: Option<&BuildState>,
         flags_hash: &str,
     ) -> Result<(NodeOutcome, NodeInputs), CmodError> {
@@ -1299,17 +1298,16 @@ impl BuildRunner {
                     }
                 }
 
-                // Pass all available PCMs — clang needs transitive module visibility
-                // (e.g., when a module re-exports partitions via `export import :part;`)
-                // Only pass PCMs that actually exist on disk to avoid races
-                // where a parallel Interface node is still writing a PCM file.
-                // Sorted, so the command line does not depend on hash order.
-                let mut all_pcms: Vec<(&str, &Path)> = pcm_map
+                // The BMIs of the interfaces this unit depends on, directly
+                // or through one, and every dependency's: the set
+                // compile_commands.json lists for the unit too. The plan's
+                // are built before this node runs, the dependencies' before
+                // the plan, so the set does not depend on scheduling.
+                let owned_bmis = plan.unit_bmis(node, &self.extra_pcm_paths);
+                let bmis: Vec<(&str, &Path)> = owned_bmis
                     .iter()
-                    .filter(|(_, path)| path.exists())
                     .map(|(name, path)| (name.as_str(), path.as_path()))
                     .collect();
-                all_pcms.sort();
 
                 for output in &node.outputs {
                     if let Some(parent) = output.parent() {
@@ -1322,7 +1320,7 @@ impl BuildRunner {
                 })?;
                 let compile_start = epoch_millis();
                 self.backend.compile(&crate::compiler::CompileUnit {
-                    bmis: &all_pcms,
+                    bmis: &bmis,
                     ..unit
                 })?;
 
@@ -1467,9 +1465,8 @@ impl BuildRunner {
 
         state.link_key = None;
         let _ = state.save(&plan.build_dir);
-        let pcm_map: HashMap<String, PathBuf> = plan.pcm_paths().into_iter().collect();
         for node in link_nodes {
-            self.execute_node(node, plan, &pcm_map, None, flags_hash)?;
+            self.execute_node(node, plan, None, flags_hash)?;
         }
         state.link_key = key;
         let _ = state.save(&plan.build_dir);
@@ -1506,12 +1503,6 @@ impl BuildRunner {
             .enumerate()
             .map(|(i, n)| (n.id.clone(), i))
             .collect();
-
-        // Compute PCM paths for dependency resolution during compilation.
-        // Include extra PCMs from workspace dependencies.
-        let mut pcm_map_inner: HashMap<String, PathBuf> = plan.pcm_paths().into_iter().collect();
-        pcm_map_inner.extend(self.extra_pcm_paths.clone());
-        let pcm_map: Arc<HashMap<String, PathBuf>> = Arc::new(pcm_map_inner);
 
         // For single-job or very small plans, use sequential execution
         if jobs <= 1 || compile_nodes.len() <= 1 {
@@ -1588,7 +1579,6 @@ impl BuildRunner {
                 let in_degree = Arc::clone(&in_degree);
                 let dependents = Arc::clone(&dependents);
                 let errors = Arc::clone(&errors);
-                let pcm_map = Arc::clone(&pcm_map);
                 let new_build_state = Arc::clone(&new_build_state);
                 let build_state = Arc::clone(&build_state);
                 let flags_hash = Arc::clone(&flags_hash);
@@ -1627,13 +1617,7 @@ impl BuildRunner {
 
                         let node = &plan.nodes[idx];
                         let mut failed = false;
-                        match self.execute_node(
-                            node,
-                            plan,
-                            &pcm_map,
-                            Some(&build_state),
-                            &flags_hash,
-                        ) {
+                        match self.execute_node(node, plan, Some(&build_state), &flags_hash) {
                             Ok((outcome, inputs)) => {
                                 let ms = outcome.time_ms();
                                 total_compile_ms.fetch_add(ms as usize, Ordering::Relaxed);
@@ -1803,8 +1787,6 @@ impl BuildRunner {
         self.clear_file_hashes();
         let build_state = BuildState::load(&plan.build_dir);
         let flags_hash = self.flags_hash();
-        let mut pcm_map: HashMap<String, PathBuf> = plan.pcm_paths().into_iter().collect();
-        pcm_map.extend(self.extra_pcm_paths.clone());
         let mut new_state = BuildState::default();
         let mut stats = BuildStats::default();
         let mut link_nodes = Vec::new();
@@ -1815,7 +1797,7 @@ impl BuildRunner {
                 continue;
             }
             let (outcome, inputs) =
-                self.execute_node(node, plan, &pcm_map, Some(&build_state), &flags_hash)?;
+                self.execute_node(node, plan, Some(&build_state), &flags_hash)?;
             let ms = outcome.time_ms();
             stats.node_timings.insert(node.id.clone(), ms);
             match outcome {

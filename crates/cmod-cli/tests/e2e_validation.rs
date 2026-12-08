@@ -5352,7 +5352,11 @@ fn assert_database_is_what_ran(
 
 /// Acceptance 12, Clang: each `compile_commands.json` entry's arguments are
 /// the argv the build ran for that unit, captured by a wrapper around
-/// clang++, for a `.c`, a `.S` and a `.s` unit.
+/// clang++: for a `.c`, a `.S` and a `.s` unit, and for module units, whose
+/// BMIs the build and the database take from one place. `n.cppm` imports
+/// nothing of the package, so it gets no BMI of the package's even when
+/// `m.pcm` is already on disk; `use_m.cpp` gets `m`'s and `use_dep.cpp`
+/// the path dependency's, after its include directory.
 #[cfg(unix)]
 #[test]
 fn test_e2e_compile_commands_are_what_the_build_ran() {
@@ -5373,17 +5377,39 @@ fn test_e2e_compile_commands_are_what_the_build_ran() {
     write_script(
         &wrapper,
         &format!(
-            "#!/bin/sh\ncase \" $* \" in *\" -c \"*)\n  \
+            "#!/bin/sh\ncase \" $* \" in *\" -c \"*|*\" --precompile \"*)\n  \
              {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{}';;\nesac\nexec '{}' \"$@\"\n",
             log.display(),
             real.display()
         ),
     );
+    let dep = tmp.path().join("dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::create_dir_all(dep.join("include")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n\n\
+         [module]\nname = \"dep\"\nroot = \"src/dep.cppm\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/dep.cppm"),
+        "export module dep;\nexport int dep_value() { return 3; }\n",
+    )
+    .unwrap();
+    fs::write(dep.join("include/dep.h"), "#define DEP_OFFSET 1\n").unwrap();
+
     let pkg = tmp.path().join("pkg");
     write_rebuild_manifest(
         &pkg,
         "argv",
-        "assembly = [\"a.S\", \"b.s\"]\nextra_flags = [\"-DUSER=1\"]\n",
+        &format!(
+            "assembly = [\"a.S\", \"b.s\"]\nextra_flags = [\"-DUSER=1\"]\n\n\
+             [dependencies]\ndep = {{ path = '{}' }}\n",
+            dep.display()
+        ),
     );
     let manifest = fs::read_to_string(pkg.join("cmod.toml")).unwrap();
     fs::write(
@@ -5398,6 +5424,26 @@ fn test_e2e_compile_commands_are_what_the_build_ran() {
     )
     .unwrap();
     fs::write(pkg.join("src/c.c"), "int c_value(void) { return USER; }\n").unwrap();
+    fs::write(
+        pkg.join("src/m.cppm"),
+        "export module m;\nexport int m_value() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/n.cppm"),
+        "export module n;\nexport int n_value() { return 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/use_m.cpp"),
+        "import m;\nint use_m() { return m_value(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/use_dep.cpp"),
+        "#include \"dep.h\"\nimport dep;\nint use_dep() { return dep_value() + DEP_OFFSET; }\n",
+    )
+    .unwrap();
 
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
@@ -5415,12 +5461,68 @@ fn test_e2e_compile_commands_are_what_the_build_ran() {
             .unwrap();
         assert!(output.status.success(), "{:?}: {}", args, stderr(&output));
     };
-    run(&["build"]);
+    // One job: `m.pcm` is on disk before `n.cppm` compiles.
+    run(&["build", "--jobs", "1"]);
     run(&["compile-commands"]);
-    let logged = logged_commands(&log);
-    assert_eq!(logged.len(), 3, "{logged:?}");
+    // An interface's second pass reads its BMI, not a source: the database
+    // lists the first.
+    let logged: Vec<Vec<String>> = logged_commands(&log)
+        .into_iter()
+        .filter(|c| !c.last().unwrap().ends_with(".pcm"))
+        .collect();
     let files = assert_database_is_what_ran(&pkg, &logged, |argv| argv.last().cloned().unwrap());
-    assert_eq!(files, ["a.S", "b.s", "c.c"]);
+    assert_eq!(
+        files,
+        [
+            "a.S",
+            "b.s",
+            "c.c",
+            "m.cppm",
+            "n.cppm",
+            "use_dep.cpp",
+            "use_m.cpp"
+        ]
+    );
+
+    let db: Vec<serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(pkg.join("compile_commands.json")).unwrap())
+            .unwrap();
+    let args_of = |name: &str| -> Vec<String> {
+        let entry = db
+            .iter()
+            .find(|e| e["file"].as_str().unwrap().ends_with(name))
+            .unwrap();
+        entry["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().replace('\\', "/"))
+            .collect()
+    };
+    let module_files = |name: &str| -> Vec<String> {
+        args_of(name)
+            .into_iter()
+            .filter_map(|a| {
+                let rest = a.strip_prefix("-fmodule-file=")?;
+                Some(rest.split('=').next().unwrap().to_string())
+            })
+            .collect()
+    };
+    assert_eq!(module_files("n.cppm"), ["dep"]);
+    assert_eq!(module_files("use_m.cpp"), ["dep", "m"]);
+    assert_eq!(module_files("use_dep.cpp"), ["dep"]);
+    assert!(module_files("c.c").is_empty());
+    assert!(module_files("a.S").is_empty());
+    let use_dep = args_of("use_dep.cpp");
+    let include = use_dep
+        .iter()
+        .position(|a| a.starts_with("-I") && a.ends_with("dep/include"))
+        .unwrap();
+    let bmi = use_dep
+        .iter()
+        .position(|a| a.starts_with("-fmodule-file=dep="))
+        .unwrap();
+    assert!(include < bmi, "{use_dep:?}");
 }
 
 /// Acceptance 12, MSVC: the `.asm` unit's entry is the ml64 command the
@@ -5511,23 +5613,26 @@ fn test_e2e_compile_commands_ml64_entry_is_what_the_build_ran() {
     // Acceptance 9: without ml64.exe next to cl, the build fails before
     // anything runs, naming the package, its manifest, the file and the
     // directory ml64 was looked for in.
+    // `cmod compile-commands` reports it the same way.
     fs::remove_file(bin.join("ml64.exe")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
-        .args(["--target", "x86_64-pc-windows-msvc", "build"])
-        .current_dir(&pkg)
-        .env("CXX", bin.join("cl"))
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let err = stderr(&output);
-    for part in [
-        "package `masm`",
-        "cmod.toml",
-        "f.asm",
-        "ml64.exe is not in",
-        &bin.display().to_string(),
-    ] {
-        assert!(err.contains(part), "{part}: {err}");
+    for command in ["build", "compile-commands"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(["--target", "x86_64-pc-windows-msvc", command])
+            .current_dir(&pkg)
+            .env("CXX", bin.join("cl"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{command}");
+        let err = stderr(&output);
+        for part in [
+            "package `masm`",
+            "cmod.toml",
+            "f.asm",
+            "ml64.exe is not in",
+            &bin.display().to_string(),
+        ] {
+            assert!(err.contains(part), "{command}: {part}: {err}");
+        }
     }
 }
 

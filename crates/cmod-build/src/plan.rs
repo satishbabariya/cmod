@@ -414,6 +414,43 @@ impl BuildPlan {
         names
     }
 
+    /// The BMIs `node` is compiled against, sorted by module name: those of
+    /// the interfaces of this plan it depends on, directly or through one
+    /// (importing a module that re-exports another, `export import :part;`,
+    /// needs that one's BMI too), and every BMI in `external`, those of the
+    /// dependencies, which are built before this plan runs. An external BMI
+    /// replaces one of this plan's of the same name. An assembly unit gets
+    /// none.
+    ///
+    /// The build and [`BuildPlan::compile_commands`] both take a unit's BMIs
+    /// from here, so the database lists the command the build runs
+    /// (ADR 0005, section 5). The set does not depend on which BMIs happen
+    /// to be on disk when the unit compiles.
+    pub fn unit_bmis(
+        &self,
+        node: &BuildNode,
+        external: &HashMap<String, PathBuf>,
+    ) -> Vec<(String, PathBuf)> {
+        if node.is_assembly() {
+            return Vec::new();
+        }
+        let pcm_paths = self.pcm_paths();
+        let mut bmis: BTreeMap<String, PathBuf> = self
+            .interface_closure(node)
+            .into_iter()
+            .filter_map(|name| {
+                let path = pcm_paths.get(&name)?.clone();
+                Some((name, path))
+            })
+            .collect();
+        bmis.extend(
+            external
+                .iter()
+                .map(|(name, path)| (name.clone(), path.clone())),
+        );
+        bmis.into_iter().collect()
+    }
+
     /// Generate a compile_commands.json-compatible list from this build plan.
     ///
     /// Each entry corresponds to a compilation step (interface,
@@ -421,17 +458,17 @@ impl BuildPlan {
     /// command the build runs for that unit, from the backend's
     /// [`CompilerBackend::unit_commands`] (ADR 0005): for a module
     /// interface under Clang, the first of its two commands, the one that
-    /// reads the source. The BMIs given are those of every interface the
-    /// node depends on, directly or through one: importing a module that
-    /// re-exports another (`export import :part;`) needs that one's BMI
-    /// too. Fails when the backend cannot build a unit (assembly for
-    /// another compiler, MSVC without ml64).
+    /// reads the source. `external` holds the dependencies' BMIs, as the
+    /// build's runner is given them; each unit gets the BMIs of
+    /// [`BuildPlan::unit_bmis`], as in the build. Fails when the backend
+    /// cannot build a unit (assembly for another compiler, MSVC without
+    /// ml64).
     pub fn compile_commands(
         &self,
         backend: &dyn CompilerBackend,
         project_root: &Path,
+        external: &HashMap<String, PathBuf>,
     ) -> Result<Vec<CompileCommand>, CmodError> {
-        let pcm_paths = self.pcm_paths();
         let mut commands = Vec::new();
 
         for node in &self.nodes {
@@ -441,15 +478,8 @@ impl BuildPlan {
             let Some(unit) = node.compile_unit() else {
                 continue;
             };
-            let closure: Vec<(String, &PathBuf)> = self
-                .interface_closure(node)
-                .into_iter()
-                .filter_map(|name| {
-                    let path = pcm_paths.get(&name)?;
-                    Some((name, path))
-                })
-                .collect();
-            let bmis: Vec<(&str, &Path)> = closure
+            let owned = self.unit_bmis(node, external);
+            let bmis: Vec<(&str, &Path)> = owned
                 .iter()
                 .map(|(name, path)| (name.as_str(), path.as_path()))
                 .collect();
@@ -963,7 +993,9 @@ mod tests {
         )
         .unwrap();
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
-        let commands = plan.compile_commands(&backend, Path::new("/p")).unwrap();
+        let commands = plan
+            .compile_commands(&backend, Path::new("/p"), &HashMap::new())
+            .unwrap();
         assert_eq!(commands.len(), 2);
         for (command, node) in commands.iter().zip(&plan.nodes) {
             let expected = backend
@@ -1165,7 +1197,7 @@ mod tests {
 
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
         let commands = plan
-            .compile_commands(&backend, Path::new("/project"))
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
             .unwrap();
 
         // Should have 2 entries (interface + implementation), not the link node
@@ -1213,7 +1245,7 @@ mod tests {
         .unwrap();
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
         let commands = plan
-            .compile_commands(&backend, Path::new("/project"))
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
             .unwrap();
         let app = commands.iter().find(|c| c.file == "src/app.cppm").unwrap();
         let module_files: Vec<&String> = app
@@ -1224,6 +1256,79 @@ mod tests {
         assert_eq!(module_files.len(), 2, "{:?}", app.arguments);
         assert!(module_files[0].starts_with("-fmodule-file=base="));
         assert!(module_files[1].starts_with("-fmodule-file=mid="));
+    }
+
+    /// A unit's BMIs are its interface closure and every dependency BMI,
+    /// sorted by name, and nothing else of the plan's: an interface that
+    /// imports nothing of the package gets none of its BMIs, whatever is
+    /// on disk. The database lists the same set.
+    #[test]
+    fn test_unit_bmis_are_the_closure_and_the_dependencies() {
+        let mut graph = ModuleGraph::new();
+        for (name, kind, imports) in [
+            ("m", ModuleUnitKind::InterfaceUnit, vec![]),
+            ("n", ModuleUnitKind::InterfaceUnit, vec![]),
+            (
+                "use_m",
+                ModuleUnitKind::LegacyUnit,
+                vec!["m".to_string(), "dep".to_string()],
+            ),
+        ] {
+            graph.add_node(ModuleNode {
+                id: name.to_string(),
+                name: name.to_string(),
+                kind,
+                source: PathBuf::from(format!("src/{}.cpp", name)),
+                package: "test".to_string(),
+                imports,
+                partition_of: None,
+            });
+        }
+        let plan = BuildPlan::from_graph(
+            &graph,
+            &PathBuf::from("/tmp/build"),
+            "x86_64-unknown-linux-gnu",
+            Profile::Debug,
+            BuildType::Binary,
+            None,
+            "pcm",
+        )
+        .unwrap();
+        let external = HashMap::from([
+            ("zdep".to_string(), PathBuf::from("/d/zdep.pcm")),
+            ("dep".to_string(), PathBuf::from("/d/dep.pcm")),
+        ]);
+        let names = |file: &str| -> Vec<String> {
+            let node = plan
+                .nodes
+                .iter()
+                .find(|n| n.source.as_deref() == Some(Path::new(file)))
+                .unwrap();
+            plan.unit_bmis(node, &external)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(names("src/n.cpp"), ["dep", "zdep"]);
+        assert_eq!(names("src/use_m.cpp"), ["dep", "m", "zdep"]);
+
+        let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
+        let commands = plan
+            .compile_commands(&backend, Path::new("/project"), &external)
+            .unwrap();
+        let n = commands.iter().find(|c| c.file == "src/n.cpp").unwrap();
+        let module_files: Vec<&String> = n
+            .arguments
+            .iter()
+            .filter(|a| a.starts_with("-fmodule-file="))
+            .collect();
+        assert_eq!(
+            module_files,
+            [
+                "-fmodule-file=dep=/d/dep.pcm",
+                "-fmodule-file=zdep=/d/zdep.pcm"
+            ]
+        );
     }
 
     #[test]
@@ -1252,7 +1357,7 @@ mod tests {
 
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
         let commands = plan
-            .compile_commands(&backend, Path::new("/project"))
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
             .unwrap();
 
         let json = serde_json::to_string_pretty(&commands).unwrap();
@@ -1290,7 +1395,7 @@ mod tests {
 
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
         let commands = plan
-            .compile_commands(&backend, Path::new("/project"))
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
             .unwrap();
 
         // Should only have 1 entry (the object node, not the link)
@@ -1367,7 +1472,7 @@ mod tests {
 
         let backend = crate::compiler::ClangBackend::new("20", Profile::Debug);
         let commands = plan
-            .compile_commands(&backend, Path::new("/project"))
+            .compile_commands(&backend, Path::new("/project"), &HashMap::new())
             .unwrap();
 
         assert_eq!(commands.len(), 2);
