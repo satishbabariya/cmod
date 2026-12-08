@@ -87,8 +87,12 @@ pub struct HostCheck<'a> {
 /// built (ADR 0006 section 5). `HOST_CXX`, when set, is the host driver;
 /// otherwise the target build's driver builds them:
 ///
-/// - **Clang** always can: the target driver, or `HOST_CXX`, gets
-///   `--target=<host triple>`, so a cross build needs nothing more.
+/// - **Clang** can in any build: the target driver, or `HOST_CXX`, gets
+///   `--target=<host triple>`. Without `HOST_TARGET` the host triple is
+///   the driver's default, which must then be the machine cmod runs on: a
+///   driver that defaults to a cross target (`aarch64-linux-gnu-clang++`,
+///   a config file) would build the tools for that target, to be run
+///   under emulation or not at all. It fails naming `HOST_TARGET`.
 /// - **GCC** has no `--target`: its `CXX` builds for one platform. Without
 ///   `HOST_CXX` the build must be native: `CXX` must build for the machine
 ///   cmod runs on (a cross `CXX` such as `aarch64-linux-gnu-g++` reports
@@ -110,7 +114,37 @@ pub fn check_host_build(
     target_driver_triple: impl FnOnce() -> Option<String>,
 ) -> Result<(), CmodError> {
     match check.compiler {
-        Compiler::Clang => Ok(()),
+        Compiler::Clang => {
+            if check.env.target.is_some() {
+                return Ok(());
+            }
+            let host = host_triple()?;
+            let platform = CfgContext::platform(&host);
+            let (arch, os) = check.machine;
+            if platform.arch() != arch || platform.os() != os {
+                return Err(CmodError::BuildFailed {
+                    reason: format!(
+                        "{} runs [[generate]] tool steps, and the host triple {} that {} \
+                         reports by default is not this machine ({}, {}): the tools would \
+                         be built for another machine; set {} to this machine's triple, or \
+                         {} to a driver that builds for it (ADR 0006)",
+                        check.package,
+                        host,
+                        check
+                            .env
+                            .cxx
+                            .as_deref()
+                            .unwrap_or(check.target_driver)
+                            .display(),
+                        arch,
+                        os,
+                        HOST_TARGET_VAR,
+                        HOST_CXX_VAR
+                    ),
+                });
+            }
+            Ok(())
+        }
         Compiler::Msvc => {
             let refusal = |what: String| CmodError::BuildFailed {
                 reason: format!(
@@ -489,15 +523,33 @@ mod tests {
     /// `--target=<host>`, or with `HOST_CXX`; nothing is asked.
     #[test]
     fn clang_builds_host_tools_native_and_cross() {
+        let native = || Ok("x86_64-unknown-linux-gnu".to_string());
         for env in [
             HostEnv::default(),
             HostEnv::from_vars(Some(OsStr::new("/opt/host/clang++")), None),
         ] {
             for target in [None, Some("aarch64-unknown-linux-gnu")] {
                 let c = check(&Compiler::Clang, &env, target, LINUX_X64, None);
-                check_host_build(&c, not_asked, driver_not_asked).unwrap();
+                check_host_build(&c, native, driver_not_asked).unwrap();
             }
         }
+        // A driver that defaults to a cross target would build the tools
+        // for it: refused, naming HOST_TARGET, unless HOST_TARGET is set.
+        let cross_default = || Ok("aarch64-unknown-linux-gnu".to_string());
+        for env in [
+            HostEnv::default(),
+            HostEnv::from_vars(Some(OsStr::new("/opt/host/clang++")), None),
+        ] {
+            let c = check(&Compiler::Clang, &env, None, LINUX_X64, None);
+            let err = check_host_build(&c, cross_default, driver_not_asked)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("HOST_TARGET"), "{err}");
+            assert!(err.contains("aarch64-unknown-linux-gnu"), "{err}");
+        }
+        let pinned = HostEnv::from_vars(None, Some(OsStr::new("x86_64-unknown-linux-gnu")));
+        let c = check(&Compiler::Clang, &pinned, None, LINUX_X64, None);
+        check_host_build(&c, not_asked, driver_not_asked).unwrap();
     }
 
     /// GCC: native with `CXX`; a cross build (another `--target`, a cross
