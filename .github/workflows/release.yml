@@ -4,9 +4,19 @@ on:
   push:
     tags:
       - "v*"
+  # Rebuild and publish an existing tag with this workflow file, e.g. when the
+  # run its push started could not (a retired runner image, an Actions outage).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release (e.g. v0.1.0-alpha.9)"
+        required: true
 
 permissions:
   contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -29,10 +39,10 @@ jobs:
           - target: x86_64-apple-darwin
             # Cross-compiled from the free arm64 runner — macos-*-large is a
             # premium-billed pool whose availability proved flaky (alpha.4).
-            os: macos-14
+            os: macos-26
             archive: tar.gz
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-26
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -42,6 +52,8 @@ jobs:
             archive: zip
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -69,20 +81,20 @@ jobs:
         shell: bash
         run: |
           cd target/${{ matrix.target }}/release
-          tar czf ../../../cmod-${{ github.ref_name }}-${{ matrix.target }}.tar.gz cmod
+          tar czf "../../../cmod-$TAG-${{ matrix.target }}.tar.gz" cmod
           cd ../../..
 
       - name: Package (zip)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          Compress-Archive -Path "target/${{ matrix.target }}/release/cmod.exe" -DestinationPath "cmod-${{ github.ref_name }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/cmod.exe" -DestinationPath "cmod-$env:TAG-${{ matrix.target }}.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: cmod-${{ matrix.target }}
-          path: cmod-${{ github.ref_name }}-${{ matrix.target }}.*
+          path: cmod-${{ env.TAG }}-${{ matrix.target }}.*
 
   release:
     name: Create Release
@@ -96,15 +108,16 @@ jobs:
 
       - name: Generate checksums
         run: |
-          sha256sum cmod-${{ github.ref_name }}-*.tar.gz cmod-${{ github.ref_name }}-*.zip > checksums-${{ github.ref_name }}.sha256
-          cat checksums-${{ github.ref_name }}.sha256
+          sha256sum "cmod-$TAG"-*.tar.gz "cmod-$TAG"-*.zip > "checksums-$TAG.sha256"
+          cat "checksums-$TAG.sha256"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
+          prerelease: ${{ contains(env.TAG, '-alpha') || contains(env.TAG, '-beta') || contains(env.TAG, '-rc') }}
           files: |
-            cmod-${{ github.ref_name }}-*.tar.gz
-            cmod-${{ github.ref_name }}-*.zip
-            checksums-${{ github.ref_name }}.sha256
+            cmod-${{ env.TAG }}-*.tar.gz
+            cmod-${{ env.TAG }}-*.zip
+            checksums-${{ env.TAG }}.sha256
