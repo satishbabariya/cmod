@@ -17,8 +17,170 @@ use crate::compiler::CompilerBackend;
 /// host compiler's default ([`host_triple`]).
 pub const HOST_TARGET_VAR: &str = "HOST_TARGET";
 
+/// The environment variable that names the compiler driver host tools are
+/// built with, instead of the target build's ([`HostEnv::cxx`]).
+pub const HOST_CXX_VAR: &str = "HOST_CXX";
+
 /// The record of a host build's tool, in its host directory.
 pub const TOOL_RECORD: &str = ".cmod-tool.json";
+
+/// What the environment says about host builds (ADR 0006 section 5): an
+/// empty value is unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostEnv {
+    /// `HOST_CXX`: the driver host tools are built with, of the build's
+    /// compiler family, instead of the target build's (`CXX`, or the
+    /// family's driver on `PATH`).
+    pub cxx: Option<PathBuf>,
+    /// `HOST_TARGET`: the host triple, instead of the host driver's
+    /// default ([`host_triple`]).
+    pub target: Option<String>,
+}
+
+impl HostEnv {
+    /// The values `HOST_CXX` and `HOST_TARGET` would have: trimmed, and
+    /// `None` when empty.
+    pub fn from_vars(cxx: Option<&OsStr>, target: Option<&OsStr>) -> Self {
+        let text = |v: Option<&OsStr>| {
+            v.map(|v| v.to_string_lossy().trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        HostEnv {
+            cxx: text(cxx).map(PathBuf::from),
+            target: text(target),
+        }
+    }
+
+    /// `HOST_CXX` and `HOST_TARGET` from cmod's environment.
+    pub fn from_env() -> Self {
+        Self::from_vars(
+            std::env::var_os(HOST_CXX_VAR).as_deref(),
+            std::env::var_os(HOST_TARGET_VAR).as_deref(),
+        )
+    }
+}
+
+/// What decides whether a build can build its host tools (ADR 0006
+/// section 5; see [`check_host_build`]).
+#[derive(Debug, Clone)]
+pub struct HostCheck<'a> {
+    /// The package whose tool steps need the tools, for messages.
+    pub package: &'a str,
+    /// The build's compiler family, which builds the tools too.
+    pub compiler: &'a Compiler,
+    /// `HOST_CXX` and `HOST_TARGET`.
+    pub env: &'a HostEnv,
+    /// `--target` or `[toolchain] target`; `None` for a native build.
+    pub explicit_target: Option<&'a str>,
+    /// The target build's driver (`CXX`, or the family's on `PATH`), for
+    /// messages.
+    pub target_driver: &'a Path,
+    /// The architecture and OS cmod runs on, as `std::env::consts` names
+    /// them (`aarch64`, `macos`).
+    pub machine: (&'a str, &'a str),
+    /// Under MSVC, the `Host<arch>` and target directories of the target
+    /// build's `cl.exe` ([`msvc_cl_arches`]).
+    pub msvc_cl: Option<(String, String)>,
+}
+
+/// Check, before anything is built, that the host tools of a build can be
+/// built (ADR 0006 section 5). `HOST_CXX`, when set, is the host driver;
+/// otherwise the target build's driver builds them:
+///
+/// - **Clang** always can: the target driver, or `HOST_CXX`, gets
+///   `--target=<host triple>`, so a cross build needs nothing more.
+/// - **GCC** has no `--target`: its `CXX` builds for one platform. Without
+///   `HOST_CXX` the build must be native: `CXX` must build for the machine
+///   cmod runs on (a cross `CXX` such as `aarch64-linux-gnu-g++` reports
+///   its target, so its own word is not enough) and for `HOST_TARGET` when
+///   that is set, and `--target` must be the host. Otherwise it fails
+///   naming `HOST_CXX`.
+/// - **MSVC** cross builds with tools are an error for good: a cross
+///   vcvars environment's `LIB` and `INCLUDE` are the target's, so a host
+///   `cl.exe` is not enough (ADR 0006, Open question 10). A `cl.exe` under
+///   `Host<a>\<b>` with `a` and `b` different is a cross environment
+///   whatever the target says, and `HOST_CXX` does not change that.
+///
+/// `host_triple` (the host triple, `HOST_TARGET` first) and
+/// `target_driver_triple` (what the target driver builds for when given no
+/// target) are asked only when needed.
+pub fn check_host_build(
+    check: &HostCheck<'_>,
+    host_triple: impl FnOnce() -> Result<String, CmodError>,
+    target_driver_triple: impl FnOnce() -> Option<String>,
+) -> Result<(), CmodError> {
+    match check.compiler {
+        Compiler::Clang => Ok(()),
+        Compiler::Msvc => {
+            let refusal = |what: String| CmodError::BuildFailed {
+                reason: format!(
+                    "{} runs [[generate]] tool steps, and {}: MSVC cross builds with tools are \
+                     not supported, as a cross environment's LIB and INCLUDE are the target's, \
+                     not the host's (ADR 0006); build the tools natively",
+                    check.package, what
+                ),
+            };
+            if let Some((host, target)) = check.msvc_cl.as_ref().filter(|(h, t)| h != t) {
+                return Err(refusal(format!(
+                    "cl.exe is a cross compiler (Host{}\\{})",
+                    host, target
+                )));
+            }
+            if let Some(target) = check.explicit_target {
+                let host = host_triple()?;
+                if !same_platform(target, &host) {
+                    return Err(refusal(format!(
+                        "this build is for {} while the host is {}",
+                        target, host
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Compiler::Gcc => {
+            if check.env.cxx.is_some() {
+                return Ok(());
+            }
+            let refusal = |why: String| CmodError::BuildFailed {
+                reason: format!(
+                    "{} runs [[generate]] tool steps, and {}: GCC builds host tools with CXX \
+                     only in a native build; set {} to a g++ that builds for this machine \
+                     (ADR 0006)",
+                    check.package, why, HOST_CXX_VAR
+                ),
+            };
+            let driver = check.target_driver.display();
+            if let Some(cxx) = target_driver_triple() {
+                let platform = CfgContext::platform(&cxx);
+                let (arch, os) = check.machine;
+                if platform.arch() != arch || platform.os() != os {
+                    return Err(refusal(format!(
+                        "CXX ({}) builds for {}, not for this machine ({}, {})",
+                        driver, cxx, arch, os
+                    )));
+                }
+                if let Some(host) = check.env.target.as_deref() {
+                    if !same_platform(&cxx, host) {
+                        return Err(refusal(format!(
+                            "CXX ({}) builds for {} while {} is {}",
+                            driver, cxx, HOST_TARGET_VAR, host
+                        )));
+                    }
+                }
+            }
+            if let Some(target) = check.explicit_target {
+                let host = host_triple()?;
+                if !same_platform(target, &host) {
+                    return Err(refusal(format!(
+                        "this build is for {} while the host is {}",
+                        target, host
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+}
 
 /// The first non-empty line `command` prints on stdout, trimmed, when it
 /// runs and succeeds.
@@ -279,6 +441,226 @@ mod tests {
         gcc.gxx_path = PathBuf::from("/nonexistent/g++");
         let err = host_triple(&gcc, None).unwrap_err().to_string();
         assert!(err.contains("-dumpmachine"), "{err}");
+    }
+
+    #[test]
+    fn host_env_trims_and_treats_empty_as_unset() {
+        let env = HostEnv::from_vars(
+            Some(OsStr::new(" /opt/host/clang++\n")),
+            Some(OsStr::new("x86_64-unknown-linux-gnu")),
+        );
+        assert_eq!(env.cxx, Some(PathBuf::from("/opt/host/clang++")));
+        assert_eq!(env.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(
+            HostEnv::from_vars(Some(OsStr::new("")), Some(OsStr::new(" "))),
+            HostEnv::default()
+        );
+    }
+
+    const LINUX_X64: (&str, &str) = ("x86_64", "linux");
+
+    fn check<'a>(
+        compiler: &'a Compiler,
+        env: &'a HostEnv,
+        explicit_target: Option<&'a str>,
+        machine: (&'a str, &'a str),
+        msvc_cl: Option<(&str, &str)>,
+    ) -> HostCheck<'a> {
+        HostCheck {
+            package: "calc",
+            compiler,
+            env,
+            explicit_target,
+            target_driver: Path::new("/usr/bin/c++"),
+            machine,
+            msvc_cl: msvc_cl.map(|(h, t)| (h.to_string(), t.to_string())),
+        }
+    }
+
+    fn not_asked() -> Result<String, CmodError> {
+        panic!("the host triple is not needed")
+    }
+
+    fn driver_not_asked() -> Option<String> {
+        panic!("the target driver is not needed")
+    }
+
+    /// Clang builds host tools in every build: with the target driver and
+    /// `--target=<host>`, or with `HOST_CXX`; nothing is asked.
+    #[test]
+    fn clang_builds_host_tools_native_and_cross() {
+        for env in [
+            HostEnv::default(),
+            HostEnv::from_vars(Some(OsStr::new("/opt/host/clang++")), None),
+        ] {
+            for target in [None, Some("aarch64-unknown-linux-gnu")] {
+                let c = check(&Compiler::Clang, &env, target, LINUX_X64, None);
+                check_host_build(&c, not_asked, driver_not_asked).unwrap();
+            }
+        }
+    }
+
+    /// GCC: native with `CXX`; a cross build (another `--target`, a cross
+    /// `CXX` even with a matching `--target`, or `HOST_TARGET` that `CXX`
+    /// does not build for) fails naming `HOST_CXX`, and passes with it.
+    #[test]
+    fn gcc_cross_builds_need_host_cxx() {
+        let gcc = Compiler::Gcc;
+        let none = HostEnv::default();
+        let native = || Some("x86_64-linux-gnu".to_string());
+        let host = || Ok("x86_64-linux-gnu".to_string());
+        // Native, with and without a --target naming the host.
+        check_host_build(
+            &check(&gcc, &none, None, LINUX_X64, None),
+            not_asked,
+            native,
+        )
+        .unwrap();
+        check_host_build(
+            &check(
+                &gcc,
+                &none,
+                Some("x86_64-unknown-linux-gnu"),
+                LINUX_X64,
+                None,
+            ),
+            host,
+            native,
+        )
+        .unwrap();
+
+        let refused = |c: HostCheck<'_>, cxx: Option<String>| {
+            let err = check_host_build(&c, || Ok(cxx.clone().unwrap()), || cxx.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("calc runs [[generate]] tool steps")
+                    && err.contains("set HOST_CXX to a g++ that builds for this machine"),
+                "{err}"
+            );
+            err
+        };
+        // Another target.
+        let err = refused(
+            check(
+                &gcc,
+                &none,
+                Some("aarch64-unknown-linux-gnu"),
+                LINUX_X64,
+                None,
+            ),
+            native(),
+        );
+        assert!(
+            err.contains(
+                "this build is for aarch64-unknown-linux-gnu while the host is x86_64-linux-gnu"
+            ),
+            "{err}"
+        );
+        // A cross CXX, which says its target, with a --target to match.
+        let err = refused(
+            check(
+                &gcc,
+                &none,
+                Some("aarch64-unknown-linux-gnu"),
+                LINUX_X64,
+                None,
+            ),
+            Some("aarch64-linux-gnu".into()),
+        );
+        assert!(
+            err.contains("CXX (/usr/bin/c++) builds for aarch64-linux-gnu, not for this machine (x86_64, linux)"),
+            "{err}"
+        );
+        // HOST_TARGET that CXX does not build for.
+        let env = HostEnv::from_vars(None, Some(OsStr::new("riscv64-unknown-linux-gnu")));
+        let err = refused(check(&gcc, &env, None, LINUX_X64, None), native());
+        assert!(
+            err.contains(
+                "builds for x86_64-linux-gnu while HOST_TARGET is riscv64-unknown-linux-gnu"
+            ),
+            "{err}"
+        );
+
+        // HOST_CXX builds them, whatever the target and CXX.
+        let host_cxx = HostEnv::from_vars(Some(OsStr::new("/usr/bin/g++-14")), None);
+        check_host_build(
+            &check(
+                &gcc,
+                &host_cxx,
+                Some("aarch64-unknown-linux-gnu"),
+                LINUX_X64,
+                None,
+            ),
+            not_asked,
+            driver_not_asked,
+        )
+        .unwrap();
+    }
+
+    /// MSVC: native with the environment as it is (and `HOST_CXX`); a
+    /// cross environment, or another target, fails for good, with
+    /// `HOST_CXX` too.
+    #[test]
+    fn msvc_cross_builds_with_tools_are_an_error() {
+        let msvc = Compiler::Msvc;
+        let win = ("x86_64", "windows");
+        let none = HostEnv::default();
+        let host_cxx = HostEnv::from_vars(Some(OsStr::new(r"C:\VC\bin\Hostx64\x64\cl.exe")), None);
+        let host = || Ok("x86_64-pc-windows-msvc".to_string());
+        for env in [&none, &host_cxx] {
+            check_host_build(
+                &check(&msvc, env, None, win, Some(("x64", "x64"))),
+                not_asked,
+                driver_not_asked,
+            )
+            .unwrap();
+            check_host_build(
+                &check(
+                    &msvc,
+                    env,
+                    Some("x86_64-pc-windows-msvc"),
+                    win,
+                    Some(("x64", "x64")),
+                ),
+                host,
+                driver_not_asked,
+            )
+            .unwrap();
+
+            let err = check_host_build(
+                &check(&msvc, env, None, win, Some(("x64", "arm64"))),
+                not_asked,
+                driver_not_asked,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("cl.exe is a cross compiler (Hostx64\\arm64)")
+                    && err.contains("MSVC cross builds with tools are not supported,"),
+                "{err}"
+            );
+            let err = check_host_build(
+                &check(
+                    &msvc,
+                    env,
+                    Some("aarch64-pc-windows-msvc"),
+                    win,
+                    Some(("x64", "x64")),
+                ),
+                host,
+                driver_not_asked,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(
+                    "this build is for aarch64-pc-windows-msvc while the host is \
+                     x86_64-pc-windows-msvc"
+                ) && err.contains("MSVC cross builds with tools are not supported,"),
+                "{err}"
+            );
+        }
     }
 
     /// The compiler on this machine, when there is one, reports a triple

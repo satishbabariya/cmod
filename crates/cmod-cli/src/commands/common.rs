@@ -82,8 +82,11 @@ impl PackageCfg {
     /// unconsented tool is not even fetched; then the checkouts of the
     /// fetched tools and their host closures are asked of `checkout` too,
     /// and consent is checked again with what they hold. Without consent,
-    /// `missing_consent` says whether that fails or warns. A cross build
-    /// with tool steps is refused.
+    /// `missing_consent` says whether that fails or warns. So does a build
+    /// with tool steps that cannot build their tools for the host
+    /// ([`super::host::HostBuilds::check_host`]: a GCC cross build without
+    /// `HOST_CXX`, an MSVC cross build); after a warning it builds no tool
+    /// and runs no step.
     pub fn root(
         config: &Config,
         cfg: CfgContext,
@@ -120,7 +123,7 @@ impl PackageCfg {
         if !(warned && again.is_err()) {
             consent(again)?;
         }
-        host.check_native(config)?;
+        consent(host.check_host(config))?;
         let features = FeaturePlan::new(config, &cfg, &packages)?;
         Ok(PackageCfg {
             cfg,
