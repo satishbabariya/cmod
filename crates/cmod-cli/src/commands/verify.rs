@@ -147,8 +147,12 @@ fn validate_lockfile(
 ) {
     shell.verbose("Checking", "lockfile...");
 
-    // The lockfile covers every target's dependencies, not only the host's.
-    let declared = config.manifest.all_dependencies();
+    // The lockfile covers every target's dependencies, not only the host's,
+    // and the build-dependencies (ADR 0006).
+    let mut declared = config.manifest.all_dependencies();
+    for (name, dep) in &config.manifest.build_dependencies {
+        declared.entry(name.clone()).or_insert_with(|| dep.clone());
+    }
     if declared.is_empty() {
         shell.verbose("Lockfile", "no dependencies to check");
         return;

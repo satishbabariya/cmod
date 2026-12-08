@@ -72,8 +72,12 @@ pub fn audit_dependencies(
         .map(|p| (p.name.as_str(), p))
         .collect();
 
-    // Check each declared dependency, every target's: all are locked.
-    let declared = manifest.all_dependencies();
+    // Check each declared dependency, every target's, and each
+    // build-dependency (ADR 0006): all are locked.
+    let mut declared = manifest.all_dependencies();
+    for (name, dep) in &manifest.build_dependencies {
+        declared.entry(name.clone()).or_insert_with(|| dep.clone());
+    }
     for (name, dep) in &declared {
         // Check if dependency is in lockfile
         if let Some(pkg) = locked.get(name.as_str()) {

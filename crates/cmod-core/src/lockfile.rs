@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::error::CmodError;
@@ -170,6 +170,52 @@ impl Lockfile {
     /// Check whether the lockfile contains any packages.
     pub fn is_empty(&self) -> bool {
         self.packages.is_empty()
+    }
+
+    /// The packages only host tools need (ADR 0006), for readers of the
+    /// lock: those reachable, through `deps` and `build_deps`, from a
+    /// build-dependency (`root_tools`, the root manifest's, or a package's
+    /// `build_deps`), and not through `deps` alone from what the target
+    /// builds: `root_deps` and every package no build edge reaches. A
+    /// package used both ways is not in it.
+    pub fn build_only_packages<'a>(
+        &'a self,
+        root_deps: impl IntoIterator<Item = &'a str>,
+        root_tools: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeSet<String> {
+        let closure = |seeds: Vec<&str>, follow_tools: bool| {
+            let mut seen = BTreeSet::new();
+            let mut todo = seeds;
+            while let Some(name) = todo.pop() {
+                let Some(pkg) = self.find_package(name) else {
+                    continue;
+                };
+                if seen.insert(name.to_string()) {
+                    todo.extend(pkg.deps.iter().map(String::as_str));
+                    if follow_tools {
+                        todo.extend(pkg.build_deps.iter().map(String::as_str));
+                    }
+                }
+            }
+            seen
+        };
+        let tools = self
+            .packages
+            .iter()
+            .flat_map(|p| p.build_deps.iter().map(String::as_str));
+        let host = closure(root_tools.into_iter().chain(tools).collect(), true);
+        if host.is_empty() {
+            return host;
+        }
+        let others = self
+            .packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .filter(|name| !host.contains(*name));
+        let target = closure(root_deps.into_iter().chain(others).collect(), false);
+        host.into_iter()
+            .filter(|name| !target.contains(name))
+            .collect()
     }
 
     /// Compute the integrity hash string from the package data.
@@ -543,5 +589,47 @@ mod tests {
     fn test_verify_integrity_no_hash_passes() {
         let lock = Lockfile::new();
         assert!(lock.verify_integrity().is_ok());
+    }
+
+    /// `app -> calc -[build]-> mkinc -> {support, shared}`, `calc ->
+    /// shared`, and the root's own tool `gen`: what only tools need is
+    /// `gen`, `mkinc` and `support`.
+    #[test]
+    fn test_build_only_packages() {
+        let pkg = |name: &str, deps: &[&str], build_deps: &[&str]| LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            source: None,
+            repo: None,
+            commit: None,
+            hash: None,
+            toolchain: None,
+            targets: BTreeMap::new(),
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            features: vec![],
+            build_deps: build_deps.iter().map(|d| d.to_string()).collect(),
+        };
+        let mut lock = Lockfile::new();
+        for p in [
+            pkg("calc", &["shared"], &["mkinc"]),
+            pkg("mkinc", &["support", "shared"], &[]),
+            pkg("support", &[], &[]),
+            pkg("shared", &[], &[]),
+            pkg("gen", &[], &[]),
+        ] {
+            lock.upsert_package(p);
+        }
+        let only = lock.build_only_packages(["calc"], ["gen"]);
+        assert_eq!(
+            only.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["gen", "mkinc", "support"]
+        );
+        // A tool the root also depends on is the target's too.
+        let only = lock.build_only_packages(["calc", "mkinc"], []);
+        assert!(only.is_empty(), "{only:?}");
+        // Without build edges, nothing is.
+        let mut plain = lock.clone();
+        plain.packages.iter_mut().for_each(|p| p.build_deps.clear());
+        assert!(plain.build_only_packages(["calc"], []).is_empty());
     }
 }
