@@ -7,6 +7,7 @@ use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, LockedToolchain, Lockfile};
 use cmod_core::manifest::{Dependency, DetailedDependency, Manifest};
 use cmod_core::types::normalize_repo_url;
+use cmod_core::types::BuildType;
 use cmod_security::trust::TrustDb;
 
 use crate::conditional::{resolve_transitive_features, FeatureConflict};
@@ -42,6 +43,25 @@ pub struct Resolver {
 
 /// How errors name the root manifest as a declarer.
 const ROOT_DECLARER: &str = "the root manifest";
+
+/// How errors name the root manifest as the declarer of a
+/// build-dependency (ADR 0006).
+const ROOT_BUILD_DECLARER: &str = "the root manifest's [build-dependencies]";
+
+/// Whether `from` is the root manifest, through either kind of edge.
+fn is_root(from: &str) -> bool {
+    from == ROOT_DECLARER || from == ROOT_BUILD_DECLARER
+}
+
+/// How errors name the package `name` as the declarer of a dependency
+/// (`'a'`), or of a build-dependency (`'a' [build-dependencies]`).
+fn declarer(name: &str, build: bool) -> String {
+    if build {
+        format!("'{}' [build-dependencies]", name)
+    } else {
+        format!("'{}'", name)
+    }
+}
 
 /// What a resolve has found so far.
 #[derive(Default)]
@@ -136,6 +156,8 @@ pub struct ResolvedDep {
     pub local_path: PathBuf,
     /// Transitive dependencies of this package.
     pub deps: Vec<String>,
+    /// The package's build-dependencies (ADR 0006): tools, not linked in.
+    pub build_deps: Vec<String>,
 }
 
 impl Resolver {
@@ -193,6 +215,12 @@ impl Resolver {
     /// `[target.*.dependencies]` block, of this manifest and of every
     /// dependency's, whatever they match: it is the same on every host and
     /// for every `--target`. The build picks the packages its target needs.
+    ///
+    /// `[build-dependencies]` (ADR 0006) are locked the same way, as
+    /// `build_deps`: one name is one package and one commit across both
+    /// kinds of edge. A build-dependency must be a binary with no
+    /// `shared-lib` in its host closure, and no package may need itself as
+    /// a tool ([`check_build_graph`]).
     pub fn resolve_with_features(
         &mut self,
         manifest: &Manifest,
@@ -222,6 +250,9 @@ impl Resolver {
         for name in manifest.all_dependencies().keys() {
             state.claim_dir(name, ROOT_DECLARER)?;
         }
+        for name in manifest.build_dependencies.keys() {
+            state.claim_dir(name, ROOT_BUILD_DECLARER)?;
+        }
 
         // Lock every target's dependencies, not only the host's or
         // `--target`'s (Cargo's rule): the lockfile must not depend on where
@@ -238,12 +269,21 @@ impl Resolver {
         self.root_reqs.clear();
         self.root_pins.clear();
         self.root_sources.clear();
-        for (name, dep) in &all_deps {
+        // A build-dependency is a package like any other (ADR 0006): one
+        // name, one package, whichever kind of edge declares it. Where the
+        // root declares a name both ways, the [dependencies] declaration
+        // steers it, and the other is checked against what it chose.
+        let build_deps: Vec<(&String, &Dependency)> = manifest
+            .build_dependencies
+            .iter()
+            .filter(|(name, _)| !all_deps.contains_key(*name))
+            .collect();
+        for (name, dep) in all_deps.iter().chain(build_deps.iter().copied()) {
             let source = declared_source(name, dep, Place::root())?;
             self.root_sources
                 .insert(name.clone(), (source, describe_declaration(name, dep)));
         }
-        for (name, dep) in &root_deps {
+        for (name, dep) in root_deps.iter().chain(&build_deps) {
             if dep.is_path() {
                 continue;
             }
@@ -274,6 +314,20 @@ impl Resolver {
                 &mut state,
             )?;
         }
+        // Then its build-dependencies, every one of them (no feature
+        // selects a tool), the same way.
+        for (name, dep) in &manifest.build_dependencies {
+            self.resolve_dep(
+                name,
+                dep,
+                manifest,
+                ROOT_BUILD_DECLARER,
+                Place::root(),
+                existing_lock,
+                offline,
+                &mut state,
+            )?;
+        }
         let resolved = state.resolved;
 
         // Gather dependency manifests for transitive feature resolution
@@ -286,6 +340,10 @@ impl Resolver {
                 dep_manifests.insert(name.clone(), Manifest::load(&manifest_path)?);
             }
         }
+
+        // Every build-dependency is a binary with no shared library in its
+        // host closure, and no package needs itself as a tool.
+        check_build_graph(manifest, &resolved, &dep_manifests)?;
 
         // Resolve transitive features across the dependency tree
         let transitive = resolve_transitive_features(
@@ -333,7 +391,7 @@ impl Resolver {
                 targets: BTreeMap::new(),
                 deps: dep.deps.clone(),
                 features: dep_features,
-                build_deps: Vec::new(),
+                build_deps: dep.build_deps.clone(),
             });
         }
 
@@ -365,7 +423,7 @@ impl Resolver {
         }
         // A name the root declares, even as an optional dependency no
         // feature enables, comes from what the root names.
-        if from != ROOT_DECLARER {
+        if !is_root(from) {
             if let Some((source, declaration)) = self.root_sources.get(name) {
                 if !same_source(source, &declared_source(name, dep, at)?) {
                     return Err(not_one_package(name, ROOT_DECLARER, declaration, from, dep));
@@ -395,7 +453,7 @@ impl Resolver {
 
         // The root pins this package: resolve it to the root's pin, then
         // check this declaration against that.
-        if from != ROOT_DECLARER {
+        if !is_root(from) {
             let pinned = self
                 .root_pins
                 .get(name)
@@ -453,7 +511,7 @@ impl Resolver {
             };
             if reuse {
                 if let Ok(locked_ver) = version::parse_version(&locked_pkg.version) {
-                    let reused = |deps: Vec<String>| ResolvedDep {
+                    let reused = |(deps, build_deps): (Vec<String>, Vec<String>)| ResolvedDep {
                         name: name.to_string(),
                         version: locked_ver.clone(),
                         repo_url: url.clone(),
@@ -461,6 +519,7 @@ impl Resolver {
                         hash: locked_pkg.hash.clone().unwrap_or_default(),
                         local_path: repo_dir.clone(),
                         deps,
+                        build_deps,
                     };
                     let claim = |repo_dir: Option<PathBuf>| Claim {
                         declarer: from.to_string(),
@@ -494,12 +553,14 @@ impl Resolver {
                         // dependencies: they are carried over from it.
                         LockedCheckout::Offline => {
                             state.claims.insert(name.to_string(), claim(None));
-                            state
-                                .resolved
-                                .insert(name.to_string(), reused(locked_pkg.deps.clone()));
+                            state.resolved.insert(
+                                name.to_string(),
+                                reused((locked_pkg.deps.clone(), locked_pkg.build_deps.clone())),
+                            );
                             carry_locked_deps(
                                 name,
                                 &locked_pkg.deps,
+                                &locked_pkg.build_deps,
                                 existing_lock,
                                 &self.deps_dir,
                                 &self.root_sources,
@@ -686,7 +747,7 @@ impl Resolver {
         );
 
         // Check for transitive dependencies by reading the dep's cmod.toml
-        let transitive_deps =
+        let (deps, build_deps) =
             self.resolve_manifest_deps(name, &repo_dir, _manifest, existing_lock, offline, state)?;
 
         state.resolved.insert(
@@ -698,7 +759,8 @@ impl Resolver {
                 commit: commit_oid.to_string(),
                 hash: content_hash,
                 local_path: repo_dir,
-                deps: transitive_deps,
+                deps,
+                build_deps,
             },
         );
 
@@ -721,33 +783,19 @@ impl Resolver {
         existing_lock: Option<&Lockfile>,
         offline: bool,
         state: &mut Resolution,
-    ) -> Result<Vec<String>, CmodError> {
+    ) -> Result<(Vec<String>, Vec<String>), CmodError> {
         let manifest_path = dir.join("cmod.toml");
-        let mut deps = Vec::new();
-        if manifest_path.exists() {
-            let dep_manifest = Manifest::load(&manifest_path)?;
-            check_dep_compat(name, &dep_manifest, declarer)?;
-            let from = format!("'{}'", name);
-            // Its path dependencies are in its checkout.
-            let at = Place {
-                dir,
-                checkout: Some(dir),
-            };
-            for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
-                deps.push(trans_name.clone());
-                self.resolve_dep(
-                    trans_name,
-                    trans_dep,
-                    &dep_manifest,
-                    &from,
-                    at,
-                    existing_lock,
-                    offline,
-                    state,
-                )?;
-            }
+        if !manifest_path.exists() {
+            return Ok((Vec::new(), Vec::new()));
         }
-        Ok(deps)
+        let dep_manifest = Manifest::load(&manifest_path)?;
+        check_dep_compat(name, &dep_manifest, declarer)?;
+        // Its path dependencies are in its checkout.
+        let at = Place {
+            dir,
+            checkout: Some(dir),
+        };
+        self.resolve_declared(name, &dep_manifest, at, existing_lock, offline, state)
     }
 
     /// Resolve a path dependency (local, no Git).
@@ -790,7 +838,7 @@ impl Resolver {
         );
 
         // Recurse into the path dep's manifest to discover its own dependencies
-        let mut transitive_deps = Vec::new();
+        let mut transitive = (Vec::new(), Vec::new());
         let dep_manifest_path = path.join("cmod.toml");
         // As for git dependencies, a manifest that does not load is an error.
         if dep_manifest_path.exists() {
@@ -806,25 +854,20 @@ impl Resolver {
                 None
             };
 
-            let from = format!("'{}'", name);
             let at = Place {
                 dir: &path,
                 checkout: at.checkout,
             };
-            for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
-                transitive_deps.push(trans_name.clone());
-                self.resolve_dep(
-                    trans_name,
-                    trans_dep,
-                    &dep_manifest,
-                    &from,
-                    at,
-                    dep_lock.as_ref().or(existing_lock),
-                    offline,
-                    state,
-                )?;
-            }
+            transitive = self.resolve_declared(
+                name,
+                &dep_manifest,
+                at,
+                dep_lock.as_ref().or(existing_lock),
+                offline,
+                state,
+            )?;
         }
+        let (deps, build_deps) = transitive;
 
         state.resolved.insert(
             name.to_string(),
@@ -835,11 +878,58 @@ impl Resolver {
                 commit: "local".to_string(),
                 hash: "local".to_string(),
                 local_path: path,
-                deps: transitive_deps,
+                deps,
+                build_deps,
             },
         );
 
         Ok(())
+    }
+
+    /// Resolve what the package `name`'s manifest `dep_manifest`, found
+    /// `at` its place, declares: every target's dependencies, then its
+    /// build-dependencies (ADR 0006). Returns their names, the lock's
+    /// `deps` and `build_deps`.
+    fn resolve_declared(
+        &mut self,
+        name: &str,
+        dep_manifest: &Manifest,
+        at: Place<'_>,
+        existing_lock: Option<&Lockfile>,
+        offline: bool,
+        state: &mut Resolution,
+    ) -> Result<(Vec<String>, Vec<String>), CmodError> {
+        let mut deps = Vec::new();
+        let from = declarer(name, false);
+        for (trans_name, trans_dep) in &dep_manifest.all_dependencies() {
+            deps.push(trans_name.clone());
+            self.resolve_dep(
+                trans_name,
+                trans_dep,
+                dep_manifest,
+                &from,
+                at,
+                existing_lock,
+                offline,
+                state,
+            )?;
+        }
+        let mut build_deps = Vec::new();
+        let from = declarer(name, true);
+        for (tool, tool_dep) in &dep_manifest.build_dependencies {
+            build_deps.push(tool.clone());
+            self.resolve_dep(
+                tool,
+                tool_dep,
+                dep_manifest,
+                &from,
+                at,
+                existing_lock,
+                offline,
+                state,
+            )?;
+        }
+        Ok((deps, build_deps))
     }
 
     /// Validate that a lockfile satisfies the current manifest's constraints
@@ -854,8 +944,10 @@ impl Resolver {
     ///
     /// A package's manifest is read from its directory (a path dependency)
     /// or its checkout when that is on disk at the locked commit, and its
-    /// locked `deps` must name what it declares. Nothing is fetched: without
-    /// the manifest, the packages its lock entry lists must be locked.
+    /// locked `deps` and `build_deps` must name what it declares in
+    /// `[dependencies]` and `[build-dependencies]` (ADR 0006). Nothing is
+    /// fetched: without the manifest, the packages its lock entry lists, by
+    /// both kinds of edge, must be locked.
     fn validate_lockfile(
         &self,
         manifest: &Manifest,
@@ -878,6 +970,12 @@ impl Resolver {
                 }
                 continue;
             }
+            check_locked_declaration(name, dep, lockfile)?;
+            todo.push((name.clone(), dep.path().map(Path::to_path_buf), None));
+        }
+        // Build-dependencies are locked like the rest (ADR 0006): a lock
+        // that does not pin a tool is out of date.
+        for (name, dep) in manifest.build_dependencies.iter().rev() {
             check_locked_declaration(name, dep, lockfile)?;
             todo.push((name.clone(), dep.path().map(Path::to_path_buf), None));
         }
@@ -906,7 +1004,14 @@ impl Resolver {
                     if declared.keys().collect::<BTreeSet<_>>() != locked_deps {
                         return Err(CmodError::LockfileOutdated);
                     }
-                    for (dep_name, dep) in declared.iter().rev() {
+                    // Its build edges, as the lock records them.
+                    let declared_tools = &dep_manifest.build_dependencies;
+                    let locked_tools: BTreeSet<&String> = locked.build_deps.iter().collect();
+                    if declared_tools.keys().collect::<BTreeSet<_>>() != locked_tools {
+                        return Err(CmodError::LockfileOutdated);
+                    }
+                    let edges = declared.iter().rev().chain(declared_tools.iter().rev());
+                    for (dep_name, dep) in edges {
                         check_locked_declaration(dep_name, dep, lockfile)?;
                         let path_dir = match dep.path() {
                             Some(p) => {
@@ -918,7 +1023,12 @@ impl Resolver {
                     }
                 }
                 _ => {
-                    for dep_name in locked.deps.iter().rev() {
+                    let edges = locked
+                        .deps
+                        .iter()
+                        .rev()
+                        .chain(locked.build_deps.iter().rev());
+                    for dep_name in edges {
                         todo.push((dep_name.clone(), None, None));
                     }
                 }
@@ -1233,30 +1343,37 @@ fn dep_dir_in(deps_dir: &Path, name: &str) -> Result<PathBuf, CmodError> {
     Ok(deps_dir.join(cmod_core::types::sanitize_package_name_for_path(name)))
 }
 
-/// Carry the lock entries of `deps` (the locked dependencies of `name`),
-/// and theirs, over from `existing_lock` as they are: offline, when `name`
-/// is not on disk to read them from. A dependency the lock does not have
-/// cannot be resolved without fetching `name`, and is an error, as is an
-/// entry from elsewhere than a root declaration of its name
-/// (`root_sources`) names.
+/// Carry the lock entries of `deps` and `build_deps` (the locked
+/// dependencies and build-dependencies of `name`), and theirs, over from
+/// `existing_lock` as they are: offline, when `name` is not on disk to read
+/// them from. A dependency the lock does not have cannot be resolved
+/// without fetching `name`, and is an error, as is an entry from elsewhere
+/// than a root declaration of its name (`root_sources`) names.
 fn carry_locked_deps(
     name: &str,
     deps: &[String],
+    build_deps: &[String],
     existing_lock: Option<&Lockfile>,
     deps_dir: &Path,
     root_sources: &BTreeMap<String, (Source, String)>,
     state: &mut Resolution,
 ) -> Result<(), CmodError> {
-    let mut todo: Vec<(String, String)> = deps
-        .iter()
-        .rev()
-        .map(|d| (name.to_string(), d.clone()))
-        .collect();
-    while let Some((parent, dep)) = todo.pop() {
+    // (declarer, dependency, whether it is a build-dependency), popped in
+    // order.
+    let edges = |parent: &str, deps: &[String], build_deps: &[String]| {
+        let deps = deps.iter().map(|d| (d.clone(), false));
+        let tools = build_deps.iter().map(|d| (d.clone(), true));
+        deps.chain(tools)
+            .rev()
+            .map(|(d, build)| (parent.to_string(), d, build))
+            .collect::<Vec<_>>()
+    };
+    let mut todo = edges(name, deps, build_deps);
+    while let Some((parent, dep, build)) = todo.pop() {
         if state.claims.contains_key(&dep) {
             continue;
         }
-        state.claim_dir(&dep, &format!("'{}'", parent))?;
+        state.claim_dir(&dep, &declarer(&parent, build))?;
         let pkg = existing_lock
             .and_then(|lock| lock.find_package(&dep))
             .ok_or_else(|| CmodError::GitError {
@@ -1292,7 +1409,7 @@ fn carry_locked_deps(
         state.claims.insert(
             dep.clone(),
             Claim {
-                declarer: format!("'{}'", parent),
+                declarer: declarer(&parent, build),
                 declaration: format!("{} (cmod.lock)", repo_url),
                 source,
                 version: version.clone(),
@@ -1310,9 +1427,10 @@ fn carry_locked_deps(
                 hash: pkg.hash.clone().unwrap_or_default(),
                 local_path,
                 deps: pkg.deps.clone(),
+                build_deps: pkg.build_deps.clone(),
             },
         );
-        todo.extend(pkg.deps.iter().rev().map(|d| (dep.clone(), d.clone())));
+        todo.extend(edges(&dep, &pkg.deps, &pkg.build_deps));
     }
     Ok(())
 }
@@ -1691,6 +1809,148 @@ fn check_pin(dep: &Dependency, locked: &LockedPackage) -> PinCheck {
         return PinCheck::NeedsGit;
     }
     PinCheck::NotPinned
+}
+
+/// Check the build edges of a resolved graph (ADR 0006 section 1): for
+/// every build-dependency of the root and of each resolved package,
+///
+/// - the declarer is not in the tool's host closure (the tool, and what it
+///   reaches through both kinds of edge): a package cannot need itself as
+///   a tool, directly or transitively;
+/// - the tool is a `type = "binary"` package;
+/// - no package in the host closure is a `shared-lib`: tools link
+///   statically and run without an rpath or a DLL beside them.
+///
+/// `manifests` are the resolved packages' manifests. A package whose
+/// directory is not on disk (carried over from the lock offline) cannot be
+/// checked and is not; one on disk without a `cmod.toml` is not a binary.
+/// Cycles of `[dependencies]` alone are left as they were.
+fn check_build_graph(
+    root: &Manifest,
+    resolved: &BTreeMap<String, ResolvedDep>,
+    manifests: &BTreeMap<String, Manifest>,
+) -> Result<(), CmodError> {
+    let build_type = |name: &str| {
+        manifests.get(name).map(|m| {
+            m.build
+                .as_ref()
+                .and_then(|b| b.build_type)
+                .unwrap_or_default()
+        })
+    };
+    let type_name = |t: BuildType| match t {
+        BuildType::Binary => "binary",
+        BuildType::StaticLib => "static-lib",
+        BuildType::SharedLib => "shared-lib",
+    };
+    // (declaring package, or `None` for the root; tool)
+    let edges = root
+        .build_dependencies
+        .keys()
+        .map(|tool| (None, tool.as_str()))
+        .chain(resolved.iter().flat_map(|(name, dep)| {
+            dep.build_deps
+                .iter()
+                .map(move |tool| (Some(name.as_str()), tool.as_str()))
+        }));
+    for (from, tool) in edges {
+        let Some(tool_dep) = resolved.get(tool) else {
+            continue;
+        };
+        let who = from.map_or(ROOT_BUILD_DECLARER.to_string(), |n| declarer(n, true));
+        // The host closure, breadth first, with the edge each package was
+        // first reached through.
+        let mut reached: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+        let mut order = vec![tool];
+        let mut i = 0;
+        while i < order.len() {
+            let name = order[i];
+            i += 1;
+            let Some(dep) = resolved.get(name) else {
+                continue;
+            };
+            let next = dep.deps.iter().map(|d| (d, false));
+            for (d, build) in next.chain(dep.build_deps.iter().map(|d| (d, true))) {
+                if d != tool && !reached.contains_key(d.as_str()) {
+                    reached.insert(d, (name, build));
+                    order.push(d);
+                }
+            }
+        }
+        // `tool -> a -[build]-> b`, the way the closure reached `name`.
+        let path_to = |name: &str| {
+            let mut hops = vec![name.to_string()];
+            let mut at = name;
+            while let Some((parent, build)) = reached.get(at) {
+                hops.push(if *build { " -[build]-> " } else { " -> " }.to_string());
+                hops.push(parent.to_string());
+                at = parent;
+            }
+            hops.reverse();
+            hops.concat()
+        };
+        if let Some(from) = from.filter(|f| order.contains(f)) {
+            let rest = if from == tool {
+                String::new()
+            } else {
+                path_to(from)
+                    .strip_prefix(tool)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            return Err(CmodError::CircularDependency {
+                cycle: format!(
+                    "{} -[build]-> {}{}: '{}' needs itself to build the tool '{}' its \
+                     [[generate]] steps run; a package cannot be its own tool, directly or \
+                     through the tool's dependencies",
+                    from, tool, rest, from, tool
+                ),
+            });
+        }
+        match build_type(tool) {
+            Some(BuildType::Binary) => {}
+            Some(other) => {
+                return Err(CmodError::UnresolvableConstraints {
+                    name: tool.to_string(),
+                    reason: format!(
+                        "{} declares it, and it is a `{}` package; a build-dependency must \
+                         be a `type = \"binary\"` package, the tool its [[generate]] steps run",
+                        who,
+                        type_name(other)
+                    ),
+                })
+            }
+            None if tool_dep.local_path.is_dir() => {
+                return Err(CmodError::UnresolvableConstraints {
+                    name: tool.to_string(),
+                    reason: format!(
+                        "{} declares it, and it has no cmod.toml in {}; a build-dependency \
+                         must be a `type = \"binary\"` package",
+                        who,
+                        tool_dep.local_path.display()
+                    ),
+                })
+            }
+            None => {}
+        }
+        if let Some(shared) = order
+            .iter()
+            .find(|name| build_type(name) == Some(BuildType::SharedLib))
+        {
+            return Err(CmodError::UnresolvableConstraints {
+                name: shared.to_string(),
+                reason: format!(
+                    "it is a `shared-lib` package in the host closure of the tool '{}' ({}), \
+                     which {} declares: a tool links statically and runs without an rpath \
+                     or a DLL beside it, so no package it needs may be a `shared-lib`",
+                    tool,
+                    path_to(shared),
+                    who
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Check a dependency's compat constraints against the project manifest's toolchain.
@@ -3625,5 +3885,282 @@ mod tests {
                 checkout.join("missing/x")
             );
         }
+    }
+
+    // --- [build-dependencies] (ADR 0006 sections 1 and 6) ---
+
+    const CALC: &str = "github.com/cmod-test/calc";
+    const MKINC: &str = "github.com/cmod-test/mkinc";
+    const SUPPORT: &str = "github.com/cmod-test/support";
+    const LIB: &str = "github.com/cmod-test/lib";
+
+    /// A package manifest named `name` of build type `ty`, with `rest`.
+    fn typed_toml(name: &str, ty: &str, rest: &str) -> String {
+        package_toml(name, &format!("[build]\ntype = \"{ty}\"\n\n{rest}"))
+    }
+
+    /// `app -> calc (git) -> mkinc (git, build-dependency)`: the root
+    /// depends on `calc`, which runs `mkinc`, a binary.
+    fn calc_and_mkinc(tmp: &Path, resolver: &Resolver, mkinc_rest: &str) -> Manifest {
+        upstream_package(
+            tmp,
+            resolver,
+            MKINC,
+            &[("cmod.toml", &typed_toml("mkinc", "binary", mkinc_rest))],
+        );
+        upstream_package(
+            tmp,
+            resolver,
+            CALC,
+            &[(
+                "cmod.toml",
+                &typed_toml(
+                    "calc",
+                    "static-lib",
+                    &format!("[build-dependencies]\n\"{MKINC}\" = \"^1\"\n"),
+                ),
+            )],
+        );
+        let mut manifest = minimal_manifest();
+        manifest
+            .dependencies
+            .insert(CALC.to_string(), Dependency::Simple("^1".to_string()));
+        manifest
+    }
+
+    /// Acceptance 7 (ADR 0006): a resolve without a lock and a re-resolve
+    /// write the same file, with `mkinc` in it and `calc`'s entry naming it
+    /// in `build_deps`, not `deps`; offline, the lock's build edges are
+    /// carried over; without `mkinc`'s entry, or with `calc`'s build edge
+    /// dropped, `--locked` says the lock is out of date.
+    #[test]
+    fn test_resolve_locks_build_dependencies() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        let manifest = calc_and_mkinc(tmp.path(), &resolver, "");
+
+        let fresh = resolver.resolve(&manifest, None, false, false).unwrap();
+        assert_eq!(lock_names(&fresh), [CALC, MKINC]);
+        let calc = fresh.find_package(CALC).unwrap();
+        assert!(calc.deps.is_empty(), "{:?}", calc.deps);
+        assert_eq!(calc.build_deps, [MKINC]);
+        assert!(lock_text(&fresh).contains(&format!("build_deps = [\"{MKINC}\"]")));
+
+        let again = resolver
+            .resolve(&manifest, Some(&fresh), false, false)
+            .unwrap();
+        assert_eq!(lock_text(&again), lock_text(&fresh));
+        let offline = Resolver::new(tmp.path().join("no-checkouts"))
+            .resolve(&manifest, Some(&fresh), false, true)
+            .unwrap();
+        assert_eq!(lock_text(&offline), lock_text(&fresh));
+
+        resolver
+            .resolve(&manifest, Some(&fresh), true, false)
+            .unwrap();
+        let mut without_mkinc = fresh.clone();
+        without_mkinc.remove_package(MKINC);
+        let err = resolver
+            .resolve(&manifest, Some(&without_mkinc), true, false)
+            .unwrap_err();
+        assert!(matches!(err, CmodError::LockfileOutdated), "{err}");
+        assert!(err.to_string().contains("lockfile is outdated"), "{err}");
+        // From the lock alone, too: `calc` is not checked out here.
+        let err = Resolver::new(tmp.path().join("no-checkouts"))
+            .resolve(&manifest, Some(&without_mkinc), true, false)
+            .unwrap_err();
+        assert!(matches!(err, CmodError::LockfileOutdated), "{err}");
+        let mut no_edge = fresh.clone();
+        no_edge.packages[0].build_deps.clear();
+        let err = resolver
+            .resolve(&manifest, Some(&no_edge), true, false)
+            .unwrap_err();
+        assert!(matches!(err, CmodError::LockfileOutdated), "{err}");
+        // The lock without `mkinc` is completed by a resolve.
+        let completed = resolver
+            .resolve(&manifest, Some(&without_mkinc), false, false)
+            .unwrap();
+        assert_eq!(lock_text(&completed), lock_text(&fresh));
+    }
+
+    /// The root's own build-dependencies are locked, and `--locked` checks
+    /// them.
+    #[test]
+    fn test_resolve_locks_the_roots_build_dependencies() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            MKINC,
+            &[("cmod.toml", &typed_toml("mkinc", "binary", ""))],
+        );
+        let mut manifest = minimal_manifest();
+        manifest
+            .build_dependencies
+            .insert(MKINC.to_string(), Dependency::Simple("^1".to_string()));
+        let lock = resolver.resolve(&manifest, None, false, false).unwrap();
+        assert_eq!(lock_names(&lock), [MKINC]);
+        resolver
+            .resolve(&manifest, Some(&lock), true, false)
+            .unwrap();
+        let err = resolver
+            .resolve(&manifest, Some(&Lockfile::new()), true, false)
+            .unwrap_err();
+        assert!(matches!(err, CmodError::LockfileOutdated), "{err}");
+    }
+
+    /// Acceptance 5 (ADR 0006): a build-dependency that is not a binary is
+    /// an error naming the entry and its declarer.
+    #[test]
+    fn test_build_dependency_must_be_a_binary() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            MKINC,
+            &[("cmod.toml", &typed_toml("mkinc", "static-lib", ""))],
+        );
+        let mut manifest = minimal_manifest();
+        manifest
+            .build_dependencies
+            .insert(MKINC.to_string(), Dependency::Simple("^1".to_string()));
+        let err = resolver
+            .resolve(&manifest, None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(MKINC)
+                && err.contains(ROOT_BUILD_DECLARER)
+                && err.contains("`static-lib` package")
+                && err.contains("must be a `type = \"binary\"` package"),
+            "{err}"
+        );
+    }
+
+    /// Acceptance 5 (ADR 0006): a `shared-lib` in a tool's host closure is
+    /// an error naming the package and how the tool reaches it.
+    #[test]
+    fn test_shared_lib_in_a_tools_closure_is_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            SUPPORT,
+            &[("cmod.toml", &typed_toml("support", "shared-lib", ""))],
+        );
+        let manifest = calc_and_mkinc(
+            tmp.path(),
+            &resolver,
+            &format!("[dependencies]\n\"{SUPPORT}\" = \"^1\"\n"),
+        );
+        let err = resolver
+            .resolve(&manifest, None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("'{SUPPORT}'"))
+                && err.contains("`shared-lib` package in the host closure of the tool")
+                && err.contains(&format!("({MKINC} -> {SUPPORT})"))
+                && err.contains(&format!("'{CALC}' [build-dependencies]")),
+            "{err}"
+        );
+    }
+
+    /// Acceptance 5 (ADR 0006): a package that needs itself as a tool,
+    /// directly or through the tool's dependencies, is a cycle naming it.
+    #[test]
+    fn test_package_needing_itself_as_a_tool_is_a_cycle() {
+        // `calc` runs `mkinc`, which depends on `calc`.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        let manifest = calc_and_mkinc(
+            tmp.path(),
+            &resolver,
+            &format!("[dependencies]\n\"{CALC}\" = \"^1\"\n"),
+        );
+        let err = resolver.resolve(&manifest, None, false, false).unwrap_err();
+        assert!(matches!(err, CmodError::CircularDependency { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains(&format!("{CALC} -[build]-> {MKINC} -> {CALC}"))
+                && err.contains("cannot be its own tool"),
+            "{err}"
+        );
+
+        // `mkinc` runs itself.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            MKINC,
+            &[(
+                "cmod.toml",
+                &typed_toml(
+                    "mkinc",
+                    "binary",
+                    &format!("[build-dependencies]\n\"{MKINC}\" = \"^1\"\n"),
+                ),
+            )],
+        );
+        let mut manifest = minimal_manifest();
+        manifest
+            .build_dependencies
+            .insert(MKINC.to_string(), Dependency::Simple("^1".to_string()));
+        let err = resolver
+            .resolve(&manifest, None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("{MKINC} -[build]-> {MKINC}:")),
+            "{err}"
+        );
+    }
+
+    /// Acceptance 5 (ADR 0006), P3 across edge kinds: `calc`'s
+    /// build-dependency chooses `mkinc` 1.1.0 first, and `lib`'s normal
+    /// dependency on `=1.0.0` does not accept it: an error naming both.
+    #[test]
+    fn test_normal_and_build_dependency_are_one_package() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut resolver = Resolver::new(tmp.path().join("deps"));
+        let mut manifest = calc_and_mkinc(tmp.path(), &resolver, "");
+        commit_tagged(
+            &tmp.path()
+                .join("upstream")
+                .join(cmod_core::types::sanitize_package_name_for_path(MKINC)),
+            &[("cmod.toml", &typed_toml("mkinc", "binary", "# 1.1\n"))],
+            "v1.1.0",
+        );
+        upstream_package(
+            tmp.path(),
+            &resolver,
+            LIB,
+            &[(
+                "cmod.toml",
+                &typed_toml(
+                    "lib",
+                    "static-lib",
+                    &format!("[dependencies]\n\"{MKINC}\" = \"=1.0.0\"\n"),
+                ),
+            )],
+        );
+        manifest
+            .dependencies
+            .insert(LIB.to_string(), Dependency::Simple("^1".to_string()));
+        let err = resolver
+            .resolve(&manifest, None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("'{LIB}' declares it as"))
+                && err.contains("=1.0.0")
+                && err.contains("does not accept 1.")
+                && err.contains(&format!("'{CALC}' [build-dependencies]")),
+            "{err}"
+        );
     }
 }
