@@ -59,10 +59,11 @@ pub fn run(
     }
 
     if tree {
-        // The root's own tools, which no lock entry names.
-        let declared = config.manifest.all_dependencies();
-        let root_tools: BTreeSet<&str> = config
-            .manifest
+        // The root's own tools, which no lock entry names; for a workspace,
+        // its members' too, as the lock was resolved from them.
+        let manifest = super::resolve::resolution_manifest(&config)?;
+        let declared = manifest.all_dependencies();
+        let root_tools: BTreeSet<&str> = manifest
             .build_dependencies
             .keys()
             .filter(|name| !declared.contains_key(*name))

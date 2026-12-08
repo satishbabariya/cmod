@@ -3198,3 +3198,105 @@ fn test_real_git_build_dependencies_are_locked() {
         assert!(!app.join("build/deps/mkinc/build").exists());
     }
 }
+
+/// ADR 0006 in a workspace: a member's build-dependency is locked under
+/// the workspace root, and the lock's readers treat it as a tool, as for
+/// a single package: `deps --tree` marks it, `sbom` excludes it and what
+/// only it reaches from what the workspace ships.
+#[test]
+fn test_real_git_workspace_member_build_dependencies_are_tools() {
+    let tmp = TempDir::new().unwrap();
+    let package = |name: &str, ty: &str, rest: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n[build]\ntype = \"{ty}\"\n{rest}"
+        )
+    };
+    let support = tmp.path().join("support");
+    create_local_git_repo(
+        &support,
+        &[("cmod.toml", &package("support", "static-lib", ""))],
+        &[("v1.0.0", &[])],
+    );
+    let mkinc = tmp.path().join("mkinc");
+    let mkinc_toml = package(
+        "mkinc",
+        "binary",
+        &format!(
+            "\n[dependencies]\nsupport = {{ git = \"{}\", version = \"^1\" }}\n",
+            local_file_url(&support)
+        ),
+    );
+    create_local_git_repo(
+        &mkinc,
+        &[
+            ("cmod.toml", &mkinc_toml),
+            ("src/main.cpp", "int main() { return 0; }\n"),
+        ],
+        &[("v1.0.0", &[])],
+    );
+    let lib = tmp.path().join("lib");
+    create_local_git_repo(
+        &lib,
+        &[("cmod.toml", &package("lib", "static-lib", ""))],
+        &[("v1.0.0", &[])],
+    );
+    let ws = tmp.path().join("ws");
+    for (member, rest) in [
+        (
+            "calc",
+            format!(
+                "\n[build-dependencies]\nmkinc = {{ git = \"{}\", version = \"^1\" }}\n",
+                local_file_url(&mkinc)
+            ),
+        ),
+        (
+            "app",
+            format!(
+                "\n[dependencies]\nlib = {{ git = \"{}\", version = \"^1\" }}\n",
+                local_file_url(&lib)
+            ),
+        ),
+    ] {
+        fs::create_dir_all(ws.join(member).join("src")).unwrap();
+        fs::write(
+            ws.join(member).join("cmod.toml"),
+            package(member, "static-lib", &rest),
+        )
+        .unwrap();
+    }
+    fs::write(
+        ws.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"1.0.0\"\n\n[workspace]\nmembers = [\"calc\", \"app\"]\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_local_git(&ws, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_cmod_with_local_git(&ws, &["--locked", "resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = run_cmod(&ws, &["deps", "--tree"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let tree = stdout(&output);
+    assert!(tree.contains("├── lib v1.0.0\n"), "{tree}");
+    assert!(
+        tree.contains("└── mkinc v1.0.0 (build)\n    └── support v1.0.0\n"),
+        "{tree}"
+    );
+
+    let output = run_cmod(&ws, &["sbom"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let bom: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let scope = |name: &str| {
+        bom["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .map(|c| c["scope"].clone())
+            .unwrap()
+    };
+    assert_eq!(scope("mkinc"), "excluded");
+    assert_eq!(scope("support"), "excluded");
+    assert!(scope("lib").is_null());
+}
