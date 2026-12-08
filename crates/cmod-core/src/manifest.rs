@@ -2783,7 +2783,7 @@ simd = []
             "[dev-dependencies]",
             "[target.'cfg(unix)'.dependencies]",
         ] {
-            for name in ["..", ".", "C:", "a/../b", ""] {
+            for name in ["..", ".", "C:", "a/../b", "", "caf\u{e9}"] {
                 let err = load_err(&format!(
                     "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{table}\n\
                      \"{name}\" = {{ git = \"https://example.com/x\", version = \"^1\" }}\n"

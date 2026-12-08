@@ -139,8 +139,12 @@ pub fn sanitize_package_name_for_path(name: &str) -> String {
 /// ignores case sees it: its sanitised name ([`sanitize_package_name_for_path`])
 /// in lower case. Two names with one key (`a/zz` and `a_zz`, `ZZ` and `zz`)
 /// would share a checkout, so a graph or lock cannot have both.
+///
+/// A dependency name is ASCII ([`check_dependency_name`]), so ASCII case
+/// folding is all a filesystem can do to it: no Unicode normalisation or
+/// case mapping makes two keys one directory.
 pub fn dependency_dir_key(name: &str) -> String {
-    sanitize_package_name_for_path(name).to_lowercase()
+    sanitize_package_name_for_path(name).to_ascii_lowercase()
 }
 
 /// The error for the dependency names `first` and `second` (declared by
@@ -176,11 +180,16 @@ pub fn shared_checkout_dir(
 /// `build/deps/` or `vendor/` does, on every platform: not empty, no `.` or
 /// `..` (or other all-dot) segment between `/` or `\`, no drive (`C:`), no
 /// control character, and no trailing `.` or space, which Windows drops.
+/// It is ASCII: macOS stores a name in decomposed form and Windows folds
+/// case beyond ASCII, so two non-ASCII names could be one directory there
+/// ([`dependency_dir_key`]).
 ///
 /// `Err` says why, for an error naming the manifest.
 pub fn check_dependency_name(name: &str) -> Result<(), String> {
     let why = if name.is_empty() {
         Some("it is empty")
+    } else if !name.is_ascii() {
+        Some("it is not ASCII")
     } else if name
         .split(['/', '\\'])
         .any(|segment| !segment.is_empty() && segment.chars().all(|c| c == '.'))
@@ -633,6 +642,25 @@ mod tests {
         ] {
             assert!(check_dependency_name(name).is_err(), "{name:?}");
         }
+    }
+
+    /// A dependency name is ASCII: a filesystem that normalises Unicode
+    /// (macOS stores `é` as `e` + U+0301) or folds case beyond ASCII
+    /// (Windows) would otherwise give two names one checkout directory,
+    /// which [`dependency_dir_key`] cannot see.
+    #[test]
+    fn check_dependency_name_is_ascii() {
+        for name in [
+            "caf\u{e9}",
+            "cafe\u{301}",
+            "\u{131}d",
+            "github.com/org/caf\u{e9}",
+            "\u{ff21}",
+        ] {
+            let err = check_dependency_name(name).unwrap_err();
+            assert!(err.contains("ASCII"), "{name:?}: {err}");
+        }
+        assert_eq!(dependency_dir_key("GitHub.com/A_b"), "github.com_a_b");
     }
 
     // ─── ModuleId ───────────────────────────────────────────────

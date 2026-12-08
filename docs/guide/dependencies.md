@@ -26,7 +26,7 @@ The resolver picks a version the first time it meets a name, within the root man
 
 A name the root manifest declares is its package whatever features are on: a dependency's declaration of it, even of an optional dependency of the root that no feature enables, must name the same repository or path.
 
-A name also names its checkout, `build/deps/<name>` with `/` and `\` replaced by `_`. So a name cannot have a `.` or `..` segment, start with a drive (`C:`), or end in `.` or a space, and a graph cannot have two names that share a checkout: names that differ only in case, or in `/` against `_` (`a/zz` and `a_zz`), fail the resolve.
+A name also names its checkout, `build/deps/<name>` with `/` and `\` replaced by `_`. So a name is ASCII, and cannot have a `.` or `..` segment, start with a drive (`C:`), or end in `.` or a space, and a graph cannot have two names that share a checkout: names that differ only in case, or in `/` against `_` (`a/zz` and `a_zz`), fail the resolve.
 
 ## Version Constraints
 
