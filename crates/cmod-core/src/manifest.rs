@@ -286,6 +286,17 @@ impl<'de> Deserialize<'de> for GenerateStep {
                     depfile: raw.depfile.unwrap_or(false),
                 }))
             }
+            // An entry with one form's other keys misses that form's key,
+            // as ADR 0003 reported it.
+            (None, None) if raw.output.is_some() => Err(D::Error::missing_field("template")),
+            (None, None)
+                if raw.args.is_some()
+                    || raw.inputs.is_some()
+                    || raw.outputs.is_some()
+                    || raw.depfile.is_some() =>
+            {
+                Err(D::Error::missing_field("tool"))
+            }
             (None, None) => Err(D::Error::custom(
                 "a [[generate]] entry needs `template` (with `output`, ADR 0003) or `tool` \
                  (with `outputs`, ADR 0006)",
@@ -4469,7 +4480,9 @@ outputs = ["a.inc"]"#,
             ),
             ("tool = \"mkinc\"", "missing field `outputs`"),
             ("template = \"a.h.in\"", "missing field `output`"),
-            ("output = \"a.h\"", "needs `template` (with `output`"),
+            // As ADR 0003 reported it.
+            ("output = \"a.h\"", "missing field `template`"),
+            ("outputs = [\"a.h\"]", "missing field `tool`"),
         ];
         for (entry, message) in cases {
             let err = Manifest::from_str(&with_step(entry, ""))
@@ -4477,6 +4490,10 @@ outputs = ["a.inc"]"#,
                 .to_string();
             assert!(err.contains(message), "{entry}\n-> {err}");
         }
+        let err = Manifest::from_str(&manifest_with("[[generate]]"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs `template` (with `output`"), "{err}");
     }
 
     /// Templates and steps write into one generated include directory.
