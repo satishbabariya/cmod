@@ -56,7 +56,7 @@ pub fn run(
         target: &triple,
         profile: config.profile,
     };
-    let commands = if config.manifest.is_workspace() {
+    let mut commands = if config.manifest.is_workspace() {
         workspace_commands(&config, &root, shell, &gen)?
     } else {
         match package_commands(&config, &root, &defines, shell, &gen)? {
@@ -64,6 +64,7 @@ pub fn run(
             None => return Ok(()),
         }
     };
+    commands.extend(host_commands(&root, &commands, shell)?);
 
     let json = serde_json::to_string_pretty(&commands).map_err(|e| CmodError::BuildFailed {
         reason: format!("failed to serialize compile_commands.json: {}", e),
@@ -136,7 +137,7 @@ fn package_commands(
             config, root, &lockfile, bmi_ext,
         )?);
     }
-    generate_dependency_headers(config, &dep_artifacts, shell, gen)?;
+    generate_dependency_headers(&dep_artifacts, shell, gen)?;
     // The dependencies' BMIs are not flags here: each unit gets them, with
     // its own, where the build passes them (`BuildPlan::unit_bmis`).
     for inc_dir in &dep_artifacts.include_dirs {
@@ -171,6 +172,59 @@ fn package_commands(
     )?))
 }
 
+/// The entries of the host builds of the local packages the build builds
+/// for the host (ADR 0006 section 10): its local tools and the local
+/// packages of their host closures, as their host builds compile them
+/// (the host triple as `--target`, or `HOST_CXX`), so editors index the
+/// tools. A file `target` already describes keeps the target's entry
+/// only. Nothing is built: a tool's own steps run only when their tool is
+/// built, current and consented, as for the root. A build that cannot
+/// build its tools for the host has none, with a warning.
+fn host_commands(
+    root: &PackageCfg,
+    target: &[CompileCommand],
+    shell: &Shell,
+) -> Result<Vec<CompileCommand>, CmodError> {
+    let dirs = root.host.local_host_packages();
+    if dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = match root.host.context() {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            shell.warn(format!(
+                "{}; compile_commands.json has no entries for the host builds of tools",
+                e
+            ));
+            return Ok(Vec::new());
+        }
+    };
+    let gen = Generation {
+        host: &root.host,
+        opts: super::host::HostBuildOptions {
+            jobs: 0,
+            force: false,
+            remote_url: &None,
+            no_cache: false,
+            dry_run: &None,
+        },
+        build_tools: false,
+        target: &ctx.triple,
+        profile: cmod_core::types::Profile::Release,
+    };
+    let mut seen: std::collections::HashSet<String> =
+        target.iter().map(|c| c.file.clone()).collect();
+    let mut commands = Vec::new();
+    for dir in dirs {
+        let (config, pkg) = root.host.host_package(&dir, shell)?;
+        let Some(entries) = package_commands(&config, &pkg, &[], shell, &gen)? else {
+            continue;
+        };
+        commands.extend(entries.into_iter().filter(|c| seen.insert(c.file.clone())));
+    }
+    Ok(commands)
+}
+
 /// Generate the headers of the dependencies in `deps` that have
 /// `[[generate]]` entries, each from its own manifest in its own context,
 /// as `cmod build` does: the database points at their generated include
@@ -178,7 +232,6 @@ fn package_commands(
 /// first build. Checkouts that are not on disk were left out of `deps`;
 /// nothing is fetched.
 fn generate_dependency_headers(
-    config: &Config,
     deps: &super::common::DepArtifacts,
     shell: &Shell,
     gen: &Generation<'_>,
@@ -187,7 +240,7 @@ fn generate_dependency_headers(
         generate_package_headers(
             &dep.manifest,
             &dep.root,
-            &cmod_core::manifest::generated_include_dir(&dep.root, config.profile),
+            &dep.gen_dir,
             &dep.cfg,
             dep.origin,
             shell,
@@ -213,7 +266,7 @@ fn workspace_commands(
         Ok(lockfile) => super::common::collect_dep_artifacts(config, root, &lockfile, bmi_ext)?,
         Err(_) => Default::default(),
     };
-    generate_dependency_headers(config, &git_deps, shell, gen)?;
+    generate_dependency_headers(&git_deps, shell, gen)?;
 
     // The root's generated headers reach every member, as in `cmod build`;
     // a member generates its own in `member_build`.

@@ -577,7 +577,7 @@ fn step_tools(
 /// The roots `{dep:<name>}` names in `steps` of `manifest` (the package in
 /// `root`): a path dependency or build-dependency's directory, or a git
 /// dependency's checkout as the build's walk found it.
-fn step_dep_roots(
+pub(crate) fn step_dep_roots(
     manifest: &cmod_core::manifest::Manifest,
     root: &std::path::Path,
     steps: &[(usize, ToolStep)],
@@ -985,6 +985,7 @@ fn build_path_dependencies(
         // checkout. Each is code the tool runs, so it must have been checked
         // (and, fetched, consented to) before the build.
         dep_config.host = config.host.clone();
+        dep_config.host_cxx = config.host_cxx.clone();
         if config.host.is_some() {
             consumer.host.check_may_run(dep_name, &dep_path, true)?;
             dep_config.host_dir = consumer.host.fetched_host_dir(&dep_path)?;
@@ -1181,6 +1182,7 @@ fn build_vendored_dependencies(
         if config.host.is_some() {
             consumer.host.check_may_run(&pkg.name, &dep_dir, true)?;
             dep_config.host = config.host.clone();
+            dep_config.host_cxx = config.host_cxx.clone();
             dep_config.host_dir = consumer.host.fetched_host_dir(&dep_dir)?;
         }
         use_root_compiler(&mut dep_config, config, &pkg.name, shell);
@@ -2322,6 +2324,8 @@ pub(crate) fn setup_compiler(
     let mut backend_cfg = BackendConfig {
         cxx_standard,
         profile: config.profile,
+        // A host build's driver (`HOST_CXX`, ADR 0006); `None` otherwise.
+        compiler_path: config.host_cxx.clone(),
         ..Default::default()
     };
 

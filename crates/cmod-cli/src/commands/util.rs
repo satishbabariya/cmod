@@ -28,5 +28,6 @@ pub fn create_member_config(
         no_cache: parent_config.no_cache,
         host: None,
         host_dir: None,
+        host_cxx: None,
     })
 }

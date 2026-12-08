@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cmod_build::compiler::{BackendConfig, MsvcBackend};
+use cmod_build::compiler::BackendConfig;
 use cmod_build::host::{self as host_files, ToolState};
 use cmod_build::incremental::RebuildReason;
 use cmod_build::runner::DryRunReport;
@@ -715,66 +715,6 @@ fn describe_roles(p: &BuildTimePackage, found: &[BuildTimePackage]) -> String {
         .join("; ")
 }
 
-/// Check that a build whose package `package` has tool steps is native
-/// (ADR 0006 section 5): host tools are built with the build's own
-/// compiler, which this version cannot point at the host when it builds for
-/// another target. `explicit_target` is `--target` or `[toolchain]
-/// target`; without one the build is native. `host_triple` is asked only
-/// when it is needed. Under MSVC, `msvc_cl` is the host and target
-/// directories `cl.exe` is in ([`host_files::msvc_cl_arches`]): a cross
-/// environment is a cross build whatever the target says, and MSVC cross
-/// builds with tools stay unsupported (a cross vcvars environment's `LIB`
-/// and `INCLUDE` are the target's).
-pub fn check_native(
-    package: &str,
-    compiler: &Compiler,
-    explicit_target: Option<&str>,
-    host_triple: impl FnOnce() -> Result<String, CmodError>,
-    msvc_cl: Option<(String, String)>,
-) -> Result<(), CmodError> {
-    let msvc_refusal = |what: String| CmodError::BuildFailed {
-        reason: format!(
-            "{} runs [[generate]] tool steps, and {}: MSVC cross builds with tools are not \
-             supported, as a cross environment's LIB and INCLUDE are the target's, not the \
-             host's (ADR 0006); build the tools natively",
-            package, what
-        ),
-    };
-    if *compiler == Compiler::Msvc {
-        if let Some((host, target)) = msvc_cl.filter(|(h, t)| h != t) {
-            return Err(msvc_refusal(format!(
-                "cl.exe is a cross compiler (Host{}\\{})",
-                host, target
-            )));
-        }
-    }
-    let Some(target) = explicit_target else {
-        return Ok(());
-    };
-    let host = host_triple()?;
-    if host_files::same_platform(target, &host) {
-        return Ok(());
-    }
-    if *compiler == Compiler::Msvc {
-        return Err(msvc_refusal(format!(
-            "this build is for {} while the host is {}",
-            target, host
-        )));
-    }
-    Err(CmodError::BuildFailed {
-        reason: format!(
-            "{} runs [[generate]] tool steps, and this build is for {} while the host is {}: \
-             cross builds with tools are not supported yet (ADR 0006); build without \
-             --target (and without [toolchain] target) for now, or set {} if the host is \
-             not what the compiler says",
-            package,
-            target,
-            host,
-            host_files::HOST_TARGET_VAR
-        ),
-    })
-}
-
 /// What a host build does besides building: the options of the build it is
 /// part of.
 #[derive(Clone, Copy)]
@@ -821,6 +761,9 @@ pub struct HostContext {
     pub cfg: CfgContext,
     /// The build's feature plan, read for the host side.
     features: Arc<FeaturePlan>,
+    /// `HOST_CXX`, the driver host builds use; `None` uses the target
+    /// build's (Clang with `--target=<triple>`).
+    pub driver: Option<PathBuf>,
 }
 
 /// The host side of one build (ADR 0006): which packages run at build
@@ -841,6 +784,12 @@ pub struct HostBuilds {
     /// The build's lock, which consent and fetched tools are read from.
     lockfile: Option<Lockfile>,
     context: OnceLock<Result<Arc<HostContext>, String>>,
+    /// `HOST_CXX` and `HOST_TARGET`, read once.
+    env: host_files::HostEnv,
+    /// Why this build cannot build its host tools
+    /// ([`HostBuilds::check_host`]), once checked: then no tool is built,
+    /// and no step runs.
+    refusal: OnceLock<String>,
     /// The tools built so far, by canonical package directory.
     built: Mutex<HashMap<PathBuf, HostTool>>,
     /// The tools being built, outermost first: a tool needing itself is a
@@ -912,6 +861,8 @@ impl HostBuilds {
             policy: BuildToolsPolicy::from_manifest(config.manifest.security.as_ref())?,
             lockfile: lockfile.cloned(),
             context: OnceLock::new(),
+            env: host_files::HostEnv::from_env(),
+            refusal: OnceLock::new(),
             built: Mutex::new(HashMap::new()),
             building: Mutex::new(Vec::new()),
         })
@@ -941,6 +892,50 @@ impl HostBuilds {
     /// step, if any.
     pub fn first_with_steps(&self) -> Option<&BuildTimePackage> {
         self.build_time.iter().find(|p| !p.steps.is_empty())
+    }
+
+    /// The directories of the local packages this build builds for the
+    /// host: its local tools and the local packages of their host
+    /// closures, in the walk's order. `cmod compile-commands` describes
+    /// their host builds, so editors index the tools (ADR 0006 section 10).
+    pub fn local_host_packages(&self) -> Vec<PathBuf> {
+        self.build_time
+            .iter()
+            .filter(|p| matches!(p.origin, Origin::Local { .. }))
+            .filter(|p| {
+                p.roles
+                    .iter()
+                    .any(|r| matches!(r, Role::Tool { .. } | Role::InClosureOf { .. }))
+            })
+            .filter_map(|p| p.dir.clone())
+            .collect()
+    }
+
+    /// The host build of the package in `dir`: its configuration
+    /// ([`HostBuilds::host_config`]) and its context, the host's with the
+    /// features the build's plan gives it on the host side.
+    pub fn host_package(
+        self: &Arc<Self>,
+        dir: &Path,
+        shell: &Shell,
+    ) -> Result<(Config, PackageCfg), CmodError> {
+        let ctx = self.context()?;
+        let config = self.host_config(dir, shell)?;
+        let features = ctx
+            .features
+            .features_of(dir, &config.manifest.package.name, &config.manifest)
+            .unwrap_or_else(|| config.manifest.activated_features(&[], true));
+        let cfg = ctx.cfg.with_features(features);
+        let build = super::common::package_build(&config.manifest, &cfg, shell)?;
+        let pkg = PackageCfg {
+            cfg,
+            build,
+            packages: self.packages.clone(),
+            features: ctx.features.clone(),
+            host: self.clone(),
+            relink: None,
+        };
+        Ok((config, pkg))
     }
 
     /// Fail, before anything is built, when a fetched package would run
@@ -1062,8 +1057,12 @@ impl HostBuilds {
     }
 
     /// The configuration of a host build of the package in `dir`: profile
-    /// `release`, the host triple, the root's compiler, and its host
-    /// directory ([`HostBuilds::fetched_host_dir`] for a fetched package).
+    /// `release`, the host triple, the root's compiler family with the host
+    /// driver (`HOST_CXX`, or the target build's), and its host directory
+    /// ([`HostBuilds::fetched_host_dir`] for a fetched package). Nothing of
+    /// the root's target reaches it: the root's `--target`, `[toolchain]
+    /// target` and `sysroot`, and its flags, stay the root's; the package's
+    /// own settings are its own, as a dependency's are.
     fn host_config(&self, dir: &Path, shell: &Shell) -> Result<Config, CmodError> {
         let ctx = self.context()?;
         let mut config = Config::load_package(dir)?;
@@ -1072,6 +1071,7 @@ impl HostBuilds {
         config.target = Some(ctx.triple.clone());
         config.host = Some(ctx.dir_name.clone());
         config.host_dir = self.fetched_host_dir(dir)?;
+        config.host_cxx = ctx.driver.clone();
         super::build::use_compiler(&mut config, &self.compiler, &name, shell);
         Ok(config)
     }
@@ -1104,9 +1104,12 @@ impl HostBuilds {
         Some(closure)
     }
 
-    /// When the build has tool steps, check that it is native
-    /// ([`check_native`]), before anything is built.
-    pub fn check_native(&self, config: &Config) -> Result<(), CmodError> {
+    /// When the build has tool steps, check that it can build their tools
+    /// for the host ([`host_files::check_host_build`]), before anything is
+    /// built: a GCC cross build without `HOST_CXX` and an MSVC cross build
+    /// fail. A failure is kept, so that a command that warns instead
+    /// (`compile-commands`) builds no tool and runs no step afterwards.
+    pub fn check_host(&self, config: &Config) -> Result<(), CmodError> {
         let Some(package) = self.first_with_steps() else {
             return Ok(());
         };
@@ -1114,36 +1117,58 @@ impl HostBuilds {
             .target
             .clone()
             .or_else(|| config.manifest.toolchain.as_ref()?.target.clone());
+        let target_driver =
+            cmod_build::compiler::make_backend(self.compiler.clone(), &BackendConfig::default())?;
         let msvc_cl = (self.compiler == Compiler::Msvc)
-            .then(|| {
-                host_files::msvc_cl_arches(
-                    &MsvcBackend::from_config(&BackendConfig::default()).cl_path,
-                )
-            })
+            .then(|| host_files::msvc_cl_arches(target_driver.compiler_path()))
             .flatten();
-        check_native(
-            &package.name,
-            &self.compiler,
-            explicit.as_deref(),
+        let result = host_files::check_host_build(
+            &host_files::HostCheck {
+                package: &package.name,
+                compiler: &self.compiler,
+                env: &self.env,
+                explicit_target: explicit.as_deref(),
+                target_driver: target_driver.compiler_path(),
+                machine: (std::env::consts::ARCH, std::env::consts::OS),
+                msvc_cl,
+            },
             || Ok(self.context()?.triple.clone()),
-            msvc_cl,
-        )
+            || target_driver.default_triple(),
+        );
+        if let Err(e) = &result {
+            let _ = self.refusal.set(match e {
+                CmodError::BuildFailed { reason } => reason.clone(),
+                other => other.to_string(),
+            });
+        }
+        result
     }
 
     /// The host the tools are built for, worked out on first use: the host
-    /// triple ([`host_files::host_triple`], `HOST_TARGET` first), the host
-    /// context, and the build's feature plan with its host side.
+    /// triple ([`host_files::host_triple`]: `HOST_TARGET`, else what the
+    /// host driver says), the driver (`HOST_CXX`, else the target build's),
+    /// the host context, and the build's feature plan with its host side.
+    /// An error once [`HostBuilds::check_host`] refused the build.
     pub fn context(&self) -> Result<Arc<HostContext>, CmodError> {
+        if let Some(reason) = self.refusal.get() {
+            return Err(CmodError::BuildFailed {
+                reason: reason.clone(),
+            });
+        }
         self.context
             .get_or_init(|| {
-                let triple = host_triple(&self.compiler)?;
-                self.make_context(triple)
+                let triple = host_triple(&self.compiler, &self.env)?;
+                self.make_context(triple, self.env.cxx.clone())
             })
             .clone()
             .map_err(|reason| CmodError::BuildFailed { reason })
     }
 
-    fn make_context(&self, triple: String) -> Result<Arc<HostContext>, String> {
+    fn make_context(
+        &self,
+        triple: String,
+        driver: Option<PathBuf>,
+    ) -> Result<Arc<HostContext>, String> {
         let cfg = CfgContext::new(
             &triple,
             Profile::Release,
@@ -1160,6 +1185,7 @@ impl HostBuilds {
             triple,
             cfg,
             features: Arc::new(features),
+            driver,
         }))
     }
 
@@ -1317,7 +1343,7 @@ impl HostBuilds {
     /// `declarer_dir`): a path one's, which in a fetched package must stay
     /// inside its checkout, or a git one's checkout as the build found it,
     /// `None` when it is not on disk.
-    fn tool_dir(
+    pub(crate) fn tool_dir(
         &self,
         declarer: &Manifest,
         declarer_dir: &Path,
@@ -1416,16 +1442,9 @@ impl HostBuilds {
     ) -> Result<HostTool, CmodError> {
         self.check_may_run(key, dir, true)?;
         let ctx = self.context()?;
-        let config = self.host_config(dir, shell)?;
+        let (config, mut pkg) = self.host_package(dir, shell)?;
         let name = config.manifest.package.name.clone();
-
-        let features = ctx
-            .features
-            .features_of(dir, &name, &config.manifest)
-            .unwrap_or_else(|| config.manifest.activated_features(&[], true));
-        let cfg = ctx.cfg.with_features(features);
-        let build = super::common::package_build(&config.manifest, &cfg, shell)?;
-        if build.build_type.unwrap_or_default() != BuildType::Binary {
+        if pkg.build.build_type.unwrap_or_default() != BuildType::Binary {
             return Err(CmodError::BuildFailed {
                 reason: format!(
                     "{}: the build-dependency `{}` is not a `type = \"binary\"` package, and \
@@ -1460,14 +1479,7 @@ impl HostBuilds {
             },
             format!("{} (host tool, {})", name, ctx.triple),
         );
-        let pkg = PackageCfg {
-            cfg,
-            build,
-            packages: self.packages.clone(),
-            features: ctx.features.clone(),
-            host: self.clone(),
-            relink,
-        };
+        pkg.relink = relink;
         super::build::build_module(
             &config,
             &pkg,
@@ -1798,13 +1810,20 @@ pub fn audit_build_time(
 }
 
 /// The host triple for tools built with `compiler`: `HOST_TARGET`, or
-/// what the compiler (`CXX`, or the family's driver on `PATH`) says.
-fn host_triple(compiler: &Compiler) -> Result<String, String> {
-    let backend = cmod_build::compiler::make_backend(compiler.clone(), &BackendConfig::default())
-        .map_err(|e| e.to_string())?;
+/// what the host driver says: `HOST_CXX`, else the target build's (`CXX`,
+/// or the family's driver on `PATH`).
+fn host_triple(compiler: &Compiler, env: &host_files::HostEnv) -> Result<String, String> {
+    let backend = cmod_build::compiler::make_backend(
+        compiler.clone(),
+        &BackendConfig {
+            compiler_path: env.cxx.clone(),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
     host_files::host_triple(
         backend.as_ref(),
-        std::env::var_os(host_files::HOST_TARGET_VAR).as_deref(),
+        env.target.as_deref().map(std::ffi::OsStr::new),
     )
     .map_err(|e| e.to_string())
 }
@@ -2798,139 +2817,220 @@ mod tests {
         assert!(!err.contains("  app"), "{err}");
     }
 
-    fn no_host() -> Result<String, CmodError> {
-        panic!("the host triple is not needed")
-    }
-
-    /// ADR 0006 section 5: a native build passes without asking for the
-    /// host triple; a cross build with tool steps fails naming the package
-    /// (not supported yet), and an MSVC cross build for good.
-    #[test]
-    fn check_native_refuses_cross_builds_with_tools() {
-        check_native("calc", &Compiler::Clang, None, no_host, None).unwrap();
-        check_native(
-            "calc",
-            &Compiler::Clang,
-            Some("arm64-apple-darwin"),
-            || Ok("arm64-apple-darwin27.2.0".into()),
-            None,
-        )
-        .unwrap();
-        check_native(
-            "calc",
-            &Compiler::Gcc,
-            Some("x86_64-unknown-linux-gnu"),
-            || Ok("x86_64-linux-gnu".into()),
-            None,
-        )
-        .unwrap();
-
-        let err = check_native(
-            "calc",
-            &Compiler::Clang,
-            Some("x86_64-apple-darwin"),
-            || Ok("arm64-apple-darwin27.2.0".into()),
-            None,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("calc runs [[generate]] tool steps")
-                && err
-                    .contains("for x86_64-apple-darwin while the host is arm64-apple-darwin27.2.0")
-                && err.contains("cross builds with tools are not supported yet"),
-            "{err}"
-        );
-        let err = check_native(
-            "calc",
-            &Compiler::Gcc,
-            Some("aarch64-unknown-linux-gnu"),
-            || Ok("x86_64-linux-gnu".into()),
-            None,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("not supported yet"), "{err}");
-
-        // MSVC: a cross environment, whatever the target, and another
-        // target; both for good.
-        let host_x64 = Some(("x64".to_string(), "x64".to_string()));
-        check_native("calc", &Compiler::Msvc, None, no_host, host_x64.clone()).unwrap();
-        let err = check_native(
-            "calc",
-            &Compiler::Msvc,
-            None,
-            no_host,
-            Some(("x64".into(), "arm64".into())),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("cl.exe is a cross compiler (Hostx64\\arm64)")
-                && err.contains("MSVC cross builds with tools are not supported,"),
-            "{err}"
-        );
-        let err = check_native(
-            "calc",
-            &Compiler::Msvc,
-            Some("aarch64-pc-windows-msvc"),
-            || Ok("x86_64-pc-windows-msvc".into()),
-            host_x64,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("MSVC cross builds with tools are not supported,") && !err.contains("yet"),
-            "{err}"
-        );
-    }
-
-    /// The native check runs with the build's root, before anything is
-    /// built, and only asks for the host when a target is given: a native
-    /// build with local tool steps is not refused.
-    #[test]
-    fn a_cross_build_with_tool_steps_fails_before_anything_is_built() {
-        let tmp = TempDir::new().unwrap();
-        let t = tmp.path();
+    /// `calc` (in `t`), with `toolchain` as its `[toolchain]` table, runs
+    /// the tool `mkinc` in a step; the host side of a build of it for
+    /// `target` (or natively), with `env` as `HOST_CXX` and `HOST_TARGET`.
+    fn calc_host(
+        t: &Path,
+        toolchain: &str,
+        target: Option<&str>,
+        env: host_files::HostEnv,
+    ) -> (Config, HostBuilds) {
         write(
             &t.join("calc"),
             "calc",
             &format!(
-                "[build-dependencies]\nmkinc = {{ path = \"../mkinc\" }}\n\n{}",
+                "{toolchain}\n[build]\ntype = \"static-lib\"\n\n\
+                 [build-dependencies]\nmkinc = {{ path = \"../mkinc\" }}\n\n{}",
                 step("mkinc")
             ),
         );
         write(&t.join("mkinc"), "mkinc", BINARY);
         let mut config = Config::load(&t.join("calc")).unwrap();
-        // Native: built, and its steps run.
-        PackageCfg::root(
-            &config,
-            CfgContext::platform(LINUX),
-            None,
-            |_| Ok(None),
-            &quiet(),
-            MissingConsent::Fail,
-        )
-        .unwrap();
+        config.target = target.map(str::to_string);
+        let cfg = super::super::build::build_cfg_context(&config, &[], false);
+        let packages = Arc::new(BuildPackages::on_disk(&config, &cfg, None).unwrap());
+        let mut host = HostBuilds::new(&config, &cfg, packages, None).unwrap();
+        host.env = env;
+        (config, host)
+    }
 
-        // For a target no compiler's host is: the native check refuses it
-        // (or, without a compiler here, cannot tell the host).
-        config.target = Some("riscv32-unknown-none-elf".into());
-        let err = PackageCfg::root(
-            &config,
-            CfgContext::platform("riscv32-unknown-none-elf"),
-            None,
-            |_| Ok(None),
-            &quiet(),
-            MissingConsent::Fail,
-        )
-        .unwrap_err()
-        .to_string();
+    /// ADR 0006 section 5: a Clang cross build builds its tools with the
+    /// target driver and `--target=<host>`, or with `HOST_CXX`; the root's
+    /// `--target`, `[toolchain] target` and `sysroot` never reach a host
+    /// build, whose triple (in its flags, its fingerprint and the plan its
+    /// cache keys hold) is the host's.
+    #[test]
+    fn a_clang_cross_build_builds_tools_for_the_host_with_nothing_of_the_target() {
+        let host_triple = "aarch64-unknown-linux-gnu";
+        for host_cxx in [None, Some("/opt/host/bin/clang++")] {
+            let tmp = TempDir::new().unwrap();
+            let (config, host) = calc_host(
+                tmp.path(),
+                "[toolchain]\ncompiler = \"clang\"\ntarget = \"riscv64-unknown-linux-gnu\"\n\
+                 sysroot = \"/sdk/riscv\"\n",
+                Some("x86_64-apple-darwin"),
+                host_files::HostEnv::from_vars(
+                    host_cxx.map(std::ffi::OsStr::new),
+                    Some(std::ffi::OsStr::new(host_triple)),
+                ),
+            );
+            host.check_host(&config).unwrap();
+            let ctx = host.context().unwrap();
+            assert_eq!(ctx.triple, host_triple);
+            assert_eq!(ctx.dir_name, "aarch64-unknown-linux-gnu-clang");
+
+            let mkinc = host
+                .host_config(&tmp.path().join("mkinc"), &quiet())
+                .unwrap();
+            assert_eq!(super::super::build::build_triple(&mkinc), host_triple);
+            assert_eq!(mkinc.host_cxx.as_deref(), host_cxx.map(Path::new));
+            let build =
+                super::super::common::package_build(&mkinc.manifest, &ctx.cfg, &quiet()).unwrap();
+            let (backend_cfg, kind, target) =
+                super::super::build::setup_compiler(&mkinc, &build, &[]);
+            assert_eq!(kind, Compiler::Clang);
+            assert_eq!(target, host_triple);
+            assert_eq!(backend_cfg.sysroot, None);
+            assert_eq!(
+                backend_cfg.compiler_path.as_deref(),
+                host_cxx.map(Path::new)
+            );
+            let backend = cmod_build::compiler::make_backend(kind, &backend_cfg).unwrap();
+            let flags = backend.common_flags();
+            assert!(
+                flags.contains(&format!("--target={host_triple}")),
+                "{flags:?}"
+            );
+            assert!(
+                !flags.iter().any(|f| f.contains("sysroot")
+                    || f.contains("riscv64")
+                    || f.contains("x86_64-apple-darwin")),
+                "{flags:?}"
+            );
+            assert!(backend
+                .fingerprint()
+                .contains(&format!("target={host_triple}|")));
+            if let Some(driver) = host_cxx {
+                assert_eq!(backend.compiler_path(), Path::new(driver));
+            }
+        }
+    }
+
+    /// ADR 0006 section 5, for each family: `HOST_CXX` is the driver of
+    /// the host build (the tool's backend, and so its compile commands and
+    /// incremental record), for the host triple, with nothing of the
+    /// root's sysroot; without it, the target build's driver (`CXX`). A
+    /// GCC cross build with `HOST_CXX`, and a native MSVC build with it,
+    /// are not refused.
+    #[test]
+    fn host_cxx_is_the_driver_of_every_family() {
+        let cases = [
+            (
+                "gcc",
+                Some("aarch64-unknown-linux-gnu"),
+                "x86_64-linux-gnu",
+                "/opt/host/bin/g++-14",
+            ),
+            (
+                "msvc",
+                None,
+                "x86_64-pc-windows-msvc",
+                r"C:\VS\VC\Tools\MSVC\14.40\bin\Hostx64\x64\cl.exe",
+            ),
+            (
+                "clang",
+                Some("aarch64-unknown-linux-gnu"),
+                "x86_64-unknown-linux-gnu",
+                "/opt/host/bin/clang++",
+            ),
+        ];
+        for (family, target, host_triple, driver) in cases {
+            let tmp = TempDir::new().unwrap();
+            let (config, host) = calc_host(
+                tmp.path(),
+                &format!("[toolchain]\ncompiler = \"{family}\"\nsysroot = \"/sdk/target\"\n"),
+                target,
+                host_files::HostEnv::from_vars(
+                    Some(std::ffi::OsStr::new(driver)),
+                    Some(std::ffi::OsStr::new(host_triple)),
+                ),
+            );
+            host.check_host(&config).unwrap();
+            let ctx = host.context().unwrap();
+            assert_eq!(ctx.driver.as_deref(), Some(Path::new(driver)), "{family}");
+            let mkinc = host
+                .host_config(&tmp.path().join("mkinc"), &quiet())
+                .unwrap();
+            let build =
+                super::super::common::package_build(&mkinc.manifest, &ctx.cfg, &quiet()).unwrap();
+            let (backend_cfg, kind, triple) =
+                super::super::build::setup_compiler(&mkinc, &build, &[]);
+            assert_eq!(kind.to_string(), family);
+            assert_eq!(triple, host_triple, "{family}");
+            assert_eq!(backend_cfg.sysroot, None, "{family}");
+            let backend = cmod_build::compiler::make_backend(kind, &backend_cfg).unwrap();
+            assert_eq!(backend.compiler_path(), Path::new(driver), "{family}");
+            assert_eq!(backend.target(), Some(host_triple), "{family}");
+            assert!(
+                !backend.common_flags().iter().any(|f| f.contains("sysroot")),
+                "{family}: {:?}",
+                backend.common_flags()
+            );
+
+            // The root's own build keeps the target build's driver.
+            let root_build =
+                super::super::common::package_build(&config.manifest, &ctx.cfg, &quiet()).unwrap();
+            let (root_cfg, _, _) = super::super::build::setup_compiler(&config, &root_build, &[]);
+            assert_eq!(root_cfg.compiler_path, None, "{family}");
+        }
+    }
+    /// A build that cannot build its tools for the host is refused before
+    /// anything is built (here an MSVC cross build, which needs no compiler
+    /// to tell); the refusal is kept, so a command that only warns
+    /// (`compile-commands`) builds no tool and runs no step afterwards.
+    #[test]
+    fn a_refused_host_build_builds_no_tool_afterwards() {
+        let tmp = TempDir::new().unwrap();
+        let (config, host) = calc_host(
+            tmp.path(),
+            "[toolchain]\ncompiler = \"msvc\"\n",
+            Some("aarch64-pc-windows-msvc"),
+            host_files::HostEnv::from_vars(
+                None,
+                Some(std::ffi::OsStr::new("x86_64-pc-windows-msvc")),
+            ),
+        );
+        let err = host.check_host(&config).unwrap_err().to_string();
         assert!(
-            err.contains("cross builds with tools are not supported yet")
-                || err.contains("cannot tell which triple to build host tools for"),
+            err.contains("calc runs [[generate]] tool steps")
+                && err.contains(
+                    "this build is for aarch64-pc-windows-msvc while the host is \
+                     x86_64-pc-windows-msvc"
+                )
+                && err.contains("MSVC cross builds with tools are not supported"),
             "{err}"
         );
+        assert_eq!(host.context().unwrap_err().to_string(), err);
+        let host = Arc::new(host);
+        assert!(host
+            .built_tool(&config.manifest, &config.root, "mkinc")
+            .is_err());
+
+        // A Clang cross build is not refused, and a build without tool
+        // steps is never checked.
+        let tmp = TempDir::new().unwrap();
+        let (config, host) = calc_host(
+            tmp.path(),
+            "[toolchain]\ncompiler = \"clang\"\n",
+            Some("riscv32-unknown-none-elf"),
+            host_files::HostEnv::default(),
+        );
+        host.check_host(&config).unwrap();
+        let tmp = TempDir::new().unwrap();
+        write(
+            &tmp.path().join("app"),
+            "app",
+            "[toolchain]\ncompiler = \"gcc\"\n",
+        );
+        let mut config = Config::load(&tmp.path().join("app")).unwrap();
+        config.target = Some("aarch64-unknown-linux-gnu".into());
+        let cfg = super::super::build::build_cfg_context(&config, &[], false);
+        let packages = Arc::new(BuildPackages::on_disk(&config, &cfg, None).unwrap());
+        HostBuilds::new(&config, &cfg, packages, None)
+            .unwrap()
+            .check_host(&config)
+            .unwrap();
     }
 
     // --- host builds, with a real compiler ---

@@ -57,6 +57,11 @@ pub struct Config {
     /// never read or written. It overrides [`Config::build_dir`]; `None`
     /// builds under the package's own `build/`.
     pub host_dir: Option<PathBuf>,
+
+    /// The compiler driver of a host build, `HOST_CXX` (ADR 0006 section
+    /// 5). `None` builds with the target build's driver (`CXX`, or the
+    /// family's on `PATH`), and always for a build for the target.
+    pub host_cxx: Option<PathBuf>,
 }
 
 impl Config {
@@ -123,6 +128,7 @@ impl Config {
             no_cache: false,
             host: None,
             host_dir: None,
+            host_cxx: None,
         })
     }
 

@@ -82,8 +82,11 @@ impl PackageCfg {
     /// unconsented tool is not even fetched; then the checkouts of the
     /// fetched tools and their host closures are asked of `checkout` too,
     /// and consent is checked again with what they hold. Without consent,
-    /// `missing_consent` says whether that fails or warns. A cross build
-    /// with tool steps is refused.
+    /// `missing_consent` says whether that fails or warns. So does a build
+    /// with tool steps that cannot build their tools for the host
+    /// ([`super::host::HostBuilds::check_host`]: a GCC cross build without
+    /// `HOST_CXX`, an MSVC cross build); after a warning it builds no tool
+    /// and runs no step.
     pub fn root(
         config: &Config,
         cfg: CfgContext,
@@ -120,7 +123,7 @@ impl PackageCfg {
         if !(warned && again.is_err()) {
             consent(again)?;
         }
-        host.check_native(config)?;
+        consent(host.check_host(config))?;
         let features = FeaturePlan::new(config, &cfg, &packages)?;
         Ok(PackageCfg {
             cfg,
@@ -685,6 +688,9 @@ pub struct DepGenerator {
     pub manifest: Manifest,
     pub cfg: CfgContext,
     pub origin: cmod_build::generate::PackageOrigin,
+    /// Its generated include directory in the build: a host build's for a
+    /// package built for the host (ADR 0006).
+    pub gen_dir: PathBuf,
 }
 
 /// Map each module that `sources` declare to its BMI in `bmi_dir`.
@@ -1564,6 +1570,10 @@ pub fn collect_path_dep_artifacts(
 
         let mut dep_config = Config::load_package(&dep_path)?;
         dep_config.profile = config.profile;
+        // A host build's path dependencies are built for the host too, each
+        // under its own `build/host/` (ADR 0006).
+        dep_config.host = config.host.clone();
+        dep_config.host_cxx = config.host_cxx.clone();
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
             &root.features,
@@ -1584,6 +1594,7 @@ pub fn collect_path_dep_artifacts(
                 manifest: dep_config.manifest.clone(),
                 cfg: dep_cfg.clone(),
                 origin: cmod_build::generate::PackageOrigin::Local,
+                gen_dir: dep_config.generated_include_dir(),
             });
         }
 
@@ -1660,6 +1671,7 @@ pub fn collect_dep_artifacts(
                 manifest: dep_config.manifest.clone(),
                 cfg: dep_cfg.clone(),
                 origin: cmod_build::generate::PackageOrigin::Fetched,
+                gen_dir: dep_config.generated_include_dir(),
             });
         }
 

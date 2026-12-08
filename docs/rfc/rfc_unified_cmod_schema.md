@@ -625,8 +625,8 @@ llvm-tblgen = { git = "https://github.com/cmod-ecosystem/llvm-project", version 
   scope `excluded`, `cmod deps --tree` marks build edges `(build)`, and
   `cmod audit` and `cmod vendor` include them.
 
-Host builds and running steps are the next stage of ADR 0006: this
-version locks build-dependencies and does not build them.
+The tools steps run are built for the host and run as "Tool steps"
+below says.
 
 ## Tool Steps: `[[generate]]` with `tool`
 
@@ -669,7 +669,9 @@ entries, counted from 1, and its first output, with the offending value:
 run are built for the host, its templates are rendered, its steps run,
 then its sources are scanned (`build`, `test`, `run`; `compile-commands`
 runs a step only when its tool is already built and up to date, and warns
-otherwise; the LSP server never runs one).
+otherwise, and its database describes the host builds of local tools and
+their local host closures with the host triple as `--target`; the LSP
+server never runs one).
 
 - **Host build.** The tool's package and its host closure are built in
   `release` with the root's compiler family, for the host triple (the
@@ -677,12 +679,16 @@ otherwise; the LSP server never runs one).
   `-dumpmachine`, the `Host<arch>` directory of MSVC's `cl.exe`;
   `HOST_TARGET` overrides it), with their own settings and their
   host-side features, and nothing of the root's sysroot, target,
-  `--features` or PIC. A local package's host build goes to
+  `--features` or PIC. `HOST_CXX`, when set, is the host compiler driver
+  for every family (the host triple is then asked of it); otherwise Clang
+  uses the target build's driver with `--target=<host triple>`, and GCC
+  uses `CXX` only in a native build. A local package's host build goes to
   `<package root>/build/host/<triple>-<compiler>/`; the tool is
   `<that directory>/<package name>` (`.exe` on Windows). The hash of the
   linked executable is recorded; a tool that no longer matches it is
   relinked before a step runs it. Host compiles use the artifact cache
-  under keys with the host triple and `release`.
+  under keys with the host triple, `release` and the host compiler's
+  version; target keys do not change.
 - **The run.** `<tool> <args...>`, no shell, in an empty
   `build/<profile>/gen/.steps/<n>/` holding `tmp/`; stdin is the null
   device; output is captured (shown on failure and with `--verbose`); no
@@ -708,8 +714,25 @@ otherwise; the LSP server never runs one).
   changed (mtime, then hash), the step is new, or with `--force`.
 - `build --dry-run` runs nothing and reports each step with its reason;
   `cmod plan` lists the root's steps in a `generate` array (the plan is
-  then an object with `nodes` and `generate`); `cmod emit-cmake` fails
-  naming the step, as it cannot export one yet.
+  then an object with `nodes` and `generate`); `cmod explain` names the
+  step behind an included header it would write again.
+- **`cmod emit-cmake`** writes `add_executable` for every tool a step
+  runs, whatever reaches it, never linked, and LLVM's `LLVM_TABLEGEN`
+  pattern for each: a `<TOOL>_EXECUTABLE` cache variable (the target name
+  upper-cased, other characters `_`). When it is set, steps run it and
+  the tool's target leaves `all`; a library only tools link (none of the
+  exported packages reach it) is always out of `all`, built only when a
+  tool target that links it is; when it is empty and
+  `CMAKE_CROSSCOMPILING` is true, configuring fails with a `FATAL_ERROR`
+  naming it; otherwise steps run `$<TARGET_FILE:<tool>>` and depend on the
+  target. Each step is an `add_custom_command(OUTPUT ... COMMAND ...
+  DEPENDS <inputs> VERBATIM)`, with `DEPFILE` for `depfile = true`,
+  writing into the package's generated include directory in the build
+  tree, which the package gets as an include directory; a custom target
+  and `add_dependencies` order the package after its outputs. Paths are
+  absolute (`${CMAKE_CURRENT_SOURCE_DIR}`-relative under the export).
+  A fetched package's steps and tools are exported only with consent
+  (below), failing with the same error otherwise.
 
 **Consent for fetched packages** (ADR 0006 section 9). Steps of the root,
 workspace members and path dependencies reached only through them run
@@ -728,9 +751,17 @@ or `add` that changes the commit of such a package, or adds a package to a
 locked tool's host closure, fails unless given `--allow-build-tools`. A
 fetched tool and its host closure build in
 `<root>/build/host/<triple>-<compiler>/<name>-<commit, 12 hex>/`, outside
-their checkouts. A cross build (`--target` or `[toolchain] target`
-naming another platform than the host) with steps fails up front; under
-MSVC that stays so.
+their checkouts.
+
+**Cross builds** (`--target` or `[toolchain] target` naming another
+platform than the host) build tools for the host as above; a step sees
+the target as `CMOD_TARGET` and the host as `CMOD_HOST`. Two cases fail
+up front, before anything is built: a GCC build with steps and no
+`HOST_CXX` that is not native (another target, a `CXX` that does not
+build for the machine cmod runs on, or a `HOST_TARGET` `CXX` does not
+build for), naming `HOST_CXX`; and any MSVC cross build with steps (a
+`cl.exe` under `Host<a>\<b>` with `a` and `b` different, or another
+target), with `HOST_CXX` or not (ADR 0006, Open question 10).
 
 ## Validation Rules
 

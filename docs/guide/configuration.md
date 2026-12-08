@@ -679,9 +679,10 @@ then its steps run, then its sources are scanned:
 - **The tool** is built in `release` with your compiler family, for the
   host compiler's own triple (`HOST_TARGET` overrides it), into
   `<tool package>/build/host/<triple>-<compiler>/`, never into
-  `build/debug` or `build/release`. Its own settings apply (as a
-  dependency's do); your `--target`, `--features`, sysroot and PIC do
-  not. Its dependencies are built for the host likewise, each into its
+  `build/debug` or `build/release`. `HOST_CXX`, when set, is the compiler
+  that builds it (see cross builds below). Its own settings apply (as a
+  dependency's do); your `--target`, `[toolchain] target`, `--features`,
+  sysroot and PIC do not. Its dependencies are built for the host likewise, each into its
   own host directory, and a package used both ways is built twice. cmod
   records the hash of the executable it links: one that was replaced is
   relinked before a step runs it.
@@ -710,10 +711,14 @@ then its steps run, then its sources are scanned:
   missing`, `tool changed`, `input changed: <path>`, `args changed`,
   `environment changed`, `new step`, `forced`).
 - `cmod compile-commands` runs a step only when its tool is already built
-  and up to date, and otherwise warns, naming `cmod build`. `cmod plan`
+  and up to date, and otherwise warns, naming `cmod build`; it never
+  builds a tool. Its database also describes the host builds of your
+  local tools (and the local packages they need), compiled for the host
+  (`--target=<host>`, or `HOST_CXX`), so editors index them. `cmod plan`
   lists your package's steps in a `generate` array (the plan is then an
-  object with `nodes` and `generate`). `cmod emit-cmake` cannot export
-  steps yet and fails naming the step.
+  object with `nodes` and `generate`). `cmod explain` names the step
+  behind a header it would write again. `cmod emit-cmake` exports steps
+  as CMake custom commands (see [CMake Interop](building.md#cmake-interop)).
 
 **Fetched packages need your consent.** Steps of local packages run as
 they are: the root, workspace members, and path dependencies reached only
@@ -738,7 +743,7 @@ error when the manifest is loaded. Only the root's `[security]` counts; a
 dependency's is ignored, and `--untrusted` does not bypass it.
 `build_tools` is independent of `trusted_sources`.
 
-Without the entries, `cmod build`, `test`, `run`, `plan` and `build
+Without the entries, `cmod build`, `test`, `run`, `plan`, `emit-cmake` and `build
 --dry-run` fail before any tool is built or step runs (exit code 3),
 listing each package with its URL, locked commit, steps (tool and
 arguments) or the tool's host closure, and the `build_tools` line to add.
@@ -752,6 +757,28 @@ built for the host in `build/host/<triple>-<compiler>/<name>-<commit>/` of
 the root, outside their checkouts. Consent is a review record, not a
 sandbox: see [Security](security.md#build-time-code).
 
-Cross builds (`--target` or `[toolchain] target` for another platform)
-with steps are not supported yet, and fail before anything is built;
-under MSVC they stay unsupported.
+**Cross builds.** A build for another platform (`--target` or
+`[toolchain] target`) builds its tools for the host and runs them there;
+`CMOD_TARGET` is the target and `CMOD_HOST` the host in a step's
+environment. Two environment variables choose the host side:
+
+| Variable | Meaning |
+|---|---|
+| `HOST_CXX` | The compiler that builds tools, of your compiler family, instead of the target build's (`CXX`, or `clang++`, `g++`, `cl` on `PATH`). The host triple is then asked of it. |
+| `HOST_TARGET` | The host triple, instead of what the host compiler reports (Clang's `-print-target-triple`, GCC's `-dumpmachine`, the `Host<arch>` directory of `cl.exe`). It names the `build/host/<triple>-<compiler>/` directory too. |
+
+- **Clang** needs neither: the target build's `clang++` builds the tools
+  with `--target=<host triple>`, and none of the target's `--target`,
+  sysroot or flags.
+- **GCC** has no `--target`: `CXX` builds the tools only in a native
+  build. A cross build with steps and no `HOST_CXX` (another `--target`,
+  a cross `CXX` such as `aarch64-linux-gnu-g++`, or a `HOST_TARGET` that
+  `CXX` does not build for) fails before anything is built, naming
+  `HOST_CXX`; set it to a `g++` for this machine.
+- **MSVC** cross builds with steps are not supported, with `HOST_CXX` or
+  not: a cross vcvars environment's `LIB` and `INCLUDE` are the target's.
+  Build the tools natively. A native build (`cl.exe` under
+  `Host<arch>\<arch>`) uses the environment as it is.
+
+Host compiles use the artifact cache under keys holding the host triple
+and the host compiler's version, apart from the target's.

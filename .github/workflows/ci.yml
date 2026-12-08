@@ -136,6 +136,34 @@ jobs:
         run: |
           cargo build -p cmod-cli
           ./scripts/generator-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" clang
+      # ADR 0006, acceptance 2: a cross build of calc-lib, a static library
+      # whose only source includes the table and no system header. The
+      # architectures are checked, not that it ran (Rosetta 2): an x86-64
+      # tool and an AArch64 object on Linux (`file`), an arm64 tool and an
+      # x86_64 object on macOS arm64 (`lipo -archs`). HOST_TARGET moves the
+      # host build to its own directory.
+      - name: Generator steps, cross build (ADR 0006)
+        run: |
+          CMOD="$GITHUB_WORKSPACE/target/debug/cmod"
+          if [ "$RUNNER_OS" = Linux ]; then
+            ./scripts/generator-cross-smoke.sh "$CMOD" aarch64-unknown-linux-gnu \
+              x86-64 "ARM aarch64" "x86_64-unknown-linux-gnu x86_64-pc-linux-gnu"
+          else
+            ./scripts/generator-cross-smoke.sh "$CMOD" x86_64-apple-darwin \
+              arm64 x86_64 x86_64-apple-darwin
+          fi
+      # ADR 0006, acceptance 8: the native export of calc builds with CMake
+      # 3.28+ and Ninja; a cross configure of calc-lib's export fails naming
+      # MKINC_EXECUTABLE, and builds an AArch64 object with it set.
+      - name: Generator steps, emit-cmake (ADR 0006)
+        if: runner.os == 'Linux'
+        run: |
+          command -v ninja || { sudo apt-get update && sudo apt-get install -y ninja-build; }
+          # The runner image has CMake 3.31+; install a current one if not.
+          if ! printf '3.28\n%s\n' "$(cmake --version 2>/dev/null | head -1 | sed 's/^cmake version //')" | sort -V -C; then
+            pipx install cmake && echo "$HOME/.local/bin" >> "$GITHUB_PATH" && export PATH="$HOME/.local/bin:$PATH"
+          fi
+          ./scripts/generator-cmake-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" clang++
 
   msrv:
     name: MSRV (1.80)

@@ -381,7 +381,7 @@ Kind:   InterfaceUnit
 
 ### `cmod compile-commands`
 
-Generate `compile_commands.json` for IDE integration (clangd, VS Code, etc.).
+Generate `compile_commands.json` for IDE integration (clangd, VS Code, etc.). Local code generator tools get entries for their host builds (`--target=<host>`), so editors index them; no tool is built, and a `[[generate]]` step runs only when its tool is already built, up to date and consented.
 
 ```
 cmod compile-commands
@@ -397,7 +397,7 @@ cmod plan
 
 ### `cmod emit-cmake`
 
-Export a `CMakeLists.txt` for interop with CMake-based projects: a target per package (the package or each workspace member, its path dependencies and its git dependencies checked out at their locked commits), with module units in `CXX_MODULES` file sets. Build it with CMake 3.28+ and Ninja. See [CMake Interop](building.md#cmake-interop).
+Export a `CMakeLists.txt` for interop with CMake-based projects: a target per package (the package or each workspace member, its path dependencies and its git dependencies checked out at their locked commits), with module units in `CXX_MODULES` file sets. `[[generate]]` tool steps become custom commands, and their tools executables with a `<TOOL>_EXECUTABLE` cache variable that a cross build must set (ADR 0006). Build it with CMake 3.28+ and Ninja. See [CMake Interop](building.md#cmake-interop).
 
 ```
 cmod emit-cmake

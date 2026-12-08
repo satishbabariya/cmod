@@ -3580,6 +3580,46 @@ fn test_real_generator_dry_run_builds_and_writes_nothing() {
     assert!(!calc.join("cmod.lock").exists());
 }
 
+/// ADR 0006 section 10: `cmod explain` reaches steps through included
+/// headers. After an edit of `ops.def`, `main` would be rebuilt because it
+/// includes the table, which the step would write again, and explain says
+/// which step and why.
+#[test]
+fn test_real_generator_explain_names_the_step_behind_an_included_header() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let calc = generators_fixture(tmp.path());
+    build_ok(&calc, &[]);
+    let output = run_cmod_with_llvm(&calc, &["explain", "main"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("UP TO DATE"),
+        "{}",
+        stdout(&output)
+    );
+
+    edit_file(&calc.join("ops.def"), "add\nsub\nmul\ndiv\n");
+    let output = run_cmod_with_llvm(&calc, &["explain", "main"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("NEEDS REBUILD")
+            && out.contains(
+                "ops.inc, which would be generated again; [[generate]] step 1 \
+                 (`calc/ops.inc`) of calc would run its tool mkinc (input changed: ops.def)"
+            ),
+        "{out}"
+    );
+    // Explaining wrote nothing: the table is the old one.
+    assert!(
+        !fs::read_to_string(calc.join("build/debug/gen/include/calc/ops.inc"))
+            .unwrap()
+            .contains("div")
+    );
+}
 /// ADR 0006 section 8: a step runs with no shell, in an environment
 /// cleared to PATH, the temporary directories, LC_ALL, SOURCE_DATE_EPOCH
 /// and the CMOD_* values. The tool here is a compiled program that writes
@@ -3673,6 +3713,203 @@ fn test_real_generator_step_environment_is_cleared() {
     assert!(tmpdir.ends_with("build/debug/gen/.steps/1/tmp"), "{dump}");
 }
 
+/// The architecture of the object or executable `path`, as this platform's
+/// tool says it: `lipo -archs` on macOS (`arm64`, `x86_64`), `file -b`
+/// elsewhere (`... x86-64 ...`, `... ARM aarch64 ...`).
+fn architecture(path: &Path) -> String {
+    let output = if cfg!(target_os = "macos") {
+        Command::new("lipo").arg("-archs").arg(path).output()
+    } else {
+        Command::new("file").arg("-b").arg(path).output()
+    }
+    .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    stdout(&output).trim().to_string()
+}
+
+/// The objects under `dir`, recursively.
+fn objects_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(objects_under(&path));
+        } else if path.extension().is_some_and(|e| e == "o") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// ADR 0006 section 5 and acceptance 2: a cross build builds its tool for
+/// the host and runs it. `calc-lib`, a static library whose only source
+/// includes the table and no system header, is built for another
+/// architecture: on macOS arm64 for `x86_64-apple-darwin`, on Linux x86-64
+/// for `aarch64-unknown-linux-gnu`. The architectures are checked, not
+/// that it ran (Rosetta 2 would run an x86-64 tool): the tool is the
+/// host's, the object the target's. The step saw the target as
+/// `CMOD_TARGET` and the host as `CMOD_HOST`.
+#[test]
+fn test_real_generator_cross_build_runs_a_tool_built_for_the_host() {
+    let (target, tool_arch, object_arch) =
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            ("x86_64-apple-darwin", "arm64", "x86_64")
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            ("aarch64-unknown-linux-gnu", "x86-64", "ARM aarch64")
+        } else {
+            eprintln!("Skipping: no cross target for this platform");
+            return;
+        };
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators");
+    copy_tree(&fixtures.join("mkinc"), &tmp.path().join("mkinc"));
+    copy_tree(&fixtures.join("calc-lib"), &tmp.path().join("calc-lib"));
+    let lib = tmp.path().join("calc-lib");
+
+    let output = build_ok(&lib, &["--target", target]);
+    assert_eq!(
+        status_lines(&output, "Ran"),
+        ["Ran mkinc [[generate]] step 1 (`calc/ops.inc`) (calc-lib: outputs missing); wrote calc/ops.inc"]
+    );
+    let host = mkinc_host_dir(tmp.path());
+    let tool_seen = architecture(&host.join("mkinc"));
+    assert!(tool_seen.contains(tool_arch), "tool: {tool_seen}");
+    assert!(!tmp.path().join("mkinc/build/debug").exists());
+
+    let objects = objects_under(&lib.join("build/debug"));
+    assert_eq!(objects.len(), 1, "{objects:?}");
+    let object_seen = architecture(&objects[0]);
+    assert!(object_seen.contains(object_arch), "object: {object_seen}");
+    assert!(lib.join("build/debug/libcalc-lib.a").is_file());
+
+    let record: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(lib.join("build/debug/gen/.cmod-generate.json")).unwrap(),
+    )
+    .unwrap();
+    let env = &record["steps"]["calc/ops.inc"]["env"];
+    assert_eq!(env["CMOD_TARGET"], target, "{record}");
+    let host_name = host.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        format!("{}-clang", env["CMOD_HOST"].as_str().unwrap()),
+        host_name,
+        "{record}"
+    );
+
+    // Nothing changed: nothing compiles, links or runs.
+    let output = build_ok(&lib, &["--target", target]);
+    for verb in ["Compiled", "Linked", "Ran"] {
+        assert_eq!(status_lines(&output, verb), Vec::<String>::new(), "{verb}");
+    }
+}
+/// The entry of `compile_commands.json` in `dir` for the source whose path
+/// ends with `suffix`.
+fn compile_entry(dir: &Path, suffix: &str) -> serde_json::Value {
+    let db: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("compile_commands.json")).unwrap())
+            .unwrap();
+    let suffix = suffix.replace('/', std::path::MAIN_SEPARATOR_STR);
+    db.as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["file"].as_str().unwrap().ends_with(&suffix))
+        .unwrap_or_else(|| panic!("no entry for {suffix} in {db}"))
+        .clone()
+}
+
+/// ADR 0006 section 10: `cmod compile-commands` describes the host build
+/// of a local tool, so editors index it: `mkinc`'s entry compiles for the
+/// host (`--target=<host>`, its object under its host directory), while
+/// `calc-lib`'s is for the build's `--target`, which does not reach the
+/// tool. It never builds the tool: the step is skipped with a warning
+/// until `cmod build` has built it.
+#[test]
+fn test_real_generator_compile_commands_describes_local_tools_for_the_host() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM clang not found");
+        return;
+    }
+    let target = if std::env::consts::ARCH == "aarch64" {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-unknown-linux-gnu"
+    };
+    let tmp = TempDir::new().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators");
+    copy_tree(&fixtures.join("mkinc"), &tmp.path().join("mkinc"));
+    copy_tree(&fixtures.join("calc-lib"), &tmp.path().join("calc-lib"));
+    let lib = tmp.path().join("calc-lib");
+
+    let output = run_cmod_with_llvm(&lib, &["--target", target, "compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("its tool `mkinc` is not built or not up to date"),
+        "{}",
+        stderr(&output)
+    );
+    let host = mkinc_host_dir(tmp.path());
+    assert!(
+        !host.join("mkinc").exists(),
+        "compile-commands built the tool"
+    );
+    assert!(
+        !host.join("obj").exists(),
+        "compile-commands compiled the tool"
+    );
+
+    let args = |entry: &serde_json::Value| -> Vec<String> {
+        entry["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect()
+    };
+    let tool = compile_entry(&lib, "mkinc/src/main.cpp");
+    let tool_args = args(&tool);
+    let host_target = tool_args
+        .iter()
+        .find_map(|a| a.strip_prefix("--target="))
+        .unwrap_or_else(|| panic!("no --target in {tool_args:?}"));
+    assert_eq!(
+        format!("{}-clang", cmod_core::cfg::normalize_triple(host_target)),
+        host.file_name().unwrap().to_string_lossy(),
+        "{tool_args:?}"
+    );
+    assert!(
+        !tool_args.iter().any(|a| a.contains(target)),
+        "{tool_args:?}"
+    );
+    assert!(tool_args.iter().any(|a| a == "-O2"), "{tool_args:?}");
+    let tool_output = PathBuf::from(tool["output"].as_str().unwrap());
+    assert!(
+        tool_output.starts_with(host.canonicalize().unwrap()) || tool_output.starts_with(&host),
+        "{tool_output:?}"
+    );
+
+    let lib_args = args(&compile_entry(&lib, "calc-lib/src/ops.cpp"));
+    assert!(
+        lib_args.contains(&format!("--target={target}")),
+        "{lib_args:?}"
+    );
+
+    // Once built, the tool is current: the step runs and nothing is built.
+    build_ok(&lib, &["--target", target]);
+    fs::remove_file(lib.join("build/debug/gen/include/calc/ops.inc")).unwrap();
+    let output = run_cmod_with_llvm(&lib, &["--target", target, "compile-commands"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        lib.join("build/debug/gen/include/calc/ops.inc").is_file(),
+        "{}",
+        stderr(&output)
+    );
+    for verb in ["Compiled", "Linked"] {
+        assert_eq!(status_lines(&output, verb), Vec::<String>::new(), "{verb}");
+    }
+}
 /// ADR 0006 section 9, through `cmod build`: a git package that moves its
 /// step's tool into a path sub-package of its own checkout does not make it
 /// local. Without the root's consent, the build is refused up front, before
@@ -4357,6 +4594,50 @@ fn test_real_consent_compile_commands_runs_no_unlisted_step() {
     assert!(!app.join("build/host").exists());
 }
 
+/// ADR 0006 sections 9 and 10: `cmod emit-cmake` exports a fetched
+/// package's steps and tools only where the build would run them. Without
+/// the root's `build_tools` lines it fails with the build's consent error
+/// and writes nothing; with them, `calc`'s step is a custom command and
+/// `mkinc`, which `calc` does not link, an executable with its cache
+/// variable. Nothing is built.
+#[test]
+fn test_real_consent_emit_cmake_exports_only_consented_tools() {
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path();
+    let app = consent_project(top, Layout::Git);
+    let output = run_cmod_with_local_git(&app, &["--untrusted", "resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = cmod_untrusted(&app, &["emit-cmake"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("runs [[generate]] step 1 (`calc/ops.inc`)")
+            && err.contains("build_tools = ["),
+        "{err}"
+    );
+    assert!(!app.join("CMakeLists.txt").exists());
+
+    set_build_tools(
+        &app,
+        &[entry_for(&top.join("calc")), entry_for(&top.join("mkinc"))],
+    );
+    let output = cmod_untrusted(&app, &["emit-cmake"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = fs::read_to_string(app.join("CMakeLists.txt")).unwrap();
+    for line in [
+        "add_executable(mkinc)\n",
+        "set(MKINC_EXECUTABLE \"\" CACHE FILEPATH ",
+        "add_library(calc STATIC)\n",
+        "  COMMAND \"${_CMOD_MKINC_COMMAND}\" ",
+        "add_dependencies(calc cmod_steps_calc)\n",
+        "target_link_libraries(app PUBLIC calc)\n",
+    ] {
+        assert!(text.contains(line), "{line}\nnot in:\n{text}");
+    }
+    assert!(!text.contains("target_link_libraries(calc"), "{text}");
+    assert!(!app.join("build/host").exists());
+}
 /// ADR 0006 section 9: a refused change of build-time code leaves nothing
 /// to run. After a consented build, a new `calc` commit whose step has the
 /// (already built) `mkinc` write outside the project is refused by `cmod
