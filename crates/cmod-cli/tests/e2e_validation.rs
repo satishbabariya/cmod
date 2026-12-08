@@ -5653,6 +5653,12 @@ fn test_e2e_compile_commands_ml64_entry_is_what_the_build_ran() {
     }
 }
 
+/// The paths of `argv` with `/` for `\`.
+#[cfg(unix)]
+fn slashed(argv: &[String]) -> Vec<String> {
+    argv.iter().map(|a| a.replace('\\', "/")).collect()
+}
+
 /// #174: GCC compiles a `.c` unit as C, through g++ with `-std=c17 -x c`
 /// and none of the C++ standard, `-fmodules-ts` or a module mapper; C++
 /// units keep theirs. `compile_commands.json` lists what ran, and a second
@@ -5763,6 +5769,103 @@ fn test_e2e_gcc_compiles_c_units_as_c() {
     // The C unit's record matches what the next build checks.
     run(&["build"]);
     assert_eq!(logged_commands(&log).len(), ran.len(), "rebuilt");
+}
+
+/// #175: an MSVC binary links the archive of its static-lib path
+/// dependency, as a DLL would; the dependency's lib.exe call archives only
+/// its own objects. The toolchain is a set of scripts that log their
+/// arguments and write their outputs, so this runs on any Unix host.
+#[cfg(unix)]
+#[test]
+fn test_e2e_msvc_binary_links_static_lib_dependency() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("argv.log");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let tool = |banner: &str| {
+        format!(
+            "#!/bin/sh\nif [ $# -eq 0 ]; then echo '{banner}' >&2; exit 0; fi\n\
+             {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{log}'.$$\n\
+             for a; do case \"$a\" in /Fo*) : > \"${{a#/Fo}}\";; /OUT:*) : > \"${{a#/OUT:}}\";; esac; done\n",
+            log = log.display()
+        )
+    };
+    write_script(
+        &bin.join("cl"),
+        &tool("Microsoft (R) C/C++ Optimizing Compiler Version 19.40.33811 for x64"),
+    );
+    for name in ["lib.exe", "link.exe"] {
+        write_script(&bin.join(name), &tool("Microsoft (R) Tool"));
+    }
+    let cache = tmp.path().join("cache");
+    let dep = tmp.path().join("dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"msvc\"\n\n\
+             [build]\ntype = \"static-lib\"\n\n\
+             [cache]\nlocal_path = '{}'\n",
+            cache.display()
+        ),
+    )
+    .unwrap();
+    fs::write(dep.join("src/dep.cpp"), "int dep_value() { return 7; }\n").unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [toolchain]\ncompiler = \"msvc\"\n\n\
+             [build]\ntype = \"binary\"\n\n\
+             [dependencies]\ndep = {{ path = '{}' }}\n\n\
+             [cache]\nlocal_path = '{}'\n",
+            dep.display(),
+            cache.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.cpp"),
+        "int dep_value();\nint main() { return dep_value() - 7; }\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .args(["--target", "x86_64-pc-windows-msvc", "build"])
+        .current_dir(&app)
+        .env("CXX", bin.join("cl"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let ran = logged_commands(&log);
+    let with_tool = |name: &str| -> Vec<Vec<String>> {
+        ran.iter()
+            .filter(|c| c[0].ends_with(name))
+            .map(|c| slashed(c))
+            .collect()
+    };
+    let archive = format!("{}/build/debug/libdep.a", dep.display()).replace('\\', "/");
+    let libs = with_tool("lib.exe");
+    assert_eq!(libs.len(), 1, "{ran:?}");
+    assert!(libs[0].contains(&format!("/OUT:{archive}")), "{libs:?}");
+    assert!(
+        !libs[0]
+            .iter()
+            .any(|a| a.ends_with(".a") && !a.starts_with("/OUT:")),
+        "{libs:?}"
+    );
+    let links = with_tool("link.exe");
+    assert_eq!(links.len(), 1, "{ran:?}");
+    let link = &links[0];
+    assert!(link.contains(&archive), "{link:?}");
+    assert!(
+        link.iter()
+            .any(|a| a.ends_with("main_cpp.o") || a.ends_with("main.o")),
+        "{link:?}"
+    );
 }
 
 /// Acceptance 13: the CMakeLists.txt that `cmod emit-cmake` writes

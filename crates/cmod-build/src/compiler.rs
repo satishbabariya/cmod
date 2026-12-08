@@ -1372,6 +1372,51 @@ impl MsvcBackend {
         args
     }
 
+    /// The tool (`"link"` or `"lib"`) and arguments that make `artifact`
+    /// from `objects`, or `None` for a static library with no objects of
+    /// its own. An executable or a DLL gets every input, dependency
+    /// archives included, as the Clang and GCC linkers do (#175); link.exe
+    /// tells an archive from an object by its contents, so the `lib*.a`
+    /// names cmod gives static libraries are fine. A static library
+    /// archives only its own objects: archives are never nested.
+    pub fn link_args(
+        &self,
+        objects: &[&Path],
+        output: &Path,
+        artifact: &Artifact,
+    ) -> Option<(&'static str, Vec<String>)> {
+        let out = format!("/OUT:{}", output.display());
+        let (tool, mut args, inputs): (_, _, Vec<&&Path>) = match artifact {
+            Artifact::StaticLib { .. } => {
+                let own: Vec<&&Path> = objects
+                    .iter()
+                    .filter(|p| {
+                        !matches!(
+                            p.extension().and_then(|e| e.to_str()),
+                            Some("a") | Some("lib")
+                        )
+                    })
+                    .collect();
+                if own.is_empty() {
+                    return None;
+                }
+                ("lib", vec!["/nologo".to_string(), out], own)
+            }
+            Artifact::SharedLib { .. } => (
+                "link",
+                vec!["/nologo".to_string(), "/DLL".to_string(), out],
+                objects.iter().collect(),
+            ),
+            _ => (
+                "link",
+                vec!["/nologo".to_string(), out],
+                objects.iter().collect(),
+            ),
+        };
+        args.extend(inputs.iter().map(|p| p.display().to_string()));
+        Some((tool, args))
+    }
+
     /// Resolve a toolchain sibling of cl.exe (link.exe, lib.exe).
     ///
     /// Bare names are unsafe on PATH under Git Bash/MSYS, where coreutils'
@@ -1482,41 +1527,11 @@ impl CompilerBackend for MsvcBackend {
     }
 
     fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError> {
-        let obj_only: Vec<&&Path> = objects
-            .iter()
-            .filter(|p| {
-                !matches!(
-                    p.extension().and_then(|e| e.to_str()),
-                    Some("a") | Some("lib")
-                )
-            })
-            .collect();
-        let (tool, mut args): (&str, Vec<String>) = match artifact {
-            Artifact::StaticLib { .. } => {
-                if obj_only.is_empty() {
-                    return Ok(());
-                }
-                let _ = std::fs::remove_file(output);
-                (
-                    "lib",
-                    vec!["/nologo".to_string(), format!("/OUT:{}", output.display())],
-                )
-            }
-            Artifact::SharedLib { .. } => (
-                "link",
-                vec![
-                    "/nologo".to_string(),
-                    "/DLL".to_string(),
-                    format!("/OUT:{}", output.display()),
-                ],
-            ),
-            _ => (
-                "link",
-                vec!["/nologo".to_string(), format!("/OUT:{}", output.display())],
-            ),
+        let Some((tool, args)) = self.link_args(objects, output, artifact) else {
+            return Ok(());
         };
-        for obj in &obj_only {
-            args.push(obj.display().to_string());
+        if tool == "lib" {
+            let _ = std::fs::remove_file(output);
         }
         let tool_path = self.sibling_tool(tool);
         let out =
@@ -2188,6 +2203,85 @@ mod tests {
             assert_eq!(clang.key_salt(Path::new(source)), None);
             assert_eq!(msvc.key_salt(Path::new(source)), None);
         }
+    }
+
+    /// #175: link.exe gets the dependency archives of an executable and a
+    /// DLL, as the Clang and GCC linkers do; lib.exe never nests an archive.
+    #[test]
+    fn test_msvc_links_dependency_archives() {
+        let backend = MsvcBackend::from_config(&BackendConfig::default());
+        let objects = [
+            Path::new("obj/main.o"),
+            Path::new("dep/build/debug/libdep.a"),
+            Path::new("other/dep.lib"),
+        ];
+        let exe = Path::new("build/debug/app");
+        let (tool, args) = backend
+            .link_args(
+                &objects,
+                exe,
+                &Artifact::Executable {
+                    path: exe.to_path_buf(),
+                },
+            )
+            .unwrap();
+        assert_eq!(tool, "link");
+        assert_eq!(
+            args,
+            [
+                "/nologo",
+                "/OUT:build/debug/app",
+                "obj/main.o",
+                "dep/build/debug/libdep.a",
+                "other/dep.lib",
+            ]
+        );
+
+        let dll = Path::new("build/debug/libapp.dll");
+        let (tool, args) = backend
+            .link_args(
+                &objects,
+                dll,
+                &Artifact::SharedLib {
+                    path: dll.to_path_buf(),
+                },
+            )
+            .unwrap();
+        assert_eq!(tool, "link");
+        assert_eq!(
+            args,
+            [
+                "/nologo",
+                "/DLL",
+                "/OUT:build/debug/libapp.dll",
+                "obj/main.o",
+                "dep/build/debug/libdep.a",
+                "other/dep.lib",
+            ]
+        );
+
+        let lib = Path::new("build/debug/libapp.a");
+        let (tool, args) = backend
+            .link_args(
+                &objects,
+                lib,
+                &Artifact::StaticLib {
+                    path: lib.to_path_buf(),
+                },
+            )
+            .unwrap();
+        assert_eq!(tool, "lib");
+        assert_eq!(args, ["/nologo", "/OUT:build/debug/libapp.a", "obj/main.o"]);
+        // Nothing to archive: no lib.exe at all.
+        assert!(backend
+            .link_args(
+                &objects[1..],
+                lib,
+                &Artifact::StaticLib {
+                    path: lib.to_path_buf(),
+                },
+            )
+            .is_none());
     }
 
     /// Each backend refuses the other's assembly.
