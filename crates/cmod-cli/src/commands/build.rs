@@ -421,8 +421,12 @@ pub(crate) fn generate_package_headers(
     }
     let deps = step_dep_roots(manifest, root, &steps, gen.host)?;
     let env = cmod_build::generate::StepEnv {
-        host: gen.host.context()?.triple.clone(),
-        target: gen.target.to_string(),
+        // Both normalised alike (`arm64-apple-darwin27.2.0` and
+        // `arm64-apple-darwin` are one platform), so a native build sees
+        // equal triples, and an OS update does not change the step's
+        // environment and rerun it.
+        host: cmod_core::cfg::normalize_triple(&gen.host.context()?.triple),
+        target: cmod_core::cfg::normalize_triple(gen.target),
         profile: match gen.profile {
             Profile::Debug => "debug",
             Profile::Release => "release",
