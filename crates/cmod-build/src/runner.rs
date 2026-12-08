@@ -421,6 +421,27 @@ impl BuildRunner {
         format!("{:x}", hasher.finalize())
     }
 
+    /// The flags hash `node`'s incremental record holds: [`Self::flags_hash`]
+    /// with the backend's [`CompilerBackend::key_salt`] for its source, or
+    /// `flags_hash` itself, as for nearly every node.
+    fn unit_flags_hash(&self, node: &BuildNode, flags_hash: &str) -> String {
+        use sha2::{Digest, Sha256};
+        match node
+            .source
+            .as_deref()
+            .and_then(|s| self.backend.key_salt(s))
+        {
+            Some(salt) => {
+                let mut hasher = Sha256::new();
+                hasher.update(flags_hash.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(salt.as_bytes());
+                format!("{:x}", hasher.finalize())
+            }
+            None => flags_hash.to_string(),
+        }
+    }
+
     fn clear_file_hashes(&self) {
         match self.file_hashes.lock() {
             Ok(mut guard) => guard.clear(),
@@ -550,7 +571,11 @@ impl BuildRunner {
                 Some(RebuildReason::DependencyWillRebuild(module.clone()))
             } else {
                 state
-                    .needs_rebuild(node, &flags_hash, &self.dep_output_hashes(node, plan))
+                    .needs_rebuild(
+                        node,
+                        &self.unit_flags_hash(node, &flags_hash),
+                        &self.dep_output_hashes(node, plan),
+                    )
                     .or_else(|| {
                         // A header the generation step would rewrite is
                         // still the old one on disk: the state check above
@@ -656,7 +681,9 @@ impl BuildRunner {
             cxx_standard: self.backend.cxx_standard().to_string(),
             stdlib: String::new(),
             target: plan.target.clone(),
-            flags: vec![self.backend.fingerprint()],
+            flags: std::iter::once(self.backend.fingerprint())
+                .chain(self.backend.key_salt(source).map(String::from))
+                .collect(),
         };
 
         Some((module_id.clone(), CacheKey::compute(&inputs)))
@@ -1616,6 +1643,7 @@ impl BuildRunner {
                         }
 
                         let node = &plan.nodes[idx];
+                        let flags_hash = self.unit_flags_hash(node, &flags_hash);
                         let mut failed = false;
                         match self.execute_node(node, plan, Some(&build_state), &flags_hash) {
                             Ok((outcome, inputs)) => {
@@ -1796,6 +1824,7 @@ impl BuildRunner {
                 link_nodes.push(node);
                 continue;
             }
+            let flags_hash = self.unit_flags_hash(node, &flags_hash);
             let (outcome, inputs) =
                 self.execute_node(node, plan, Some(&build_state), &flags_hash)?;
             let ms = outcome.time_ms();
@@ -1892,7 +1921,7 @@ fn resolve_header_path(path: &str, root: Option<&Path>) -> PathBuf {
 /// Discover C/C++ module source files in a directory.
 ///
 /// Looks for `.cppm`, `.ixx`, `.mpp` (module interface), `.cpp`, `.cc`, `.cxx`,
-/// and `.c` (plain C) files. Plain C files are compiled as C++ by clang++.
+/// and `.c` (plain C) files. Clang and GCC compile `.c` files as C.
 pub fn discover_sources(src_dir: &Path) -> Result<Vec<PathBuf>, CmodError> {
     let mut sources = Vec::new();
 
@@ -2830,6 +2859,74 @@ mod tests {
             key(&cxx),
             "ea5d715fb446e3c243077b2bb6ded9ae1a0844e97bde4e7e9b24816e5f68a6b9"
         );
+    }
+
+    /// #174: GCC compiles a `.c` unit as C now, so its keys change, and an
+    /// object an earlier cmod compiled as C++ is neither up-to-date nor
+    /// restored from the cache. The keys of a GCC C++ unit, and the flags
+    /// hash every other unit records, are pinned to the values cmod computed
+    /// before the fix (main at bc7177c).
+    #[test]
+    fn test_gcc_c_unit_keys_change_and_cxx_keys_are_pinned() {
+        let tmp = TempDir::new().unwrap();
+        let config = crate::compiler::BackendConfig {
+            cxx_standard: "20".to_string(),
+            profile: cmod_core::types::Profile::Debug,
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+            extra_flags: ["-DCMOD_FEATURE_FAST=1", "-Iinclude", "-Wall"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        let mut backend = crate::compiler::GccBackend::from_config(&config);
+        backend.gxx_path = PathBuf::from("/nonexistent/g++");
+        let runner = BuildRunner::new(Box::new(backend), None);
+        let flags_hash = runner.flags_hash();
+        assert_eq!(
+            flags_hash,
+            "ee879632ef56f601a09d43a4b14c742d0e072fcb671d72d446e344edb49f2f6d"
+        );
+
+        let plan = BuildPlan {
+            target: "x86_64-unknown-linux-gnu".to_string(),
+            profile: cmod_core::types::Profile::Debug,
+            build_type: BuildType::StaticLib,
+            nodes: Vec::new(),
+            build_dir: tmp.path().join("build"),
+        };
+        let unit = |file: &str, content: &str| {
+            let source = tmp.path().join(file);
+            fs::write(&source, content).unwrap();
+            BuildNode {
+                id: format!("object:unit:{file}"),
+                kind: NodeKind::Object,
+                module_name: Some("unit".to_string()),
+                source: Some(source),
+                dependencies: Vec::new(),
+                outputs: vec![tmp.path().join(format!("{file}.o"))],
+                external_imports: Vec::new(),
+                language: None,
+            }
+        };
+        let key = |node: &BuildNode| {
+            runner
+                .compute_cache_key(node, &plan, &["0123abcd".to_string()])
+                .unwrap()
+                .1
+                .to_string()
+        };
+        // The same text, so only the language tells the keys apart.
+        let text = "int unit(void) { return 1; }\n";
+        let c = unit("unit.c", text);
+        let cxx = unit("unit.cpp", text);
+        // Before the fix the C unit's key was this one too.
+        let before = "99db6d304696d7475754ae7b83379ac0b5d40b98b05f171c758746b0be36740a";
+        assert_eq!(key(&cxx), before);
+        assert_ne!(key(&c), before);
+        // The incremental state: the C++ unit records the flags hash as
+        // before, the C unit another one.
+        assert_eq!(runner.unit_flags_hash(&cxx, &flags_hash), flags_hash);
+        assert_ne!(runner.unit_flags_hash(&c, &flags_hash), flags_hash);
     }
 
     #[test]

@@ -71,6 +71,17 @@ pub trait CompilerBackend: Send + Sync {
     /// codegen. Hashed into incremental-build state and cache keys.
     fn fingerprint(&self) -> String;
 
+    /// What the keys of a unit compiled from `source` hash besides
+    /// [`CompilerBackend::fingerprint`]: its incremental-build record and
+    /// its cache key. Set when this backend now compiles such a unit
+    /// differently from an earlier cmod with the same fingerprint, so an
+    /// object that earlier compile left is not reused. `None`, which leaves
+    /// the keys as they were, for every other unit.
+    fn key_salt(&self, source: &Path) -> Option<&'static str> {
+        let _ = source;
+        None
+    }
+
     /// File extension of this compiler's BMI artifacts (without the dot).
     /// Clang emits `.pcm`, MSVC `.ifc`, GCC `.gcm`. `BuildPlan::from_graph`
     /// consumes this to shape interface/partition output paths.
@@ -247,8 +258,13 @@ fn filter_flags(flags: &[String], drop: impl Fn(&str) -> bool) -> Vec<String> {
     kept
 }
 
-/// The flags of a C unit under Clang: the C++ standard and module options
-/// go (`-std=c17 -x c` follow).
+/// Whether `source` is a C unit (`.c`), which Clang and GCC compile as C.
+fn is_c_source(source: &Path) -> bool {
+    source.extension().and_then(|e| e.to_str()) == Some("c")
+}
+
+/// The flags of a C unit under Clang and GCC: the C++ standard and module
+/// options go, which covers GCC's `-fmodules-ts` (`-std=c17 -x c` follow).
 fn c_flags(flags: &[String]) -> Vec<String> {
     filter_flags(flags, |f| {
         f.starts_with("-std=c++") || f.starts_with("-fmodule")
@@ -596,8 +612,7 @@ impl CompilerBackend for ClangBackend {
                 ])
             }
             UnitKind::Implementation => {
-                let is_c_file = unit.source.extension().and_then(|e| e.to_str()) == Some("c");
-                let mut args = if is_c_file {
+                let mut args = if is_c_source(unit.source) {
                     // Plain C: the C++ standard and module flags go, and the
                     // language is C.
                     let mut args = c_flags(&self.common_flags());
@@ -944,6 +959,19 @@ impl CompilerBackend for GccBackend {
                 args.extend(["-x".to_string(), "c++".to_string()]);
                 args
             }
+            // Plain C, as under Clang: g++ alone compiles a `.c` as C++,
+            // which rejects valid C and mangles the names of functions
+            // that C and assembly define (#174). The package's flags are
+            // its C++ units' too, so some are C++-only (`-fno-rtti`,
+            // `-Wnon-virtual-dtor`): cc1 warns about each, which `-Werror`
+            // makes an error, and Clang does not. GCC 13+'s
+            // `-Wno-complain-wrong-lang` silences exactly that warning.
+            UnitKind::Implementation if is_c_source(unit.source) => {
+                let mut args = c_flags(&self.config_flags());
+                args.extend(["-std=c17", "-x", "c", "-Wno-complain-wrong-lang"].map(String::from));
+                args.extend(depfile_args(unit.obj));
+                args
+            }
             UnitKind::Implementation => {
                 let mut args = self.config_flags();
                 args.push(format!(
@@ -1014,6 +1042,8 @@ impl CompilerBackend for GccBackend {
                 self.write_mapper(bmi, &entries)?;
                 remove_depfile(unit.obj);
             }
+            // A C unit has no module mapper.
+            UnitKind::Implementation if is_c_source(unit.source) => remove_depfile(unit.obj),
             UnitKind::Implementation => {
                 let entries: Vec<(String, PathBuf)> = bmis().collect();
                 self.write_mapper(unit.obj, &entries)?;
@@ -1155,6 +1185,12 @@ impl CompilerBackend for GccBackend {
 
     fn bmi_extension(&self) -> &'static str {
         "gcm"
+    }
+
+    /// A C unit: cmod before #174 compiled it as C++ with the same
+    /// fingerprint, and that object must not be reused.
+    fn key_salt(&self, source: &Path) -> Option<&'static str> {
+        is_c_source(source).then_some("lang=c17")
     }
 
     /// As for Clang, less the module mapper and the CMIs g++ also lists.
@@ -1340,6 +1376,51 @@ impl MsvcBackend {
         args
     }
 
+    /// The tool (`"link"` or `"lib"`) and arguments that make `artifact`
+    /// from `objects`, or `None` for a static library with no objects of
+    /// its own. An executable or a DLL gets every input, dependency
+    /// archives included, as the Clang and GCC linkers do (#175); link.exe
+    /// tells an archive from an object by its contents, so the `lib*.a`
+    /// names cmod gives static libraries are fine. A static library
+    /// archives only its own objects: archives are never nested.
+    pub fn link_args(
+        &self,
+        objects: &[&Path],
+        output: &Path,
+        artifact: &Artifact,
+    ) -> Option<(&'static str, Vec<String>)> {
+        let out = format!("/OUT:{}", output.display());
+        let (tool, mut args, inputs): (_, _, Vec<&&Path>) = match artifact {
+            Artifact::StaticLib { .. } => {
+                let own: Vec<&&Path> = objects
+                    .iter()
+                    .filter(|p| {
+                        !matches!(
+                            p.extension().and_then(|e| e.to_str()),
+                            Some("a") | Some("lib")
+                        )
+                    })
+                    .collect();
+                if own.is_empty() {
+                    return None;
+                }
+                ("lib", vec!["/nologo".to_string(), out], own)
+            }
+            Artifact::SharedLib { .. } => (
+                "link",
+                vec!["/nologo".to_string(), "/DLL".to_string(), out],
+                objects.iter().collect(),
+            ),
+            _ => (
+                "link",
+                vec!["/nologo".to_string(), out],
+                objects.iter().collect(),
+            ),
+        };
+        args.extend(inputs.iter().map(|p| p.display().to_string()));
+        Some((tool, args))
+    }
+
     /// Resolve a toolchain sibling of cl.exe (link.exe, lib.exe).
     ///
     /// Bare names are unsafe on PATH under Git Bash/MSYS, where coreutils'
@@ -1450,41 +1531,11 @@ impl CompilerBackend for MsvcBackend {
     }
 
     fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError> {
-        let obj_only: Vec<&&Path> = objects
-            .iter()
-            .filter(|p| {
-                !matches!(
-                    p.extension().and_then(|e| e.to_str()),
-                    Some("a") | Some("lib")
-                )
-            })
-            .collect();
-        let (tool, mut args): (&str, Vec<String>) = match artifact {
-            Artifact::StaticLib { .. } => {
-                if obj_only.is_empty() {
-                    return Ok(());
-                }
-                let _ = std::fs::remove_file(output);
-                (
-                    "lib",
-                    vec!["/nologo".to_string(), format!("/OUT:{}", output.display())],
-                )
-            }
-            Artifact::SharedLib { .. } => (
-                "link",
-                vec![
-                    "/nologo".to_string(),
-                    "/DLL".to_string(),
-                    format!("/OUT:{}", output.display()),
-                ],
-            ),
-            _ => (
-                "link",
-                vec!["/nologo".to_string(), format!("/OUT:{}", output.display())],
-            ),
+        let Some((tool, args)) = self.link_args(objects, output, artifact) else {
+            return Ok(());
         };
-        for obj in &obj_only {
-            args.push(obj.display().to_string());
+        if tool == "lib" {
+            let _ = std::fs::remove_file(output);
         }
         let tool_path = self.sibling_tool(tool);
         let out =
@@ -2066,6 +2117,219 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("mapper")), "{:?}", args);
         assert!(args.contains(&"-Iinclude".to_string()), "{:?}", args);
         assert_eq!(args[args.len() - 4..], ["-c", "-o", "obj/f_S.o", "src/f.S"]);
+    }
+
+    /// #174: GCC compiles a `.c` unit as C, as Clang does: the C++ standard
+    /// and module options go, `-std=c17 -x c` follow, and there is no module
+    /// mapper. Through g++, so `CXX=g++-14` picks the toolchain.
+    #[test]
+    fn test_gcc_compiles_c_units_as_c() {
+        let mut backend = GccBackend::from_config(&package_config());
+        backend.gxx_path = PathBuf::from("/opt/gcc/bin/g++-14");
+        let unit = CompileUnit {
+            source: Path::new("src/a.c"),
+            kind: UnitKind::Implementation,
+            obj: Path::new("obj/a.o"),
+            bmis: &[],
+        };
+        let commands = backend.unit_commands(&unit).unwrap();
+        assert_eq!(commands.len(), 1, "{:?}", commands);
+        assert_eq!(commands[0].program, Path::new("/opt/gcc/bin/g++-14"));
+        assert_eq!(
+            commands[0].args,
+            [
+                "-O2",
+                "-DNDEBUG",
+                "-DCMOD_FEATURE_FAST=1",
+                "-Ibuild/gen",
+                "-Iinclude",
+                "-Werror",
+                "/DUSER=1",
+                "-std=c17",
+                "-x",
+                "c",
+                "-Wno-complain-wrong-lang",
+                "-MD",
+                "-MF",
+                "obj/a.o.d",
+                "-c",
+                "-o",
+                "obj/a.o",
+                "src/a.c",
+            ]
+        );
+        assert_eq!(backend.key_salt(unit.source), Some("lang=c17"));
+    }
+
+    /// A GCC C unit keeps the package's C++-only flags, which it shares
+    /// with the C++ units, and silences cc1's complaint about each one:
+    /// under `-Werror` that complaint fails the compile for `-fno-rtti`,
+    /// where a C++ build of the same unit succeeded. C++ units are not
+    /// given the option.
+    #[test]
+    fn test_gcc_c_units_accept_cxx_only_flags() {
+        let backend = GccBackend::from_config(&BackendConfig {
+            cxx_standard: "20".to_string(),
+            extra_flags: ["-fno-rtti", "-Wnon-virtual-dtor", "-Werror"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        });
+        let unit = |source| CompileUnit {
+            source: Path::new(source),
+            kind: UnitKind::Implementation,
+            obj: Path::new("obj/a.o"),
+            bmis: &[],
+        };
+        let c = only_command(&backend, &unit("src/a.c"));
+        assert_eq!(
+            c[..9],
+            [
+                "-g",
+                "-O0",
+                "-fno-rtti",
+                "-Wnon-virtual-dtor",
+                "-Werror",
+                "-std=c17",
+                "-x",
+                "c",
+                "-Wno-complain-wrong-lang",
+            ]
+        );
+        let cxx = only_command(&backend, &unit("src/a.cpp"));
+        assert!(cxx.contains(&"-fno-rtti".to_string()), "{cxx:?}");
+        assert!(
+            !cxx.iter().any(|a| a.contains("complain-wrong-lang")),
+            "{cxx:?}"
+        );
+    }
+
+    /// GCC's C++ units keep the command line and keys they had before #174.
+    #[test]
+    fn test_gcc_cxx_unit_command_is_unchanged() {
+        let backend = GccBackend::from_config(&package_config());
+        for source in ["src/a.cpp", "src/a.cc", "src/a.cxx"] {
+            let args = only_command(
+                &backend,
+                &CompileUnit {
+                    source: Path::new(source),
+                    kind: UnitKind::Implementation,
+                    obj: Path::new("obj/a.o"),
+                    bmis: &[],
+                },
+            );
+            assert_eq!(
+                args,
+                [
+                    "-std=c++20",
+                    "-fmodules-ts",
+                    "-O2",
+                    "-DNDEBUG",
+                    "-DCMOD_FEATURE_FAST=1",
+                    "-Ibuild/gen",
+                    "-Iinclude",
+                    "-Xclang",
+                    "-fmodules-embed-all-files",
+                    "-Werror",
+                    "/DUSER=1",
+                    "-fmodule-mapper=obj/a.o.map",
+                    "-MD",
+                    "-MF",
+                    "obj/a.o.d",
+                    "-c",
+                    "-o",
+                    "obj/a.o",
+                    source,
+                ]
+            );
+            assert_eq!(backend.key_salt(Path::new(source)), None);
+        }
+        // Clang and MSVC never salt a key.
+        let clang = ClangBackend::from_config(&package_config());
+        let msvc = MsvcBackend::from_config(&package_config());
+        for source in ["src/a.c", "src/a.cpp", "src/a.S"] {
+            assert_eq!(clang.key_salt(Path::new(source)), None);
+            assert_eq!(msvc.key_salt(Path::new(source)), None);
+        }
+    }
+
+    /// #175: link.exe gets the dependency archives of an executable and a
+    /// DLL, as the Clang and GCC linkers do; lib.exe never nests an archive.
+    #[test]
+    fn test_msvc_links_dependency_archives() {
+        let backend = MsvcBackend::from_config(&BackendConfig::default());
+        let objects = [
+            Path::new("obj/main.o"),
+            Path::new("dep/build/debug/libdep.a"),
+            Path::new("other/dep.lib"),
+        ];
+        let exe = Path::new("build/debug/app");
+        let (tool, args) = backend
+            .link_args(
+                &objects,
+                exe,
+                &Artifact::Executable {
+                    path: exe.to_path_buf(),
+                },
+            )
+            .unwrap();
+        assert_eq!(tool, "link");
+        assert_eq!(
+            args,
+            [
+                "/nologo",
+                "/OUT:build/debug/app",
+                "obj/main.o",
+                "dep/build/debug/libdep.a",
+                "other/dep.lib",
+            ]
+        );
+
+        let dll = Path::new("build/debug/libapp.dll");
+        let (tool, args) = backend
+            .link_args(
+                &objects,
+                dll,
+                &Artifact::SharedLib {
+                    path: dll.to_path_buf(),
+                },
+            )
+            .unwrap();
+        assert_eq!(tool, "link");
+        assert_eq!(
+            args,
+            [
+                "/nologo",
+                "/DLL",
+                "/OUT:build/debug/libapp.dll",
+                "obj/main.o",
+                "dep/build/debug/libdep.a",
+                "other/dep.lib",
+            ]
+        );
+
+        let lib = Path::new("build/debug/libapp.a");
+        let (tool, args) = backend
+            .link_args(
+                &objects,
+                lib,
+                &Artifact::StaticLib {
+                    path: lib.to_path_buf(),
+                },
+            )
+            .unwrap();
+        assert_eq!(tool, "lib");
+        assert_eq!(args, ["/nologo", "/OUT:build/debug/libapp.a", "obj/main.o"]);
+        // Nothing to archive: no lib.exe at all.
+        assert!(backend
+            .link_args(
+                &objects[1..],
+                lib,
+                &Artifact::StaticLib {
+                    path: lib.to_path_buf(),
+                },
+            )
+            .is_none());
     }
 
     /// Each backend refuses the other's assembly.
