@@ -4431,6 +4431,20 @@ fn test_real_consent_a_refused_update_runs_no_new_step() {
     let output = cmod_untrusted(&app, &["build", "--dry-run"]);
     assert!(!outside.exists(), "{}", stderr(&output));
     assert_eq!(git_head(&checkout), new, "a dry run changed the checkout");
+    // `cmod audit` says why the listed calc would not run.
+    let output = run_cmod(&app, &["audit"]);
+    let at_new = format!(
+        "is at commit {}, but cmod.lock locks {}",
+        &new[..12],
+        &old[..12]
+    );
+    assert!(
+        stderr(&output)
+            .contains("listed in [security] build_tools, but not run as it is on disk: calc (")
+            && stderr(&output).contains(&at_new),
+        "{}",
+        stderr(&output)
+    );
 
     // A build fetches the locked commit again, and runs its step.
     let output = cmod_untrusted(&app, &["build"]);
