@@ -533,6 +533,8 @@ mod tests {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
+            // A Windows checkout may have converted the line endings.
+            let text = text.replace("\r\n", "\n");
             let mut lock = Lockfile::from_str(&text).unwrap();
             assert!(lock.packages.iter().all(|p| p.build_deps.is_empty()));
             if lock.integrity.is_some() {
