@@ -856,6 +856,7 @@ fn build_vendored_dependencies(
             &dep_pkg.build,
             &manifest_compiler(&dep_config),
         )?;
+        note_unlisted_assembly(&dep_config.root, &dep_config.manifest, shell)?;
 
         if sources.is_empty() && assembly.is_empty() {
             shell.warn(format!(
@@ -1039,6 +1040,7 @@ pub(crate) fn member_build(
     let (mut backend_cfg, compiler_kind, target) = setup_compiler(config, &root.build, &[]);
     let assembly =
         super::common::package_assembly(&member.path, &member.manifest, &build, &compiler_kind)?;
+    note_unlisted_assembly(&member.path, &member.manifest, shell)?;
     if sources.is_empty() && assembly.is_empty() {
         return Ok(None);
     }
