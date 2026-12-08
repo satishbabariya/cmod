@@ -1319,22 +1319,27 @@ mod tests {
         );
     }
 
-    /// `app` using the git package `g`, whose checkout holds the path
-    /// sub-package `tools/gen` (a binary), with `g_manifest`; and `app`
-    /// itself declaring that directory as its build-dependency `gen` by
-    /// path, into the checkout, and running it.
-    fn app_using_a_tool_inside_a_checkout(t: &Path, g_manifest: &str) -> (Config, PathBuf) {
+    /// `app` using the git package `g`, whose checkout (or vendored copy)
+    /// is `at` in `app` and holds the path sub-package `tools/gen` (a
+    /// binary), with `g_manifest`; and `app` itself declaring that
+    /// directory as its build-dependency `gen` by path, into the checkout,
+    /// and running it.
+    fn app_using_a_tool_inside_a_checkout(
+        t: &Path,
+        at: &str,
+        g_manifest: &str,
+    ) -> (Config, PathBuf) {
         write(
             &t.join("app"),
             "app",
             &format!(
                 "[dependencies]\n\"github.com/acme/g\" = \"^1\"\n\n\
                  [build-dependencies]\n\
-                 gen = {{ path = \"build/deps/github.com_acme_g/tools/gen\" }}\n\n{}",
+                 gen = {{ path = \"{at}/tools/gen\" }}\n\n{}",
                 step("gen")
             ),
         );
-        let checkout = t.join("app/build/deps/github.com_acme_g");
+        let checkout = t.join("app").join(at);
         write(&checkout, "g", g_manifest);
         write(&checkout.join("tools/gen"), "gen", BINARY);
         (Config::load(&t.join("app")).unwrap(), checkout)
@@ -1348,6 +1353,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (config, checkout) = app_using_a_tool_inside_a_checkout(
             tmp.path(),
+            "build/deps/github.com_acme_g",
             "[dependencies]\ngen = { path = \"tools/gen\" }\n",
         );
         let lock = lock_of(vec![
@@ -1395,34 +1401,38 @@ mod tests {
         );
     }
 
-    /// ADR 0006 section 9: a path into a git package's checkout is fetched
-    /// code, even when the git package itself never uses that directory.
+    /// ADR 0006 section 9: a path into a git package's checkout, or into
+    /// its vendored copy, is fetched code, even when the git package itself
+    /// never uses that directory.
     #[test]
     fn a_local_path_into_a_git_checkout_is_fetched() {
-        let tmp = TempDir::new().unwrap();
-        let (config, checkout) = app_using_a_tool_inside_a_checkout(tmp.path(), "");
-        let lock = lock_of(vec![locked(
-            "github.com/acme/g",
-            "https://github.com/acme/g",
-            &[],
-            &[],
-        )]);
-        let found = found(&config, Some(&lock), |_| Ok(Some(checkout.clone())));
-        assert_eq!(
-            summary(&found),
-            [
-                ("app".to_string(), false, vec![Role::RunsTools]),
-                ("gen".to_string(), true, vec![tool("app")]),
-            ]
-        );
-        let err = refuse_fetched(&found).unwrap_err().to_string();
-        assert!(
-            err.contains(
-                "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
-                 is a tool of app"
-            ),
-            "{err}"
-        );
+        for at in ["build/deps/github.com_acme_g", "vendor/github.com_acme_g"] {
+            let tmp = TempDir::new().unwrap();
+            let (config, checkout) = app_using_a_tool_inside_a_checkout(tmp.path(), at, "");
+            let lock = lock_of(vec![locked(
+                "github.com/acme/g",
+                "https://github.com/acme/g",
+                &[],
+                &[],
+            )]);
+            let found = found(&config, Some(&lock), |_| Ok(Some(checkout.clone())));
+            assert_eq!(
+                summary(&found),
+                [
+                    ("app".to_string(), false, vec![Role::RunsTools]),
+                    ("gen".to_string(), true, vec![tool("app")]),
+                ],
+                "{at}"
+            );
+            let err = refuse_fetched(&found).unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
+                     is a tool of app"
+                ),
+                "{at}: {err}"
+            );
+        }
     }
 
     /// A fetched tool is known from the lock alone: the walk never asks for
