@@ -50,6 +50,13 @@ pub struct Config {
     /// to ([`Config::build_dir`]), whatever the profile. `None` for a build
     /// for the target.
     pub host: Option<String>,
+
+    /// The host build directory itself, for a fetched package built for
+    /// the host (ADR 0006 section 5): outside its checkout, under the
+    /// root's `build/host/`, so a `build/` committed in the checkout is
+    /// never read or written. It overrides [`Config::build_dir`]; `None`
+    /// builds under the package's own `build/`.
+    pub host_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -115,12 +122,17 @@ impl Config {
             no_default_features: false,
             no_cache: false,
             host: None,
+            host_dir: None,
         })
     }
 
     /// Build output directory: `build/<profile>`, or for a host build
-    /// (ADR 0006) `build/host/<triple>-<compiler>` (see [`Config::host`]).
+    /// (ADR 0006) `build/host/<triple>-<compiler>` (see [`Config::host`]),
+    /// or [`Config::host_dir`] when it is set.
     pub fn build_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.host_dir {
+            return dir.clone();
+        }
         if let Some(host) = &self.host {
             return self.root.join("build").join("host").join(host);
         }
@@ -322,6 +334,12 @@ version = "0.1.0"
         config.profile = Profile::Debug;
         assert_eq!(config.build_dir(), host);
         assert_eq!(config.generated_include_dir(), host.join("gen/include"));
+
+        // A fetched package's host build is elsewhere, outside its tree.
+        let outside = PathBuf::from("/root/build/host/aarch64-apple-darwin-clang/p-0123456789ab");
+        config.host_dir = Some(outside.clone());
+        assert_eq!(config.build_dir(), outside);
+        assert_eq!(config.generated_include_dir(), outside.join("gen/include"));
     }
 
     #[test]

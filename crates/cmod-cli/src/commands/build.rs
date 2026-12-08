@@ -168,6 +168,7 @@ pub fn run(
         Some(&lockfile),
         dep_checkout(&config, shell, dry_run.is_some()),
         shell,
+        super::common::MissingConsent::Fail,
     )?;
 
     // Step 2: Run pre-build hook
@@ -358,18 +359,16 @@ pub(crate) fn generate_package_headers(
         manifest.tool_steps().map(|(i, s)| (i, s.clone())).collect();
     if !steps.is_empty() {
         // Fail closed here, where the steps would run, whatever the walk
-        // before the build found (ADR 0006 section 9).
-        if origin == PackageOrigin::Fetched {
-            return Err(CmodError::SecurityViolation {
-                reason: format!(
-                    "{} is a fetched package and may not run [[generate]] tool steps \
-                     without consent ([security] build_tools), which arrives in a later \
-                     version of cmod",
-                    name
-                ),
-            });
+        // before the build found: a local package, or a fetched one the
+        // root consents to (ADR 0006 section 9). `compile-commands`, which
+        // never fails for want of consent, skips the steps instead.
+        if let Err(e) = gen.host.check_may_run(name, root, false) {
+            if gen.build_tools {
+                return Err(e);
+            }
+            shell.warn(format!("{}; its [[generate]] tool steps are not run", e));
+            steps.clear();
         }
-        gen.host.check_may_run(name, root, false)?;
     }
     let tools = step_tools(manifest, root, &mut steps, shell, gen)?;
 
@@ -720,12 +719,39 @@ pub(crate) fn build_module(
     )?;
 
     // Build vendored/resolved git dependencies and collect their artifacts.
-    // A host build has none: a fetched package in a tool's host closure is
-    // refused before the build starts (ADR 0006).
-    if let Some(lockfile) = lockfile.filter(|_| config.host.is_none()) {
-        let ven_artifacts = build_vendored_dependencies(
-            config, pkg, lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
-        )?;
+    // For a host tool (ADR 0006), `lockfile` holds the git packages it
+    // links, and only those: they are built for the host with it, each in
+    // its own host directory, from the checkouts the build found before it
+    // started.
+    if let Some(lockfile) = lockfile {
+        let ven_artifacts = if config.host.is_some() {
+            let host = pkg.host.clone();
+            build_vendored_dependencies(
+                config,
+                pkg,
+                super::common::topo_sort_packages(&lockfile.packages),
+                |dep: &LockedPackage| Ok(host.checkout_of(&dep.name)),
+                shell,
+                jobs,
+                force,
+                remote_url,
+                no_cache,
+                dry_run,
+            )?
+        } else {
+            build_vendored_dependencies(
+                config,
+                pkg,
+                pkg.packages.packages(lockfile),
+                dep_checkout(config, shell, dry_run.is_some()),
+                shell,
+                jobs,
+                force,
+                remote_url,
+                no_cache,
+                dry_run,
+            )?
+        };
         dep_artifacts.merge(&ven_artifacts);
     }
 
@@ -955,8 +981,14 @@ fn build_path_dependencies(
         // its own target dependencies with it, as the root's walk does.
         dep_config.target = Some(build_triple(config));
         // A host tool's dependencies are built for the host too, each into
-        // its own host directory (ADR 0006).
+        // its own host directory (ADR 0006): a fetched one's outside its
+        // checkout. Each is code the tool runs, so it must have been checked
+        // (and, fetched, consented to) before the build.
         dep_config.host = config.host.clone();
+        if config.host.is_some() {
+            consumer.host.check_may_run(dep_name, &dep_path, true)?;
+            dep_config.host_dir = consumer.host.fetched_host_dir(&dep_path)?;
+        }
         use_root_compiler(&mut dep_config, config, dep_name, shell);
         let dep_pkg = dependency_package(&dep_config, config, consumer, dep_name, shell)?;
 
@@ -969,8 +1001,9 @@ fn build_path_dependencies(
                 &dep_pkg.build,
             ));
 
-        // Load the path dep's own lockfile so its git dependencies get built
-        let dep_lockfile = if dep_config.lockfile_path.exists() {
+        // Load the path dep's own lockfile so its git dependencies get built.
+        // A host tool links its git packages itself (`build_module`).
+        let dep_lockfile = if dep_config.lockfile_path.exists() && config.host.is_none() {
             Lockfile::load(&dep_config.lockfile_path).ok()
         } else {
             None
@@ -1071,17 +1104,23 @@ fn build_path_dependencies(
 
 /// Build vendored/resolved git dependencies and collect their artifacts.
 ///
-/// Iterates over the lockfile packages the build's target uses
-/// ([`super::common::BuildPackages::packages`]) in topological order (so
-/// transitive deps are built first), locates each git dependency on disk (in `vendor/` or
-/// `build/deps/`), builds it, and accumulates the resulting PCM, object files,
-/// and include directories. Each is evaluated in `consumer`'s context with
-/// its own features (see [`dependency_package`]).
+/// Iterates over `packages`, in topological order (so transitive deps are
+/// built first): for a build for the target, the lockfile packages it uses
+/// ([`super::common::BuildPackages::packages`]); for a host tool (ADR
+/// 0006), the git packages it links. Each git dependency is located on
+/// disk (where the build's walk found it, or else with `find`: in
+/// `vendor/` or `build/deps/`), built, and its PCMs, object files and
+/// include directories accumulated. Each is evaluated in `consumer`'s
+/// context with its own features (see [`dependency_package`]). For a host
+/// tool each is built for the host, into its own host directory outside its
+/// checkout ([`super::host::HostBuilds::fetched_host_dir`]), and only once
+/// the check before the build consented to it.
 #[allow(clippy::too_many_arguments)]
 fn build_vendored_dependencies(
     config: &Config,
     consumer: &super::common::PackageCfg,
-    lockfile: &Lockfile,
+    packages: Vec<&LockedPackage>,
+    find: impl Fn(&LockedPackage) -> Result<Option<std::path::PathBuf>, CmodError>,
     shell: &Shell,
     jobs: usize,
     force: bool,
@@ -1091,14 +1130,10 @@ fn build_vendored_dependencies(
 ) -> Result<super::common::DepArtifacts, CmodError> {
     let mut artifacts = super::common::DepArtifacts::default();
 
-    // Find (or fetch) a dependency on disk. A dry run only looks: a missing
-    // or stale checkout is reported, never cloned or removed.
-    let find = dep_checkout(config, shell, dry_run.is_some());
-
-    // The packages this target uses, as the build's one walk picked them,
-    // in topological order so deps are ready before dependents: never one
-    // only another target needs.
-    for pkg in consumer.packages.packages(lockfile) {
+    // Find (or fetch, with `find`) a dependency on disk. A dry run only
+    // looks: a missing or stale checkout is reported, never cloned or
+    // removed.
+    for pkg in packages {
         // Only handle git-sourced dependencies
         if pkg.source.as_deref() != Some("git") {
             continue;
@@ -1141,6 +1176,13 @@ fn build_vendored_dependencies(
         dep_config.profile = config.profile;
         // The root's triple, as for path dependencies.
         dep_config.target = Some(build_triple(config));
+        // Linked into a host tool (ADR 0006): built for the host, outside
+        // its checkout, once checked as part of the tool's host closure.
+        if config.host.is_some() {
+            consumer.host.check_may_run(&pkg.name, &dep_dir, true)?;
+            dep_config.host = config.host.clone();
+            dep_config.host_dir = consumer.host.fetched_host_dir(&dep_dir)?;
+        }
         use_root_compiler(&mut dep_config, config, &pkg.name, shell);
         let dep_pkg = dependency_package(&dep_config, config, consumer, &pkg.name, shell)?;
 
@@ -1148,25 +1190,29 @@ fn build_vendored_dependencies(
         // consumers also get its generated include directory, first; its
         // own compile has that from `setup_compiler`.
         let inc_dirs = super::common::detect_include_dirs(&dep_dir, &dep_pkg.build);
-        let own_gen = super::common::generated_include(
-            &dep_config.root,
-            &dep_config.manifest,
-            dep_config.profile,
-        );
+        let own_gen =
+            (!dep_config.manifest.generate.is_empty()).then(|| dep_config.generated_include_dir());
         artifacts.include_dirs.extend(own_gen.iter().cloned());
         artifacts.include_dirs.extend(inc_dirs.clone());
 
         // Generated headers, before anything scans the sources (a package
         // without sources can still generate headers its consumers use).
-        // A fetched package's tool steps were refused before the build
-        // started (ADR 0006 section 9).
+        // Its tool steps run only with the root's consent (ADR 0006
+        // section 9), which the check before the build gave. In its
+        // checkout's build/, no directory may be a link; a host build's
+        // outputs are under the root's build/host/ instead.
         let dep_triple = build_triple(&dep_config);
+        let origin = if dep_config.host_dir.is_some() {
+            PackageOrigin::Local
+        } else {
+            PackageOrigin::Fetched
+        };
         generate_package_headers(
             &dep_config.manifest,
             &dep_config.root,
             &dep_config.generated_include_dir(),
             &dep_pkg.cfg,
-            PackageOrigin::Fetched,
+            origin,
             shell,
             &Generation {
                 host: &dep_pkg.host,
@@ -1273,7 +1319,8 @@ fn build_vendored_dependencies(
             .with_extra_obj_paths(extra_objs)
             .with_assembly(assembly)
             .with_shell(Arc::new(Shell::new(shell.verbosity())))
-            .with_dry_run(dry_run.clone());
+            .with_dry_run(dry_run.clone())
+            .with_host(dep_config.host.is_some());
 
         if let Some(remote) = make_remote_cache(config, remote_url, shell) {
             runner = runner.with_remote_cache(remote);
@@ -1524,12 +1571,22 @@ fn build_workspace(
         Some(&lockfile),
         dep_checkout(config, shell, dry_run.is_some()),
         shell,
+        super::common::MissingConsent::Fail,
     )?;
 
     // Build external git dependencies first (shared across all workspace members)
     let git_dep_artifacts = if !lockfile.packages.is_empty() {
         build_vendored_dependencies(
-            config, &root, &lockfile, shell, jobs, force, remote_url, no_cache, dry_run,
+            config,
+            &root,
+            root.packages.packages(&lockfile),
+            dep_checkout(config, shell, dry_run.is_some()),
+            shell,
+            jobs,
+            force,
+            remote_url,
+            no_cache,
+            dry_run,
         )?
     } else {
         super::common::DepArtifacts::default()
@@ -2137,6 +2194,9 @@ pub(crate) fn root_package(
             ))
         },
         shell,
+        // These commands run no step without consent: `compile-commands`
+        // skips one, with a warning.
+        super::common::MissingConsent::Warn,
     )
 }
 
@@ -2745,6 +2805,7 @@ pub fn plan(
         lockfile.as_ref(),
         dep_checkout(&config, shell, false),
         shell,
+        super::common::MissingConsent::Fail,
     )?;
 
     let src_dirs = root.build.source_dirs(&config.root);

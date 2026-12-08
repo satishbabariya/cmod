@@ -17,11 +17,15 @@ use cmod_build::runner::DryRunReport;
 use cmod_core::cfg::CfgContext;
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
+use cmod_core::lockfile::LockedPackage;
 use cmod_core::lockfile::Lockfile;
 use cmod_core::manifest::{Dependency, Manifest, ToolStep};
 use cmod_core::shell::{Shell, Verbosity};
-use cmod_core::types::{BuildType, Compiler, Profile};
+use cmod_core::types::{sanitize_package_name_for_path, BuildType, Compiler, Profile};
+use cmod_security::policy::{build_tools_entry, BuildToolsPolicy};
 
+#[cfg(test)]
+use super::common::MissingConsent;
 use super::common::{BuildPackages, FeaturePlan, PackageCfg, Side};
 
 /// Where a package that runs at build time comes from (ADR 0006 section
@@ -69,6 +73,13 @@ pub struct BuildTimePackage {
     /// was read: a fetched package that is not on disk is known from
     /// `cmod.lock` alone.
     pub steps: Vec<(usize, ToolStep)>,
+    /// Its directory, canonical, when known: where its steps run and its
+    /// tool builds from. A fetched package not on disk has none.
+    pub dir: Option<PathBuf>,
+    /// For a fetched package, the checkout (or vendored copy) of the git
+    /// package it is or is inside, when on disk: the URL that checkout was
+    /// cloned from must be the locked one for consent ([`consented`]).
+    pub checkout: Option<PathBuf>,
 }
 
 /// A package as [`build_time_packages`] knows it: one directory is one
@@ -86,6 +97,8 @@ struct Node {
     origin: Origin,
     dir: Option<PathBuf>,
     manifest: Option<Manifest>,
+    /// The checkout of the fetched package this one is or is inside.
+    checkout: Option<PathBuf>,
 }
 
 /// The edges out of each package on each side: `(side, package, whether
@@ -107,7 +120,8 @@ struct Edge {
 ///
 /// The graph is followed from the roots through both kinds of edge: on the
 /// target side, the dependencies each manifest has in `cfg` (the build's
-/// context) and its build-dependencies; on the host side, every dependency
+/// context; without one, every target's, as `cmod resolve` locks them) and
+/// its build-dependencies; on the host side, every dependency
 /// of a host package (whatever its target blocks match; the host's triple
 /// is not needed here) and its build-dependencies. A package is local when
 /// it is a root or a path dependency reached only through local packages;
@@ -124,7 +138,7 @@ pub fn build_time_packages(
     roots: &[(Manifest, PathBuf)],
     packages: &BuildPackages,
     lockfile: Option<&Lockfile>,
-    cfg: &CfgContext,
+    cfg: Option<&CfgContext>,
 ) -> Result<Vec<BuildTimePackage>, CmodError> {
     let mut nodes: BTreeMap<NodeKey, Node> = BTreeMap::new();
     let mut edges: Edges = HashMap::new();
@@ -139,6 +153,7 @@ pub fn build_time_packages(
             origin: Origin::Local { dir: dir.clone() },
             dir: Some(dir.clone()),
             manifest: Some(manifest.clone()),
+            checkout: None,
         });
         queue.push((Side::Target, key));
     }
@@ -150,9 +165,9 @@ pub fn build_time_packages(
         let node = &nodes[&key];
         let out: Vec<Edge> = match &node.manifest {
             Some(manifest) => {
-                let deps = match side {
-                    Side::Target => manifest.dependencies_for(cfg),
-                    Side::Host => manifest.all_dependencies(),
+                let deps = match (side, cfg) {
+                    (Side::Target, Some(cfg)) => manifest.dependencies_for(cfg),
+                    _ => manifest.all_dependencies(),
                 };
                 let tools = manifest.build_dependencies.clone();
                 deps.into_iter()
@@ -200,6 +215,7 @@ pub fn build_time_packages(
                     {
                         known.origin = child.origin;
                         known.name = child.name;
+                        known.checkout = child.checkout;
                     }
                 }
             }
@@ -254,6 +270,8 @@ pub fn build_time_packages(
                     .iter()
                     .flat_map(|m| m.tool_steps().map(|(i, s)| (i, s.clone())))
                     .collect(),
+                dir: node.dir.as_deref().map(canonical),
+                checkout: node.checkout.clone(),
             }
         })
         .collect();
@@ -308,12 +326,24 @@ fn child_node(
                         origin: Origin::Local { dir: dir.clone() },
                         dir: Some(dir),
                         manifest,
+                        checkout: None,
                     },
                 )
             }
             // A path sub-package of a fetched package is fetched, from the
-            // same repository.
+            // same repository, and stays inside its checkout.
             Origin::Fetched { .. } => {
+                let dir = match (&parent.dir, &parent.checkout) {
+                    (Some(parent_dir), Some(checkout)) => {
+                        Some(cmod_resolver::resolver::path_dependency_dir(
+                            Some(&canonical(checkout)),
+                            &canonical(parent_dir),
+                            &edge.name,
+                            &path,
+                        )?)
+                    }
+                    _ => dir,
+                };
                 let manifest = match &dir {
                     Some(dir) => load(dir)?,
                     None => None,
@@ -325,6 +355,7 @@ fn child_node(
                         origin: parent.origin.clone(),
                         dir,
                         manifest,
+                        checkout: parent.checkout.clone(),
                     },
                 )
             }
@@ -356,6 +387,7 @@ fn child_node(
                 commit: locked.and_then(|p| p.commit.clone()),
                 via: edge.name.clone(),
             },
+            checkout: dir.clone(),
             dir,
             manifest,
         },
@@ -371,93 +403,189 @@ fn child_node(
 /// through or lies inside, and passes it on, until nothing changes.
 fn mark_fetched(nodes: &mut BTreeMap<NodeKey, Node>, edges: &Edges, root_keys: &BTreeSet<NodeKey>) {
     loop {
-        let fetched_dirs: Vec<(&Path, &Origin)> = nodes
+        // Each fetched directory, with its origin and the checkout that
+        // holds it.
+        type Fetched<'n> = (&'n Path, (&'n Origin, &'n Option<PathBuf>));
+        let fetched_dirs: Vec<Fetched<'_>> = nodes
             .iter()
             .filter_map(|(key, node)| match (key, &node.origin) {
-                (NodeKey::Dir(dir), Origin::Fetched { .. }) => Some((dir.as_path(), &node.origin)),
+                (NodeKey::Dir(dir), Origin::Fetched { .. }) => {
+                    Some((dir.as_path(), (&node.origin, &node.checkout)))
+                }
                 _ => None,
             })
             .collect();
-        let mut updates: BTreeMap<NodeKey, Origin> = BTreeMap::new();
+        let mut updates: BTreeMap<NodeKey, (Origin, Option<PathBuf>)> = BTreeMap::new();
         for (key, node) in nodes.iter() {
             if root_keys.contains(key) || matches!(node.origin, Origin::Fetched { .. }) {
                 continue;
             }
             if let NodeKey::Dir(dir) = key {
-                if let Some((_, origin)) = fetched_dirs.iter().find(|(d, _)| dir.starts_with(d)) {
-                    updates.insert(key.clone(), (*origin).clone());
+                if let Some((_, (origin, checkout))) =
+                    fetched_dirs.iter().find(|(d, _)| dir.starts_with(d))
+                {
+                    updates.insert(key.clone(), ((*origin).clone(), (*checkout).clone()));
                 }
             }
         }
         for ((_, from), out) in edges {
-            let origin = &nodes[from].origin;
-            if !matches!(origin, Origin::Fetched { .. }) {
+            let from = &nodes[from];
+            if !matches!(from.origin, Origin::Fetched { .. }) {
                 continue;
             }
             for (_, to, _) in out {
                 if !root_keys.contains(to) && matches!(nodes[to].origin, Origin::Local { .. }) {
-                    updates.entry(to.clone()).or_insert_with(|| origin.clone());
+                    updates
+                        .entry(to.clone())
+                        .or_insert_with(|| (from.origin.clone(), from.checkout.clone()));
                 }
             }
         }
         if updates.is_empty() {
             return;
         }
-        for (key, origin) in updates {
+        for (key, (origin, checkout)) in updates {
             if let Some(node) = nodes.get_mut(&key) {
                 node.origin = origin;
+                node.checkout = checkout;
             }
         }
     }
 }
 
-/// Refuse a build in which a fetched package runs at build time (ADR 0006
-/// section 9), before anything is built: consent (`[security]
-/// build_tools`) arrives in a later version. The error lists, per package,
-/// its repository and commit and why it runs at build time.
-pub fn refuse_fetched(found: &[BuildTimePackage]) -> Result<(), CmodError> {
-    let fetched: Vec<String> = found
+/// Whether `p` may run code at build time (ADR 0006 section 9): the one
+/// place that decides it, for the check before the build
+/// ([`check_consent`]), the checks where code is about to run
+/// ([`HostBuilds::check_may_run`]) and `cmod audit`.
+///
+/// A local package may. A fetched one may only when the root's `[security]
+/// build_tools` (`policy`) lists its repository: the one its lock entry (or,
+/// for a path sub-package, that of the git package whose checkout holds
+/// it) was resolved from, at the commit `lockfile` locks, and, when it is
+/// on disk as a git checkout, the one that checkout was cloned from.
+/// Anything else fails closed: a package not locked, a lock entry that
+/// does not say what the walk found, a checkout that cannot be read.
+pub fn consented(
+    p: &BuildTimePackage,
+    policy: &BuildToolsPolicy,
+    lockfile: Option<&Lockfile>,
+) -> bool {
+    let Origin::Fetched { repo, commit, via } = &p.origin else {
+        return true;
+    };
+    let Some(commit) = commit else {
+        return false;
+    };
+    let Some(locked) = lockfile.and_then(|l| l.find_package(via)) else {
+        return false;
+    };
+    if locked.repo.as_deref() != Some(repo.as_str()) || locked.commit.as_deref() != Some(commit) {
+        return false;
+    }
+    let origin = match &p.checkout {
+        Some(dir) if dir.join(".git").exists() => match git2::Repository::open(dir) {
+            Ok(repo) => cmod_resolver::git::checkout_origin(&repo),
+            Err(_) => return false,
+        },
+        _ => None,
+    };
+    policy.covers(repo, origin.as_deref())
+}
+
+/// Fail, before anything is built or run, when a fetched package in
+/// `found` would run code at build time without consent ([`consented`]).
+///
+/// The error ([`CmodError::SecurityViolation`], exit 3) lists, per package,
+/// its repository and locked commit and why it runs at build time: its
+/// steps (tool and arguments), or the tool it is with that tool's whole
+/// host closure. It ends with the `[security] build_tools` line to add to
+/// the root manifest: the entries it has, and the repositories missing.
+pub fn check_consent(
+    found: &[BuildTimePackage],
+    policy: &BuildToolsPolicy,
+    lockfile: Option<&Lockfile>,
+) -> Result<(), CmodError> {
+    let missing: Vec<&BuildTimePackage> = found
         .iter()
-        .filter_map(|p| {
-            let Origin::Fetched { repo, commit, via } = &p.origin else {
-                return None;
-            };
-            let at = match commit {
-                Some(c) => format!(" at {}", &c[..12.min(c.len())]),
-                None => String::new(),
-            };
-            let inside = if via != &p.name {
-                format!(", inside {}", via)
-            } else {
-                String::new()
-            };
-            Some(format!(
-                "  {} ({}{}{}): {}",
-                p.name,
-                repo,
-                at,
-                inside,
-                describe_roles(p)
-            ))
-        })
+        .filter(|p| !consented(p, policy, lockfile))
         .collect();
-    if fetched.is_empty() {
+    if missing.is_empty() {
         return Ok(());
     }
+    let mut entries: Vec<String> = policy.entries().map(str::to_string).collect();
+    for p in &missing {
+        if let Origin::Fetched {
+            repo,
+            commit: Some(_),
+            ..
+        } = &p.origin
+        {
+            let entry = build_tools_entry(repo);
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    }
+    let line = format!(
+        "build_tools = [{}]",
+        entries
+            .iter()
+            .map(|e| format!("\"{}\"", e.escape_debug()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Err(CmodError::SecurityViolation {
         reason: format!(
-            "fetched packages would run code at build time (ADR 0006):\n{}\n\
-             running a fetched package's tools needs consent ([security] build_tools), \
-             which arrives in a later version of cmod; until then only local packages \
-             (the root, workspace members and path dependencies reached only through \
-             them) may run [[generate]] tool steps or provide tools",
-            fetched.join("\n")
+            "fetched packages would run code at build time, and the root manifest's \
+             [security] build_tools does not list their repositories (ADR 0006):\n{}\n\
+             after reviewing what they run, list their repositories in the root's cmod.toml:\n  \
+             [security]\n  {}\n\
+             consent is a review record, not a sandbox: a consented tool runs with your \
+             permissions (see docs/guide/security.md)",
+            missing
+                .iter()
+                .map(|p| format!("  {}", describe_package(p, found)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            line
         ),
     })
 }
 
-/// Why `p` runs at build time, in words.
-fn describe_roles(p: &BuildTimePackage) -> String {
+/// `p` in one line: its name, where it comes from (repository and locked
+/// commit, and the git package it is inside), and why it runs at build
+/// time ([`describe_roles`]).
+pub fn describe_package(p: &BuildTimePackage, found: &[BuildTimePackage]) -> String {
+    format!(
+        "{} ({}): {}",
+        p.name,
+        describe_origin(p),
+        describe_roles(p, found)
+    )
+}
+
+/// Where `p` comes from, in words: `local` or its repository, commit and
+/// the git package whose checkout holds it.
+fn describe_origin(p: &BuildTimePackage) -> String {
+    let Origin::Fetched { repo, commit, via } = &p.origin else {
+        return "local".to_string();
+    };
+    let at = match commit {
+        Some(c) => format!(" at {}", &c[..12.min(c.len())]),
+        None => " (not locked; run `cmod resolve`)".to_string(),
+    };
+    let inside = if via != &p.name {
+        format!(", inside {}", via)
+    } else {
+        String::new()
+    };
+    format!("{}{}{}", repo, at, inside)
+}
+
+/// Why `p` runs at build time, in words: the steps it runs (tool and
+/// arguments), and for a tool, the package it is a tool of and its whole
+/// host closure, from `found`.
+fn describe_roles(p: &BuildTimePackage, found: &[BuildTimePackage]) -> String {
     p.roles
         .iter()
         .map(|role| match role {
@@ -470,7 +598,26 @@ fn describe_roles(p: &BuildTimePackage) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Role::Tool { declarer } => format!("is a tool of {}", declarer),
+            Role::Tool { declarer } => {
+                let closure: Vec<String> = found
+                    .iter()
+                    .filter(|q| {
+                        q.roles.contains(&Role::InClosureOf {
+                            tool: p.name.clone(),
+                        })
+                    })
+                    .map(|q| format!("{} ({})", q.name, describe_origin(q)))
+                    .collect();
+                format!(
+                    "is a tool of {}, with the host closure {}",
+                    declarer,
+                    if closure.is_empty() {
+                        "[] (nothing else)".to_string()
+                    } else {
+                        format!("[{}]", closure.join(", "))
+                    }
+                )
+            }
             Role::InClosureOf { tool } => format!("is in the host closure of the tool {}", tool),
         })
         .collect::<Vec<_>>()
@@ -597,6 +744,10 @@ pub struct HostBuilds {
     target_cfg: CfgContext,
     packages: Arc<BuildPackages>,
     build_time: Vec<BuildTimePackage>,
+    /// The root's `[security] build_tools`: the only consent that counts.
+    policy: BuildToolsPolicy,
+    /// The build's lock, which consent and fetched tools are read from.
+    lockfile: Option<Lockfile>,
     context: OnceLock<Result<Arc<HostContext>, String>>,
     /// The tools built so far, by canonical package directory.
     built: Mutex<HashMap<PathBuf, HostTool>>,
@@ -605,31 +756,69 @@ pub struct HostBuilds {
     building: Mutex<Vec<PathBuf>>,
 }
 
+/// The packages a build of `config` in `cfg` runs at build time
+/// ([`build_time_packages`]), over the packages its walk found: none
+/// without a build-dependency, which the walk would have read or the lock
+/// would hold.
+pub fn find_build_time(
+    config: &Config,
+    cfg: &CfgContext,
+    packages: &BuildPackages,
+    lockfile: Option<&Lockfile>,
+) -> Result<Vec<BuildTimePackage>, CmodError> {
+    if !packages.has_build_dependencies(lockfile) {
+        return Ok(Vec::new());
+    }
+    let roots = super::common::build_roots(config)?;
+    build_time_packages(&roots, packages, lockfile, Some(cfg))
+}
+
+/// The git packages of `lockfile` whose checkouts a build needs to run
+/// `found` and the walk did not ask for: fetched build-time packages known
+/// from the lock alone (a tool, or a package in a tool's host closure, and
+/// the git package a path sub-package of theirs is inside), in name order.
+pub fn checkouts_to_find<'a>(
+    found: &[BuildTimePackage],
+    lockfile: Option<&'a Lockfile>,
+) -> Vec<&'a LockedPackage> {
+    let Some(lockfile) = lockfile else {
+        return Vec::new();
+    };
+    let names: BTreeSet<&str> = found
+        .iter()
+        .filter_map(|p| match &p.origin {
+            Origin::Fetched { via, .. } if p.checkout.is_none() => Some(via.as_str()),
+            _ => None,
+        })
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|name| lockfile.find_package(name))
+        .filter(|pkg| super::common::is_fetched(pkg))
+        .collect()
+}
+
 impl HostBuilds {
     /// The host side of a build of `config` in `cfg` (the root's
     /// context), over the packages its walk found: which packages run at
-    /// build time ([`build_time_packages`]). Nothing is built or checked,
-    /// and no compiler is run.
+    /// build time ([`find_build_time`]), and the consent the root gives
+    /// (its `[security] build_tools`; a dependency's never counts). Nothing
+    /// is built or checked, and no compiler is run.
     pub fn new(
         config: &Config,
         cfg: &CfgContext,
         packages: Arc<BuildPackages>,
         lockfile: Option<&Lockfile>,
     ) -> Result<Self, CmodError> {
-        // Nothing runs at build time without a build-dependency, which the
-        // walk would have read or the lock would hold.
-        let build_time = if packages.has_build_dependencies(lockfile) {
-            let roots = super::common::build_roots(config)?;
-            build_time_packages(&roots, &packages, lockfile, cfg)?
-        } else {
-            Vec::new()
-        };
+        let build_time = find_build_time(config, cfg, &packages, lockfile)?;
         Ok(HostBuilds {
             root: config.root.clone(),
             compiler: super::build::manifest_compiler(config),
             target_cfg: cfg.clone(),
             packages,
             build_time,
+            policy: BuildToolsPolicy::from_manifest(config.manifest.security.as_ref())?,
+            lockfile: lockfile.cloned(),
             context: OnceLock::new(),
             built: Mutex::new(HashMap::new()),
             building: Mutex::new(Vec::new()),
@@ -637,9 +826,8 @@ impl HostBuilds {
     }
 
     /// The packages this build runs at build time, with their origin: what
-    /// consent (`[security] build_tools`) and `cmod audit` will list.
-    // Read by consent, which comes later (ADR 0006 section 9).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// consent (`[security] build_tools`) and `cmod audit` list.
+    #[cfg(test)]
     pub fn build_time(&self) -> &[BuildTimePackage] {
         &self.build_time
     }
@@ -650,8 +838,9 @@ impl HostBuilds {
         &self.compiler
     }
 
-    /// The directory of the locked git package `name` as the build's walk
-    /// found it (a checkout or a vendored copy), for `{dep:<name>}`.
+    /// The directory of the locked git package `name` as the build found
+    /// it (a checkout or a vendored copy), for `{dep:<name>}` and fetched
+    /// tools.
     pub fn checkout_of(&self, name: &str) -> Option<PathBuf> {
         self.packages.checkout_of(name).map(Path::to_path_buf)
     }
@@ -662,20 +851,20 @@ impl HostBuilds {
         self.build_time.iter().find(|p| !p.steps.is_empty())
     }
 
-    /// Refuse, before anything is built, a fetched package that runs at
-    /// build time ([`refuse_fetched`]).
-    pub fn refuse_fetched(&self) -> Result<(), CmodError> {
-        refuse_fetched(&self.build_time)
+    /// Fail, before anything is built, when a fetched package would run
+    /// code at build time without the root's consent ([`check_consent`]).
+    pub fn check_consent(&self) -> Result<(), CmodError> {
+        check_consent(&self.build_time, &self.policy, self.lockfile.as_ref())
     }
 
     /// Fail closed where code is about to run: the package in `dir` (named
-    /// `name`) may run its tool steps (`role` [`Role::RunsTools`]) or be
-    /// built as a tool only if the walk before the build found it in that
-    /// directory as a local package with that role. [`refuse_fetched`]
-    /// refused every fetched one then; this check does not depend on every
-    /// path into the build having been walked. A directory inside the
-    /// root's `build/deps/` or `vendor/` is fetched code whatever the walk
-    /// said.
+    /// `name`) may run its tool steps or be built as a tool (`as_tool`)
+    /// only if the walk before the build found it in that directory with
+    /// that role, and it is local or consented ([`consented`], the same
+    /// decision as before the build). This check does not depend on every
+    /// path into the build having been walked: a directory the walk did not
+    /// record is refused, and one inside the root's `build/deps/` or
+    /// `vendor/` is fetched code whatever the walk said.
     pub fn check_may_run(&self, name: &str, dir: &Path, as_tool: bool) -> Result<(), CmodError> {
         let dir = canonical(dir);
         let what = if as_tool {
@@ -683,40 +872,140 @@ impl HostBuilds {
         } else {
             "run its [[generate]] tool steps"
         };
-        let fetched_dirs = [
-            self.root.join("build").join("deps"),
-            self.root.join("vendor"),
-        ];
-        if fetched_dirs.iter().any(|f| dir.starts_with(canonical(f))) {
-            return Err(CmodError::SecurityViolation {
-                reason: format!(
-                    "{} in {} is fetched code and may not be {} without consent \
-                     ([security] build_tools), which arrives in a later version of cmod",
-                    name,
-                    dir.display(),
-                    what
-                ),
-            });
-        }
-        let checked = self.build_time.iter().any(|p| {
-            matches!(&p.origin, Origin::Local { dir: d } if canonical(d) == dir)
+        let found = self.build_time.iter().find(|p| {
+            p.dir.as_ref() == Some(&dir)
                 && p.roles.iter().any(|r| match r {
                     Role::RunsTools => !as_tool,
                     Role::Tool { .. } | Role::InClosureOf { .. } => as_tool,
                 })
         });
-        if checked {
-            return Ok(());
+        let fetched_dirs = [
+            self.root.join("build").join("deps"),
+            self.root.join("vendor"),
+        ];
+        let in_fetched_dir = fetched_dirs.iter().any(|f| dir.starts_with(canonical(f)));
+        match found {
+            Some(p) if matches!(p.origin, Origin::Local { .. }) && !in_fetched_dir => Ok(()),
+            Some(p) if matches!(p.origin, Origin::Fetched { .. }) => {
+                if consented(p, &self.policy, self.lockfile.as_ref()) {
+                    return Ok(());
+                }
+                Err(CmodError::SecurityViolation {
+                    reason: format!(
+                        "{} in {} is fetched code ({}), and the root's [security] build_tools \
+                         does not list its repository, so it may not be {}",
+                        name,
+                        dir.display(),
+                        describe_origin(p),
+                        what
+                    ),
+                })
+            }
+            _ if in_fetched_dir => Err(CmodError::SecurityViolation {
+                reason: format!(
+                    "{} in {} is fetched code that was not checked as a consented build-time \
+                     package before the build, so it may not be {}",
+                    name,
+                    dir.display(),
+                    what
+                ),
+            }),
+            _ => Err(CmodError::SecurityViolation {
+                reason: format!(
+                    "{} in {} was not checked as a build-time package before the build, so it \
+                     may not be {}",
+                    name,
+                    dir.display(),
+                    what
+                ),
+            }),
         }
-        Err(CmodError::SecurityViolation {
-            reason: format!(
-                "{} in {} was not checked as a local build-time package before the \
-                 build, so it may not be {}",
-                name,
-                dir.display(),
-                what
-            ),
-        })
+    }
+
+    /// The directory a host build of the package in `dir` writes to, when
+    /// it is fetched (ADR 0006 section 5):
+    /// `<root>/build/host/<triple>-<compiler>/<name>-<commit, 12 hex>/`,
+    /// outside its checkout, so a `build/` committed in it is never read
+    /// or written. `None` for a local package, which builds under its own
+    /// `build/host/`. A fetched package the walk did not record, or one not
+    /// locked, is refused.
+    pub fn fetched_host_dir(&self, dir: &Path) -> Result<Option<PathBuf>, CmodError> {
+        let canon = canonical(dir);
+        let fetched = self
+            .build_time
+            .iter()
+            .find(|p| p.dir.as_ref() == Some(&canon) && matches!(p.origin, Origin::Fetched { .. }));
+        let Some(p) = fetched else {
+            return Ok(None);
+        };
+        let Origin::Fetched {
+            commit: Some(commit),
+            ..
+        } = &p.origin
+        else {
+            return Err(CmodError::SecurityViolation {
+                reason: format!(
+                    "{} in {} is fetched code that is not locked; run `cmod resolve`",
+                    p.name,
+                    dir.display()
+                ),
+            });
+        };
+        let ctx = self.context()?;
+        Ok(Some(
+            self.root
+                .join("build")
+                .join("host")
+                .join(&ctx.dir_name)
+                .join(format!(
+                    "{}-{}",
+                    sanitize_package_name_for_path(&p.name),
+                    &commit[..12.min(commit.len())]
+                )),
+        ))
+    }
+
+    /// The configuration of a host build of the package in `dir`: profile
+    /// `release`, the host triple, the root's compiler, and its host
+    /// directory ([`HostBuilds::fetched_host_dir`] for a fetched package).
+    fn host_config(&self, dir: &Path, shell: &Shell) -> Result<Config, CmodError> {
+        let ctx = self.context()?;
+        let mut config = Config::load_package(dir)?;
+        let name = config.manifest.package.name.clone();
+        config.profile = Profile::Release;
+        config.target = Some(ctx.triple.clone());
+        config.host = Some(ctx.dir_name.clone());
+        config.host_dir = self.fetched_host_dir(dir)?;
+        super::build::use_compiler(&mut config, &self.compiler, &name, shell);
+        Ok(config)
+    }
+
+    /// The git packages the tool locked as `key` links, for its host
+    /// build: those of the build's lock reachable from it through `deps`
+    /// (its `[dependencies]`, transitively), as a lock of their own. A
+    /// tool's build-dependencies are tools of its own, built apart.
+    fn link_closure(&self, key: &str) -> Option<Lockfile> {
+        let lockfile = self.lockfile.as_ref()?;
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<&str> = lockfile
+            .find_package(key)
+            .map(|p| p.deps.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        while let Some(name) = todo.pop() {
+            if name == key || !seen.insert(name.to_string()) {
+                continue;
+            }
+            if let Some(pkg) = lockfile.find_package(name) {
+                todo.extend(pkg.deps.iter().map(String::as_str));
+            }
+        }
+        let mut closure = Lockfile::new();
+        for pkg in &lockfile.packages {
+            if seen.contains(&pkg.name) && super::common::is_fetched(pkg) {
+                closure.upsert_package(pkg.clone());
+            }
+        }
+        Some(closure)
     }
 
     /// When the build has tool steps, check that it is native
@@ -820,8 +1109,33 @@ impl HostBuilds {
         shell: &Shell,
         opts: HostBuildOptions<'_>,
     ) -> Result<HostTool, CmodError> {
-        let dir = tool_dir(declarer, declarer_dir, key)?;
-        self.build_at(&dir, key, shell, opts)
+        match self.tool_dir(declarer, declarer_dir, key)? {
+            Some(dir) => self.build_at(&dir, key, shell, opts),
+            // A fetched tool not on disk: a dry run fetches nothing, and
+            // reports it; a build fetched it before it started.
+            None => match opts.dry_run {
+                Some(report) => {
+                    report.push(cmod_build::runner::DryRunEntry {
+                        node_id: key.to_string(),
+                        kind: cmod_core::types::NodeKind::Link,
+                        module: None,
+                        source: None,
+                        outputs: vec![],
+                        reason: Some(RebuildReason::DependencyNotFetched),
+                        host: true,
+                    });
+                    Ok(HostTool {
+                        key: key.to_string(),
+                        package: key.to_string(),
+                        root: PathBuf::new(),
+                        host_dir: PathBuf::new(),
+                        path: PathBuf::new(),
+                        hash: None,
+                    })
+                }
+                None => Err(not_on_disk(declarer, key)),
+            },
+        }
     }
 
     /// Before `tool` runs: the same tool when its executable is still the
@@ -853,7 +1167,9 @@ impl HostBuilds {
         declarer_dir: &Path,
         key: &str,
     ) -> Result<Option<HostTool>, CmodError> {
-        let dir = tool_dir(declarer, declarer_dir, key)?;
+        let Some(dir) = self.tool_dir(declarer, declarer_dir, key)? else {
+            return Ok(None);
+        };
         let report = Arc::new(DryRunReport::default());
         let dry_run = Some(report.clone());
         let quiet = Shell::new(Verbosity::Quiet);
@@ -886,16 +1202,53 @@ impl HostBuilds {
         declarer_dir: &Path,
         key: &str,
     ) -> Result<(PathBuf, PathBuf), CmodError> {
-        let dir = tool_dir(declarer, declarer_dir, key)?;
+        let dir = self
+            .tool_dir(declarer, declarer_dir, key)?
+            .ok_or_else(|| not_on_disk(declarer, key))?;
         let ctx = self.context()?;
-        let mut config = Config::load_package(&dir)?;
-        config.host = Some(ctx.dir_name.clone());
+        let config = self.host_config(&dir, &Shell::new(Verbosity::Quiet))?;
         let path = host_files::tool_path(
             &config.build_dir(),
             &config.manifest.package.name,
             &ctx.triple,
         );
         Ok((dir, path))
+    }
+
+    /// The directory of the build-dependency `key` of `declarer` (in
+    /// `declarer_dir`): a path one's, which in a fetched package must stay
+    /// inside its checkout, or a git one's checkout as the build found it,
+    /// `None` when it is not on disk.
+    fn tool_dir(
+        &self,
+        declarer: &Manifest,
+        declarer_dir: &Path,
+        key: &str,
+    ) -> Result<Option<PathBuf>, CmodError> {
+        let dep =
+            declarer
+                .build_dependencies
+                .get(key)
+                .ok_or_else(|| CmodError::InvalidManifest {
+                    reason: format!(
+                        "{}: `{}` is not a key of its [build-dependencies]",
+                        declarer.package.name, key
+                    ),
+                })?;
+        let Some(path) = dep.path() else {
+            return Ok(self.checkout_of(key));
+        };
+        let declarer_dir = canonical(declarer_dir);
+        let checkout = self
+            .build_time
+            .iter()
+            .find(|p| {
+                p.dir.as_ref() == Some(&declarer_dir) && matches!(p.origin, Origin::Fetched { .. })
+            })
+            .and_then(|p| p.checkout.as_deref())
+            .map(canonical);
+        cmod_resolver::resolver::path_dependency_dir(checkout.as_deref(), &declarer_dir, key, path)
+            .map(Some)
     }
 
     /// [`HostBuilds::build_tool`] for the package in `dir`.
@@ -944,12 +1297,8 @@ impl HostBuilds {
     ) -> Result<HostTool, CmodError> {
         self.check_may_run(key, dir, true)?;
         let ctx = self.context()?;
-        let mut config = Config::load_package(dir)?;
+        let config = self.host_config(dir, shell)?;
         let name = config.manifest.package.name.clone();
-        config.profile = Profile::Release;
-        config.target = Some(ctx.triple.clone());
-        config.host = Some(ctx.dir_name.clone());
-        super::build::use_compiler(&mut config, &self.compiler, &name, shell);
 
         let features = ctx
             .features
@@ -1012,7 +1361,8 @@ impl HostBuilds {
             opts.no_cache,
             false,
             &[],
-            None,
+            // The git packages it links, built for the host with it.
+            self.link_closure(key).as_ref(),
             opts.dry_run,
         )?;
 
@@ -1058,29 +1408,14 @@ fn host_triple(compiler: &Compiler) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-/// The directory of the build-dependency `key` of `declarer` (in
-/// `declarer_dir`). Only a path build-dependency is built in this version:
-/// a fetched one was refused before the build started.
-fn tool_dir(declarer: &Manifest, declarer_dir: &Path, key: &str) -> Result<PathBuf, CmodError> {
-    let dep = declarer
-        .build_dependencies
-        .get(key)
-        .ok_or_else(|| CmodError::InvalidManifest {
-            reason: format!(
-                "{}: `{}` is not a key of its [build-dependencies]",
-                declarer.package.name, key
-            ),
-        })?;
-    match dep.path() {
-        Some(path) => Ok(declarer_dir.join(path)),
-        None => Err(CmodError::SecurityViolation {
-            reason: format!(
-                "{}: the build-dependency `{}` is fetched, and running a fetched package's \
-                 tools needs consent ([security] build_tools), which arrives in a later \
-                 version of cmod",
-                declarer.package.name, key
-            ),
-        }),
+/// The error for the git build-dependency `key` of `declarer` when its
+/// checkout is not on disk.
+fn not_on_disk(declarer: &Manifest, key: &str) -> CmodError {
+    CmodError::BuildFailed {
+        reason: format!(
+            "{}: the build-dependency `{}` is not on disk; run `cmod build` to fetch it",
+            declarer.package.name, key
+        ),
     }
 }
 
@@ -1099,7 +1434,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use cmod_build::compiler::CompilerBackend;
-    use cmod_core::lockfile::LockedPackage;
     use tempfile::TempDir;
 
     const LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -1138,6 +1472,11 @@ mod tests {
             "build_deps": build_deps,
         }))
         .unwrap()
+    }
+
+    /// The check before a build, without consent to anything.
+    fn refuse(found: &[BuildTimePackage]) -> Result<(), CmodError> {
+        check_consent(found, &BuildToolsPolicy::default(), None)
     }
 
     fn lock_of(packages: Vec<LockedPackage>) -> Lockfile {
@@ -1231,7 +1570,7 @@ mod tests {
         );
         assert_eq!(found[0].steps.len(), 1);
         assert_eq!(found[0].steps[0].1.tool, "mkinc");
-        refuse_fetched(&found).unwrap();
+        refuse(&found).unwrap();
 
         // Without a build-dependency anywhere, nothing runs at build time,
         // and nothing is read to find that out.
@@ -1314,6 +1653,7 @@ mod tests {
             Some(&lock),
             |_| Ok(Some(checkout.clone())),
             &quiet(),
+            MissingConsent::Fail,
         )
         .unwrap_err();
         assert!(matches!(err, CmodError::SecurityViolation { .. }), "{err}");
@@ -1324,10 +1664,213 @@ mod tests {
             "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
              is a tool of github.com/acme/g",
             "[security] build_tools",
-            "later version",
         ] {
             assert!(err.contains(part), "{part} not in: {err}");
         }
+    }
+
+    /// `app` with `[security] build_tools = entries`, using `g` as
+    /// [`app_using_git_tools`] sets it up, `g` running the tool of its own
+    /// path sub-package `tools/gen`, with `g`'s own `[security]` consenting
+    /// to itself (which never counts). The build's root and the lock.
+    fn consenting_app(t: &Path, entries: &[&str]) -> (Config, Lockfile, PathBuf) {
+        let (_, _, checkout) = app_using_git_tools(
+            t,
+            &format!(
+                "[security]\nbuild_tools = [\"github.com/acme/g\"]\n\n\
+                 [build-dependencies]\ngen = {{ path = \"tools/gen\" }}\n\n{}",
+                step("gen")
+            ),
+        );
+        let list = entries
+            .iter()
+            .map(|e| format!("\"{e}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write(
+            &t.join("app"),
+            "app",
+            &format!(
+                "[dependencies]\n\"github.com/acme/g\" = \"^1\"\n\n\
+                 [security]\nbuild_tools = [{list}]\n"
+            ),
+        );
+        let lock = lock_of(vec![
+            locked(
+                "github.com/acme/g",
+                "https://github.com/acme/g",
+                &[],
+                &["gen"],
+            ),
+            locked("gen", "path:tools/gen", &[], &[]),
+        ]);
+        (Config::load(&t.join("app")).unwrap(), lock, checkout)
+    }
+
+    /// The root of a build of `config`, its walk finding `g` in `checkout`.
+    fn root_of(config: &Config, lock: &Lockfile, checkout: &Path) -> Result<PackageCfg, CmodError> {
+        PackageCfg::root(
+            config,
+            CfgContext::platform(LINUX),
+            Some(lock),
+            |_| Ok(Some(checkout.to_path_buf())),
+            &quiet(),
+            MissingConsent::Fail,
+        )
+    }
+
+    /// ADR 0006 section 9: the root's `build_tools` line for the repository
+    /// consents to the git package's step and to the tool in its path
+    /// sub-package (covered by the repository's line), however the line
+    /// writes the URL; the checks where code runs pass then, for exactly
+    /// those directories and roles.
+    #[test]
+    fn a_build_tools_line_consents_to_a_repository_and_its_sub_packages() {
+        for entry in [
+            "github.com/acme/g",
+            "https://GitHub.com/acme/g.git",
+            "git@github.com:acme/g",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (config, lock, checkout) = consenting_app(tmp.path(), &[entry]);
+            let root = root_of(&config, &lock, &checkout).unwrap();
+            root.host.check_may_run("g", &checkout, false).unwrap();
+            root.host
+                .check_may_run("gen", &checkout.join("tools/gen"), true)
+                .unwrap();
+            // The right package in the wrong role is still refused.
+            assert!(root.host.check_may_run("g", &checkout, true).is_err());
+            assert!(root
+                .host
+                .check_may_run("gen", &checkout.join("tools/gen"), false)
+                .is_err());
+        }
+    }
+
+    /// ADR 0006 section 9: without the line, the build is refused before
+    /// anything is built, and the error names each package's repository,
+    /// commit, steps, and the tool's host closure, and gives the exact
+    /// line to add, keeping the entries the root has. A line for another
+    /// repository whose package has the same name does not cover it, nor
+    /// does a prefix of the URL, nor the dependency's own `[security]`.
+    #[test]
+    fn consent_is_the_roots_exact_repository_line() {
+        for entries in [
+            vec![],
+            vec!["github.com/evil/g"],
+            vec!["github.com/acme"],
+            vec!["github.com/acme/g/tools/gen"],
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (config, lock, checkout) = consenting_app(tmp.path(), &entries);
+            let err = match root_of(&config, &lock, &checkout) {
+                Ok(_) => panic!("{entries:?}: consented"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, CmodError::SecurityViolation { .. }), "{err}");
+            let err = err.to_string();
+            let mut line: Vec<String> = entries.iter().map(|e| format!("\"{e}\"")).collect();
+            line.push("\"github.com/acme/g\"".into());
+            for part in [
+                "github.com/acme/g (https://github.com/acme/g at 0123456789ab): runs \
+                 [[generate]] step 1 (`ops.inc`) (`gen {input} {output}`)"
+                    .to_string(),
+                "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
+                 is a tool of github.com/acme/g, with the host closure [] (nothing else)"
+                    .to_string(),
+                format!("[security]\n  build_tools = [{}]", line.join(", ")),
+                "not a sandbox".to_string(),
+            ] {
+                assert!(err.contains(&part), "{entries:?}: {part} not in: {err}");
+            }
+            // Nothing was built.
+            assert!(!checkout.join("tools/gen/build").exists());
+        }
+    }
+
+    /// The tool's whole host closure is listed with it: here a fetched
+    /// tool known from the lock alone, and the git package it links.
+    #[test]
+    fn the_consent_error_lists_a_tools_host_closure() {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        write(
+            &t.join("app"),
+            "app",
+            &format!(
+                "[build-dependencies]\n\"github.com/acme/mkinc\" = \"^1\"\n\n{}",
+                step("github.com/acme/mkinc")
+            ),
+        );
+        let config = Config::load(&t.join("app")).unwrap();
+        let lock = lock_of(vec![
+            locked(
+                "github.com/acme/mkinc",
+                "https://github.com/acme/mkinc",
+                &["github.com/acme/support"],
+                &[],
+            ),
+            locked(
+                "github.com/acme/support",
+                "https://github.com/acme/support",
+                &[],
+                &[],
+            ),
+        ]);
+        let found = found(&config, Some(&lock), |_| Ok(None));
+        let err = check_consent(&found, &BuildToolsPolicy::default(), Some(&lock))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "github.com/acme/mkinc (https://github.com/acme/mkinc at 0123456789ab): is a \
+                 tool of app, with the host closure [github.com/acme/support \
+                 (https://github.com/acme/support at 0123456789ab)]"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("build_tools = [\"github.com/acme/mkinc\", \"github.com/acme/support\"]"),
+            "{err}"
+        );
+    }
+
+    /// A checkout cloned from another repository than the lock names is
+    /// not run under the lock's consent, nor is a package the lock does not
+    /// say is what the walk found.
+    #[test]
+    fn consent_needs_the_lock_and_the_checkout_to_agree() {
+        let tmp = TempDir::new().unwrap();
+        let (config, lock, checkout) = consenting_app(tmp.path(), &["github.com/acme/g"]);
+        let repo = git2::Repository::init(&checkout).unwrap();
+        repo.remote("origin", "https://github.com/evil/g").unwrap();
+        let err = root_of(&config, &lock, &checkout)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("build_tools = [\"github.com/acme/g\"]"),
+            "{err}"
+        );
+        repo.remote_set_url("origin", "git@github.com:acme/g.git")
+            .unwrap();
+        root_of(&config, &lock, &checkout).unwrap();
+
+        // Locked at another commit than the one the walk recorded: not this
+        // package's consent.
+        let cfg = CfgContext::platform(LINUX);
+        let packages = Arc::new(
+            BuildPackages::new(&config, &cfg, Some(&lock), |_| Ok(Some(checkout.clone()))).unwrap(),
+        );
+        let found = find_build_time(&config, &cfg, &packages, Some(&lock)).unwrap();
+        let policy = BuildToolsPolicy::from_manifest(config.manifest.security.as_ref()).unwrap();
+        check_consent(&found, &policy, Some(&lock)).unwrap();
+        let mut other = lock.clone();
+        let mut g = other.find_package("github.com/acme/g").unwrap().clone();
+        g.commit = Some("f".repeat(40));
+        other.upsert_package(g);
+        assert!(check_consent(&found, &policy, Some(&other)).is_err());
+        assert!(check_consent(&found, &policy, None).is_err());
     }
 
     /// ADR 0006 section 9: moving the step and the tool into a path
@@ -1362,7 +1905,7 @@ mod tests {
         };
         assert_eq!(found[0].origin, fetched_from_g);
         assert_eq!(found[1].origin, fetched_from_g);
-        let err = refuse_fetched(&found).unwrap_err().to_string();
+        let err = refuse(&found).unwrap_err().to_string();
         assert!(
             err.contains(
                 "sub (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): runs"
@@ -1441,6 +1984,7 @@ mod tests {
             Some(&lock),
             |_| Ok(Some(checkout.clone())),
             &quiet(),
+            MissingConsent::Fail,
         )
         .unwrap_err();
         assert!(matches!(err, CmodError::SecurityViolation { .. }), "{err}");
@@ -1476,7 +2020,7 @@ mod tests {
                 ],
                 "{at}"
             );
-            let err = refuse_fetched(&found).unwrap_err().to_string();
+            let err = refuse(&found).unwrap_err().to_string();
             assert!(
                 err.contains(
                     "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
@@ -1578,7 +2122,7 @@ mod tests {
                 ),
             ]
         );
-        let err = refuse_fetched(&found).unwrap_err().to_string();
+        let err = refuse(&found).unwrap_err().to_string();
         assert!(err.contains("github.com/acme/mkinc (https://github.com/acme/mkinc at 0123456789ab): is a tool of app"), "{err}");
         assert!(
             err.contains("is in the host closure of the tool github.com/acme/mkinc"),
@@ -1698,6 +2242,7 @@ mod tests {
             None,
             |_| Ok(None),
             &quiet(),
+            MissingConsent::Fail,
         )
         .unwrap();
 
@@ -1710,6 +2255,7 @@ mod tests {
             None,
             |_| Ok(None),
             &quiet(),
+            MissingConsent::Fail,
         )
         .unwrap_err()
         .to_string();

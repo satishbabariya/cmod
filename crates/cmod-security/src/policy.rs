@@ -317,6 +317,11 @@ impl BuildToolsPolicy {
             .collect()
     }
 
+    /// The entries, as written.
+    pub fn entries(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(written, _)| written.as_str())
+    }
+
     /// Whether there are no entries.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
