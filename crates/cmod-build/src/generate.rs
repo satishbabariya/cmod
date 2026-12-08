@@ -774,8 +774,17 @@ fn file_record(path: &Path) -> Option<FileRecord> {
     let bytes = std::fs::read(path).ok()?;
     Some(FileRecord {
         hash: hash_bytes(&bytes),
-        mtime: crate::incremental::file_mtime(path),
+        mtime: trusted_mtime(path),
     })
+}
+
+/// The mtime of `path` to record, when it can vouch for the content later:
+/// only one before now. A file written again within the same millisecond
+/// as its recorded mtime (or one dated in the future) would keep that
+/// mtime and look unchanged, so such a record has none, and the file is
+/// compared by content until it is recorded again.
+fn trusted_mtime(path: &Path) -> Option<u64> {
+    crate::incremental::file_mtime(path).filter(|&m| m < crate::runner::epoch_millis())
 }
 
 /// Whether the file at `path` is still what `recorded` says: the same
@@ -1253,7 +1262,10 @@ fn step_reason(
 fn refresh(path: &Path, recorded: &FileRecord) -> FileRecord {
     FileRecord {
         hash: recorded.hash.clone(),
-        mtime: crate::incremental::file_mtime(path).or(recorded.mtime),
+        mtime: match crate::incremental::file_mtime(path) {
+            Some(_) => trusted_mtime(path),
+            None => recorded.mtime,
+        },
     }
 }
 
@@ -1505,7 +1517,7 @@ fn install(
             output.clone(),
             FileRecord {
                 hash: hash_bytes(content),
-                mtime: crate::incremental::file_mtime(&path),
+                mtime: trusted_mtime(&path),
             },
         );
     }
@@ -1883,6 +1895,36 @@ mod tests {
     /// A depfile input recorded under a marker resolves to a path that
     /// opens, on every platform: on Windows the bases are verbatim paths,
     /// where `/` does not separate components.
+    /// An mtime that is not before the moment it is recorded cannot vouch
+    /// for the content: a second write in the same millisecond keeps it.
+    /// Such a file is recorded without one and compared by content.
+    #[test]
+    fn a_file_written_again_in_the_same_millisecond_is_seen() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ops.def");
+        std::fs::write(&path, "add\n").unwrap();
+        let when = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let set = |content: &str| {
+            std::fs::write(&path, content).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(when).unwrap();
+        };
+        set("add\n");
+        let record = file_record(&path).unwrap();
+        assert_eq!(record.mtime, None);
+        assert!(unchanged(&path, &record));
+        set("sub\n");
+        assert!(!unchanged(&path, &record));
+
+        // A file from before now keeps its mtime in the record.
+        let old = tmp.path().join("old.def");
+        std::fs::write(&old, "x\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(file_record(&old).unwrap().mtime.is_some());
+    }
+
     #[test]
     fn a_marked_path_resolves_to_the_same_file() {
         let tmp = TempDir::new().unwrap();
