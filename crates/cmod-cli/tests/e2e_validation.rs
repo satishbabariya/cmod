@@ -3578,6 +3578,59 @@ fn test_e2e_header_only_library_builds_as_the_root() {
         "{}",
         stderr(&output)
     );
+
+/// Two copies of one project, built one after the other with one artifact
+/// cache: the second's path dependency must not get the first's BMI, which
+/// sends an importer to the first copy's source, deleted by then.
+#[test]
+fn test_e2e_cached_bmi_is_not_shared_between_copies() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let write_copy = |dir: &Path| {
+        let manifest = |name: &str, kind: &str, deps: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+                 [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n\
+                 [build]\ntype = \"{kind}\"\n\n{deps}[cache]\nlocal_path = {cache:?}\n"
+            )
+        };
+        let dep = dir.join("dep");
+        fs::create_dir_all(dep.join("src")).unwrap();
+        fs::write(dep.join("cmod.toml"), manifest("dep", "static-lib", "")).unwrap();
+        fs::write(
+            dep.join("src/lib.cppm"),
+            "export module local.dep;\nexport inline int f() { return 3; }\n",
+        )
+        .unwrap();
+        let app = dir.join("app");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(
+            app.join("cmod.toml"),
+            manifest(
+                "app",
+                "binary",
+                "[dependencies]\ndep = { path = \"../dep\" }\n\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app.join("src/main.cpp"),
+            "import local.dep;\n#include <cstdio>\nint main() { std::printf(\"%d\\n\", f()); }\n",
+        )
+        .unwrap();
+        app
+    };
+    let first = tmp.path().join("first");
+    let app = write_copy(&first);
+    assert_eq!(build_and_run(&app, "app", &["build"]), "3");
+    fs::remove_dir_all(&first).unwrap();
+
+    let app = write_copy(&tmp.path().join("second"));
+    assert_eq!(build_and_run(&app, "app", &["build"]), "3");
 }
 
 // ─── Group 30: Incremental Dependencies and Links ───────────────────────────

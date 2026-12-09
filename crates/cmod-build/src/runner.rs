@@ -733,6 +733,7 @@ impl BuildRunner {
             target: plan.target.clone(),
             flags: std::iter::once(self.backend.fingerprint())
                 .chain(self.backend.key_salt(source).map(String::from))
+                .chain(bmi_source_salt(node, source))
                 .collect(),
         };
 
@@ -2551,6 +2552,16 @@ pub fn filter_included_sources(sources: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// What the cache key of a module interface unit hashes besides its text:
+/// the path of its source. A BMI names the files it was compiled from by
+/// path, and Clang reads them again when a unit imports it, so a BMI
+/// restored for a copy of the source in another directory would send the
+/// importer to the first one, which may be gone. Other units' keys do not
+/// change: their objects can be shared between copies.
+fn bmi_source_salt(node: &BuildNode, source: &Path) -> Option<String> {
+    (node.kind == NodeKind::Interface).then(|| format!("bmi-source={}", source.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2923,6 +2934,58 @@ mod tests {
         assert_eq!(
             key(&cxx),
             "ea5d715fb446e3c243077b2bb6ded9ae1a0844e97bde4e7e9b24816e5f68a6b9"
+        );
+    }
+
+    /// A module interface's key holds its source's path, as its BMI does:
+    /// two copies of one interface in two directories never share a BMI.
+    /// Copies of any other unit still share their object.
+    #[test]
+    fn test_interface_keys_hold_the_source_path() {
+        let tmp = TempDir::new().unwrap();
+        let mut backend = crate::compiler::GccBackend::from_config(&Default::default());
+        backend.gxx_path = PathBuf::from("/nonexistent/g++");
+        let runner = BuildRunner::new(Box::new(backend), None);
+        let plan = BuildPlan {
+            target: "x86_64-unknown-linux-gnu".to_string(),
+            profile: cmod_core::types::Profile::Debug,
+            build_type: BuildType::StaticLib,
+            nodes: Vec::new(),
+            build_dir: tmp.path().join("build"),
+        };
+        let unit = |dir: &str, kind: NodeKind| {
+            let source = tmp.path().join(dir).join("lib.cppm");
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(&source, "export module m;\nexport int f() { return 1; }\n").unwrap();
+            BuildNode {
+                id: format!("{dir}:{kind:?}"),
+                kind,
+                module_name: Some("m".to_string()),
+                source: Some(source),
+                dependencies: Vec::new(),
+                outputs: Vec::new(),
+                external_imports: Vec::new(),
+                language: None,
+            }
+        };
+        let key = |node: &BuildNode| {
+            runner
+                .compute_cache_key(node, &plan, &[])
+                .unwrap()
+                .1
+                .to_string()
+        };
+        assert_ne!(
+            key(&unit("a", NodeKind::Interface)),
+            key(&unit("b", NodeKind::Interface))
+        );
+        assert_eq!(
+            key(&unit("a", NodeKind::Implementation)),
+            key(&unit("b", NodeKind::Implementation))
+        );
+        assert_eq!(
+            key(&unit("a", NodeKind::Object)),
+            key(&unit("b", NodeKind::Object))
         );
     }
 
