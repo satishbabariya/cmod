@@ -4260,7 +4260,7 @@ fn test_real_consent_fetched_tools_need_the_roots_line() {
             head12(&calc)
         ),
         format!(
-            "mkinc ({} at {}): is a tool of calc, with the host closure [] (nothing else)",
+            "mkinc ({} at {}): is a tool of calc, and needs no other package",
             local_file_url(&mkinc),
             head12(&mkinc)
         ),

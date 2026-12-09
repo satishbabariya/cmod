@@ -699,15 +699,15 @@ fn describe_roles(p: &BuildTimePackage, found: &[BuildTimePackage]) -> String {
                     })
                     .map(|q| format!("{} ({})", q.name, describe_origin(q)))
                     .collect();
-                format!(
-                    "is a tool of {}, with the host closure {}",
-                    declarer,
-                    if closure.is_empty() {
-                        "[] (nothing else)".to_string()
-                    } else {
-                        format!("[{}]", closure.join(", "))
-                    }
-                )
+                if closure.is_empty() {
+                    format!("is a tool of {}, and needs no other package", declarer)
+                } else {
+                    format!(
+                        "is a tool of {}, with the host closure [{}]",
+                        declarer,
+                        closure.join(", ")
+                    )
+                }
             }
             Role::InClosureOf { tool } => format!("is in the host closure of the tool {}", tool),
         })
@@ -2217,7 +2217,7 @@ mod tests {
                  [[generate]] step 1 (`ops.inc`) (`gen {input} {output}`)"
                     .to_string(),
                 "gen (https://github.com/acme/g at 0123456789ab, inside github.com/acme/g): \
-                 is a tool of github.com/acme/g, with the host closure [] (nothing else)"
+                 is a tool of github.com/acme/g, and needs no other package"
                     .to_string(),
                 format!("[security]\n  build_tools = [{}]", line.join(", ")),
                 "not a sandbox".to_string(),
