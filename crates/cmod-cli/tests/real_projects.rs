@@ -3129,6 +3129,25 @@ fn test_real_git_build_dependencies_are_locked() {
         tree.contains("└── calc v1.0.0\n    └── mkinc v1.0.0 (build)"),
         "{tree}"
     );
+    // The flat list and --why mark it too (#194).
+    let output = run_cmod(&app, &["deps"]);
+    let flat = stdout(&output);
+    assert!(flat.contains("\nmkinc v1.0.0 ("), "{flat}");
+    assert!(
+        flat.lines()
+            .any(|l| l.starts_with("mkinc v1.0.0 (") && l.ends_with(") (build)")),
+        "{flat}"
+    );
+    assert!(
+        flat.lines()
+            .any(|l| l.starts_with("calc v1.0.0 (") && !l.ends_with("(build)")),
+        "{flat}"
+    );
+    let output = run_cmod(&app, &["deps", "--why", "mkinc"]);
+    assert_eq!(
+        stdout(&output),
+        "  calc (v1.0.0) depends on mkinc (build)\n"
+    );
 
     // sbom: `mkinc` is excluded from what `app` ships; `calc` is not.
     let output = run_cmod(&app, &["sbom"]);

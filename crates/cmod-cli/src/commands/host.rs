@@ -764,6 +764,9 @@ pub struct HostContext {
     /// `HOST_CXX`, the driver host builds use; `None` uses the target
     /// build's (Clang with `--target=<triple>`).
     pub driver: Option<PathBuf>,
+    /// `HOST_SCAN_DEPS`, Clang's scanner for host builds; `None` uses the
+    /// driver's (beside `HOST_CXX`, else the target build's).
+    pub scanner: Option<PathBuf>,
 }
 
 /// The host side of one build (ADR 0006): which packages run at build
@@ -1058,7 +1061,8 @@ impl HostBuilds {
 
     /// The configuration of a host build of the package in `dir`: profile
     /// `release`, the host triple, the root's compiler family with the host
-    /// driver (`HOST_CXX`, or the target build's), and its host directory
+    /// driver (`HOST_CXX`, or the target build's) and Clang's scanner for
+    /// it (`HOST_SCAN_DEPS`, or the driver's), and its host directory
     /// ([`HostBuilds::fetched_host_dir`] for a fetched package). Nothing of
     /// the root's target reaches it: the root's `--target`, `[toolchain]
     /// target` and `sysroot`, and its flags, stay the root's; the package's
@@ -1072,6 +1076,7 @@ impl HostBuilds {
         config.host = Some(ctx.dir_name.clone());
         config.host_dir = self.fetched_host_dir(dir)?;
         config.host_cxx = ctx.driver.clone();
+        config.host_scan_deps = ctx.scanner.clone();
         super::build::use_compiler(&mut config, &self.compiler, &name, shell);
         Ok(config)
     }
@@ -1186,6 +1191,7 @@ impl HostBuilds {
             cfg,
             features: Arc::new(features),
             driver,
+            scanner: self.env.scan_deps.clone(),
         }))
     }
 
@@ -2843,6 +2849,65 @@ mod tests {
         let mut host = HostBuilds::new(&config, &cfg, packages, None).unwrap();
         host.env = env;
         (config, host)
+    }
+
+    /// #194: `HOST_SCAN_DEPS` is the scanner of a Clang host build, with
+    /// `HOST_CXX` or without it, and never of the target build; unset, a
+    /// host build keeps the scanner it had (beside `HOST_CXX`, or the
+    /// target build's).
+    #[test]
+    fn host_scan_deps_is_the_scanner_of_host_builds_only() {
+        let scanner = Path::new("/opt/llvm-19/bin/clang-scan-deps");
+        let bin = TempDir::new().unwrap();
+        let driver = bin.path().join("clang++");
+        std::fs::write(&driver, "").unwrap();
+        std::fs::write(bin.path().join("clang-scan-deps"), "").unwrap();
+        for host_cxx in [None, Some(driver.as_path())] {
+            for scan_deps in [None, Some(scanner)] {
+                let tmp = TempDir::new().unwrap();
+                let (config, host) = calc_host(
+                    tmp.path(),
+                    "[toolchain]\ncompiler = \"clang\"\n",
+                    None,
+                    host_files::HostEnv::from_vars(
+                        host_cxx.map(Path::as_os_str),
+                        Some(std::ffi::OsStr::new("aarch64-unknown-linux-gnu")),
+                    )
+                    .with_scan_deps(scan_deps.map(Path::as_os_str)),
+                );
+                let scanner_of = |config: &Config| {
+                    let build = super::super::common::package_build(
+                        &config.manifest,
+                        &host.context().unwrap().cfg,
+                        &quiet(),
+                    )
+                    .unwrap();
+                    let (backend_cfg, kind, _) =
+                        super::super::build::setup_compiler(config, &build, &[]);
+                    let backend = cmod_build::compiler::make_backend(kind, &backend_cfg).unwrap();
+                    let scan = backend
+                        .scan_command(Path::new("a.cpp"), Path::new("a.d"), false)
+                        .unwrap();
+                    PathBuf::from(scan.command.get_program())
+                };
+
+                // The target build: never HOST_SCAN_DEPS.
+                assert_eq!(config.host_scan_deps, None);
+                let target_scanner = scanner_of(&config);
+                assert_ne!(target_scanner, scanner);
+
+                let mkinc = host
+                    .host_config(&tmp.path().join("mkinc"), &quiet())
+                    .unwrap();
+                assert_eq!(mkinc.host_scan_deps.as_deref(), scan_deps);
+                let expected = match (scan_deps, host_cxx) {
+                    (Some(scanner), _) => scanner.to_path_buf(),
+                    (None, Some(_)) => bin.path().join("clang-scan-deps"),
+                    (None, None) => target_scanner,
+                };
+                assert_eq!(scanner_of(&mkinc), expected, "{host_cxx:?} {scan_deps:?}");
+            }
+        }
     }
 
     /// ADR 0006 section 5: a Clang cross build builds its tools with the

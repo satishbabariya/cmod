@@ -3,8 +3,64 @@ use std::collections::{BTreeMap, BTreeSet};
 use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, Lockfile};
+use cmod_core::manifest::Manifest;
 use cmod_core::shell::Shell;
-use cmod_resolver::Resolver;
+use cmod_resolver::{Resolver, VersionConflict};
+
+/// The build edges (ADR 0006) the lock alone does not hold: the tools of
+/// the manifest the lock was resolved from
+/// ([`super::resolve::resolution_manifest`]), and what follows from them.
+#[derive(Default)]
+struct BuildEdges {
+    /// The root's dependencies, which no lock entry names either.
+    root_deps: BTreeSet<String>,
+    /// The root's build-dependencies that are not also its dependencies:
+    /// no lock entry names them.
+    root_tools: BTreeSet<String>,
+    /// The packages only tools need ([`Lockfile::build_only_packages`]).
+    build_only: BTreeSet<String>,
+}
+
+impl BuildEdges {
+    fn new(manifest: &Manifest, lockfile: &Lockfile) -> Self {
+        let declared = manifest.all_dependencies();
+        let root_deps = declared.keys().cloned().collect();
+        let root_tools = manifest
+            .build_dependencies
+            .keys()
+            .filter(|name| !declared.contains_key(*name))
+            .cloned()
+            .collect();
+        let build_only = lockfile.build_only_packages(
+            declared.keys().map(String::as_str),
+            manifest.build_dependencies.keys().map(String::as_str),
+        );
+        BuildEdges {
+            root_deps,
+            root_tools,
+            build_only,
+        }
+    }
+
+    fn root_deps(&self) -> BTreeSet<&str> {
+        self.root_deps.iter().map(String::as_str).collect()
+    }
+
+    fn root_tools(&self) -> BTreeSet<&str> {
+        self.root_tools.iter().map(String::as_str).collect()
+    }
+
+    /// The lines `--why` prints for `dep_name` ([`Resolver::explain_dep`]).
+    fn explain(&self, lockfile: &Lockfile, dep_name: &str) -> Vec<String> {
+        Resolver::explain_dep(
+            lockfile,
+            dep_name,
+            &self.root_deps(),
+            &self.root_tools(),
+            &self.build_only,
+        )
+    }
+}
 
 /// Run `cmod deps` — display the dependency graph.
 pub fn run(
@@ -19,9 +75,20 @@ pub fn run(
     let lockfile =
         Lockfile::load(&config.lockfile_path).map_err(|_| CmodError::LockfileNotFound)?;
 
+    // The root's own tools, which no lock entry names; for a workspace,
+    // its members' too, as the lock was resolved from them.
+    let edges = || -> Result<BuildEdges, CmodError> {
+        let manifest = super::resolve::resolution_manifest(&config)?;
+        Ok(BuildEdges::new(&manifest, &lockfile))
+    };
+    // The flat list and `--why` read only the lock otherwise: members
+    // whose manifests cannot be combined cost them the `(build)` marks,
+    // not their output.
+    let lock_edges = || edges().unwrap_or_default();
+
     // --why <dep>: explain why a dependency is included
     if let Some(dep_name) = why {
-        let reasons = Resolver::explain_dep(&lockfile, &dep_name);
+        let reasons = lock_edges().explain(&lockfile, &dep_name);
         if reasons.is_empty() {
             shell.status(
                 "Deps",
@@ -41,14 +108,7 @@ pub fn run(
         if found.is_empty() {
             shell.status("Deps", "no version conflicts detected");
         } else {
-            for c in &found {
-                println!(
-                    "  {} v{} — required by: {}",
-                    c.package,
-                    c.resolved_version,
-                    c.requesters.join(", ")
-                );
-            }
+            print!("{}", render_conflicts(&found));
         }
         return Ok(());
     }
@@ -59,31 +119,50 @@ pub fn run(
     }
 
     if tree {
-        // The root's own tools, which no lock entry names; for a workspace,
-        // its members' too, as the lock was resolved from them.
-        let manifest = super::resolve::resolution_manifest(&config)?;
-        let declared = manifest.all_dependencies();
-        let root_tools: BTreeSet<&str> = manifest
-            .build_dependencies
-            .keys()
-            .filter(|name| !declared.contains_key(*name))
-            .map(String::as_str)
-            .collect();
         print_tree(
             &config.manifest.package.name,
             &config.manifest.package.version,
             &lockfile,
-            &root_tools,
+            &edges()?.root_tools(),
         );
     } else {
-        print_flat(&lockfile);
+        print!("{}", render_flat(&lockfile, &lock_edges().build_only));
     }
 
     Ok(())
 }
 
-/// Print dependencies as a flat list.
-fn print_flat(lockfile: &Lockfile) {
+/// The shared dependencies `--conflicts` lists, one per line with what
+/// requires it; a requester through a build edge (ADR 0006) is marked
+/// `(build)`.
+fn render_conflicts(found: &[VersionConflict]) -> String {
+    let mut out = String::new();
+    for c in found {
+        let requesters: Vec<String> = c
+            .requesters
+            .iter()
+            .map(|r| {
+                if c.build_requesters.contains(r) {
+                    format!("{} (build)", r)
+                } else {
+                    r.clone()
+                }
+            })
+            .collect();
+        out.push_str(&format!(
+            "  {} v{} — required by: {}\n",
+            c.package,
+            c.resolved_version,
+            requesters.join(", ")
+        ));
+    }
+    out
+}
+
+/// Dependencies as a flat list. A package only tools need (`build_only`,
+/// ADR 0006) is marked `(build)`.
+fn render_flat(lockfile: &Lockfile, build_only: &BTreeSet<String>) -> String {
+    let mut out = String::new();
     for pkg in &lockfile.packages {
         let source_info = if let Some(ref commit) = pkg.commit {
             format!(
@@ -94,10 +173,22 @@ fn print_flat(lockfile: &Lockfile) {
         } else {
             "local".to_string()
         };
-        println!("{} v{} ({})", pkg.name, pkg.version, source_info);
+        let kind = if build_only.contains(&pkg.name) {
+            " (build)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "{} v{} ({}){}\n",
+            pkg.name, pkg.version, source_info, kind
+        ));
     }
-    println!();
-    println!("{} dependencies total.", lockfile.packages.len());
+    out.push('\n');
+    out.push_str(&format!(
+        "{} dependencies total.\n",
+        lockfile.packages.len()
+    ));
+    out
 }
 
 /// Print dependencies as an indented tree with box-drawing characters.
@@ -190,4 +281,122 @@ fn print_tree_node(
     }
 
     visited.remove(&pkg.name);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(name: &str, deps: &[&str], build_deps: &[&str]) -> LockedPackage {
+        LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            source: None,
+            repo: Some(format!("https://github.com/x/{name}")),
+            commit: Some("0123456789abcdef".to_string()),
+            hash: None,
+            toolchain: None,
+            targets: BTreeMap::new(),
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            features: vec![],
+            build_deps: build_deps.iter().map(|d| d.to_string()).collect(),
+        }
+    }
+
+    /// `app` depends on `calc` and `support`; `calc` builds with `mkinc`,
+    /// which links `support` and `util`; the root runs `gen`.
+    fn lock_and_manifest() -> (Lockfile, Manifest) {
+        let mut lockfile = Lockfile::new();
+        for pkg in [
+            package("calc", &[], &["mkinc"]),
+            package("gen", &[], &[]),
+            package("mkinc", &["support", "util"], &[]),
+            package("support", &[], &[]),
+            package("util", &[], &[]),
+        ] {
+            lockfile.upsert_package(pkg);
+        }
+        let manifest = Manifest::from_str(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\n\
+             [dependencies]\ncalc = { git = \"https://github.com/x/calc\", version = \"^1\" }\n\
+             support = { git = \"https://github.com/x/support\", version = \"^1\" }\n\n\
+             [build-dependencies]\ngen = { git = \"https://github.com/x/gen\", version = \"^1\" }\n",
+        )
+        .unwrap();
+        (lockfile, manifest)
+    }
+
+    #[test]
+    fn test_build_edges_from_the_manifest() {
+        let (lockfile, manifest) = lock_and_manifest();
+        let edges = BuildEdges::new(&manifest, &lockfile);
+        assert_eq!(edges.root_tools(), BTreeSet::from(["gen"]));
+        assert_eq!(
+            edges.build_only,
+            BTreeSet::from(["gen", "mkinc", "util"].map(String::from))
+        );
+    }
+
+    /// #194: `--why` agrees with the flat list on a dependency of the root
+    /// that a tool also needs; with no manifest to read, it says only what
+    /// the lock does.
+    #[test]
+    fn test_why_names_the_root_dependencies() {
+        let (lockfile, manifest) = lock_and_manifest();
+        let edges = BuildEdges::new(&manifest, &lockfile);
+        assert_eq!(
+            edges.explain(&lockfile, "support"),
+            [
+                "mkinc (v1.0.0) depends on support (build)",
+                "support is a direct dependency"
+            ]
+        );
+        assert_eq!(
+            edges.explain(&lockfile, "calc"),
+            ["calc is a direct dependency"]
+        );
+        assert_eq!(
+            BuildEdges::default().explain(&lockfile, "support"),
+            ["mkinc (v1.0.0) depends on support"]
+        );
+    }
+
+    /// ADR 0006 (#194): the flat list marks the packages only tools need;
+    /// without build edges it is as it was.
+    #[test]
+    fn test_flat_list_marks_build_only_packages() {
+        let (lockfile, manifest) = lock_and_manifest();
+        let edges = BuildEdges::new(&manifest, &lockfile);
+        assert_eq!(
+            render_flat(&lockfile, &edges.build_only),
+            "calc v1.0.0 (https://github.com/x/calc#01234567)\n\
+             gen v1.0.0 (https://github.com/x/gen#01234567) (build)\n\
+             mkinc v1.0.0 (https://github.com/x/mkinc#01234567) (build)\n\
+             support v1.0.0 (https://github.com/x/support#01234567)\n\
+             util v1.0.0 (https://github.com/x/util#01234567) (build)\n\
+             \n\
+             5 dependencies total.\n"
+        );
+        let mut plain = Lockfile::new();
+        let mut local = package("fmt", &[], &[]);
+        local.commit = None;
+        plain.upsert_package(local);
+        assert_eq!(
+            render_flat(&plain, &BTreeSet::new()),
+            "fmt v1.0.0 (local)\n\n1 dependencies total.\n"
+        );
+    }
+
+    /// ADR 0006 (#194): `--conflicts` counts a build edge and marks it.
+    #[test]
+    fn test_conflicts_mark_build_requesters() {
+        let (mut lockfile, _) = lock_and_manifest();
+        lockfile.upsert_package(package("other", &["mkinc", "support"], &[]));
+        let found = Resolver::check_conflicts(&lockfile);
+        assert_eq!(
+            render_conflicts(&found),
+            "  mkinc v1.0.0 — required by: calc (build), other\n  \
+             support v1.0.0 — required by: mkinc, other\n"
+        );
+    }
 }

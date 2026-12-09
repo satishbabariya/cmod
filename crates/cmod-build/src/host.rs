@@ -21,6 +21,11 @@ pub const HOST_TARGET_VAR: &str = "HOST_TARGET";
 /// built with, instead of the target build's ([`HostEnv::cxx`]).
 pub const HOST_CXX_VAR: &str = "HOST_CXX";
 
+/// The environment variable that names Clang's dependency scanner for host
+/// builds ([`HostEnv::scan_deps`]); `SCAN_DEPS` goes with `CXX`, the target
+/// build's driver.
+pub const HOST_SCAN_DEPS_VAR: &str = "HOST_SCAN_DEPS";
+
 /// The record of a host build's tool, in its host directory.
 pub const TOOL_RECORD: &str = ".cmod-tool.json";
 
@@ -35,29 +40,46 @@ pub struct HostEnv {
     /// `HOST_TARGET`: the host triple, instead of the host driver's
     /// default ([`host_triple`]).
     pub target: Option<String>,
+    /// `HOST_SCAN_DEPS`: Clang's `clang-scan-deps` for host builds, instead
+    /// of the one beside `HOST_CXX` (or, without it, `SCAN_DEPS` or the one
+    /// beside the target build's driver). Other families ignore it.
+    pub scan_deps: Option<PathBuf>,
 }
 
 impl HostEnv {
     /// The values `HOST_CXX` and `HOST_TARGET` would have: trimmed, and
     /// `None` when empty.
     pub fn from_vars(cxx: Option<&OsStr>, target: Option<&OsStr>) -> Self {
-        let text = |v: Option<&OsStr>| {
-            v.map(|v| v.to_string_lossy().trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
         HostEnv {
-            cxx: text(cxx).map(PathBuf::from),
-            target: text(target),
+            cxx: env_text(cxx).map(PathBuf::from),
+            target: env_text(target),
+            scan_deps: None,
         }
     }
 
-    /// `HOST_CXX` and `HOST_TARGET` from cmod's environment.
+    /// With `scan_deps` as the value `HOST_SCAN_DEPS` would have: trimmed,
+    /// and `None` when empty.
+    pub fn with_scan_deps(mut self, scan_deps: Option<&OsStr>) -> Self {
+        self.scan_deps = env_text(scan_deps).map(PathBuf::from);
+        self
+    }
+
+    /// `HOST_CXX`, `HOST_TARGET` and `HOST_SCAN_DEPS` from cmod's
+    /// environment.
     pub fn from_env() -> Self {
         Self::from_vars(
             std::env::var_os(HOST_CXX_VAR).as_deref(),
             std::env::var_os(HOST_TARGET_VAR).as_deref(),
         )
+        .with_scan_deps(std::env::var_os(HOST_SCAN_DEPS_VAR).as_deref())
     }
+}
+
+/// An environment variable's value, trimmed; `None` when unset or empty.
+fn env_text(value: Option<&OsStr>) -> Option<String> {
+    value
+        .map(|v| v.to_string_lossy().trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// What decides whether a build can build its host tools (ADR 0006
@@ -453,6 +475,22 @@ mod tests {
         );
         backend.cl_path = PathBuf::from("cl");
         assert_eq!(backend.default_triple(), None);
+    }
+
+    /// `HOST_SCAN_DEPS` is read like `HOST_CXX`: trimmed, and empty is
+    /// unset.
+    #[test]
+    fn host_scan_deps_is_trimmed_and_empty_is_unset() {
+        let env = HostEnv::from_vars(Some(OsStr::new("/opt/host/clang++")), None);
+        assert_eq!(env.scan_deps, None);
+        let env = env.with_scan_deps(Some(OsStr::new(" /opt/llvm/bin/clang-scan-deps\n")));
+        assert_eq!(
+            env.scan_deps.as_deref(),
+            Some(Path::new("/opt/llvm/bin/clang-scan-deps"))
+        );
+        assert_eq!(env.cxx.as_deref(), Some(Path::new("/opt/host/clang++")));
+        assert_eq!(env.with_scan_deps(Some(OsStr::new("  "))).scan_deps, None);
+        assert_eq!(HOST_SCAN_DEPS_VAR, "HOST_SCAN_DEPS");
     }
 
     /// `HOST_TARGET` wins; empty is unset; without it the compiler is asked,

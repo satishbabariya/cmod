@@ -1590,6 +1590,7 @@ pub fn collect_path_dep_artifacts(
         // under its own `build/host/` (ADR 0006).
         dep_config.host = config.host.clone();
         dep_config.host_cxx = config.host_cxx.clone();
+        dep_config.host_scan_deps = config.host_scan_deps.clone();
         let dep_cfg = dependency_cfg_context(
             &root.cfg,
             &root.features,

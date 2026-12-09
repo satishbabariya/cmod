@@ -125,8 +125,11 @@ mkinc = { path = "../mkinc" }
 - `optional = true` is not allowed here, and there is no
   `[target.*.build-dependencies]`.
 - A package only build-dependencies reach is never compiled for your
-  target or linked in. `cmod sbom` marks it `"scope": "excluded"`, and
-  `cmod deps --tree` marks the edge `(build)`.
+  target or linked in. `cmod sbom` marks it `"scope": "excluded"`.
+  `cmod deps --tree` marks the edge `(build)`, and so do `cmod deps` (the
+  packages only tools need), `cmod deps --why` and `cmod deps --conflicts`
+  (requirements through a tool); `cmod graph` shows the package's own
+  build-dependencies as build edges.
 
 A tool is built for the host, not for your target, when a generator step
 of a local package runs it; see [Generator steps](#generator-steps). A
@@ -344,6 +347,14 @@ include = ["src/**", "cmod.toml", "LICENSE"] # Files to include
 exclude = ["tests/**", ".git"]              # Files to exclude
 tags = ["v1.0.0", "latest"]                 # Release tags
 ```
+
+`registry` is the Git repository of the registry index. It is checked as a
+dependency's URL is before anything is cloned, fetched or pushed: an
+ambiguous URL (two `@` in the authority, a `..` path segment, whitespace,
+`?`, `#` and so on), plain `http://`, `git://` and a local path are
+refused, and `cmod publish` warns naming `[publish] registry` after making
+the tag. A local registry is allowed with `CMOD_ALLOW_LOCAL_GIT_URLS=1`, as
+a local dependency is.
 
 ## `[hooks]`
 
@@ -760,12 +771,13 @@ sandbox: see [Security](security.md#build-time-code).
 **Cross builds.** A build for another platform (`--target` or
 `[toolchain] target`) builds its tools for the host and runs them there;
 `CMOD_TARGET` is the target and `CMOD_HOST` the host in a step's
-environment. Two environment variables choose the host side:
+environment. These environment variables choose the host side:
 
 | Variable | Meaning |
 |---|---|
 | `HOST_CXX` | The compiler that builds tools, of your compiler family, instead of the target build's (`CXX`, or `clang++`, `g++`, `cl` on `PATH`). The host triple is then asked of it. |
 | `HOST_TARGET` | The host triple, instead of what the host compiler reports (Clang's `-print-target-triple`, GCC's `-dumpmachine`, the `Host<arch>` directory of `cl.exe`). It names the `build/host/<triple>-<compiler>/` directory too. |
+| `HOST_SCAN_DEPS` | Clang only: the `clang-scan-deps` host builds scan with. Unset, a host build uses the scanner beside `HOST_CXX`, or without `HOST_CXX` the target build's (`SCAN_DEPS`, or the one beside `CXX`). `SCAN_DEPS` never reaches a host build that has `HOST_CXX`, and `HOST_SCAN_DEPS` never reaches the target build. GCC and MSVC ignore it. |
 
 - **Clang** needs neither: the target build's `clang++` builds the tools
   with `--target=<host triple>`, and none of the target's `--target`,

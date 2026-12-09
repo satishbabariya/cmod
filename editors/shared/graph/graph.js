@@ -16,6 +16,9 @@
  *     "partition_of": null,
  *     "status": "up-to-date",        // optional
  *     "build_time_ms": 150            // optional
+ *   },
+ *   "mkinc (build)": {                // a build-dependency (ADR 0006); skipped
+ *     "name": "mkinc", "from": "myproject", "edge_kind": "build"
  *   }
  * }
  */
@@ -35,6 +38,11 @@ function renderGraph(data) {
 
   Object.keys(data).forEach(function(key) {
     var entry = data[key];
+    // A build-dependency of the package ("<tool> (build)", with
+    // "edge_kind": "build") is a tool the build runs, not a module unit.
+    if (entry && entry.edge_kind) {
+      return;
+    }
     var node = {
       id: entry.name || key,
       name: entry.name || key,

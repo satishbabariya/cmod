@@ -62,6 +62,12 @@ pub struct Config {
     /// 5). `None` builds with the target build's driver (`CXX`, or the
     /// family's on `PATH`), and always for a build for the target.
     pub host_cxx: Option<PathBuf>,
+
+    /// Clang's dependency scanner for a host build, `HOST_SCAN_DEPS`
+    /// (ADR 0006 section 5). `None` keeps the scanner of the driver
+    /// (beside `HOST_CXX`, else `SCAN_DEPS` or beside `CXX`), and always
+    /// for a build for the target.
+    pub host_scan_deps: Option<PathBuf>,
 }
 
 impl Config {
@@ -129,6 +135,7 @@ impl Config {
             host: None,
             host_dir: None,
             host_cxx: None,
+            host_scan_deps: None,
         })
     }
 
