@@ -3578,6 +3578,7 @@ fn test_e2e_header_only_library_builds_as_the_root() {
         "{}",
         stderr(&output)
     );
+}
 
 /// Two copies of one project, built one after the other with one artifact
 /// cache: the second's path dependency must not get the first's BMI, which
