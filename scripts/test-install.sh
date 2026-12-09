@@ -99,3 +99,64 @@ if [ ! -x "${fake_home}/.cmod/bin/cmod" ]; then
 fi
 
 echo "OK: install.sh picked ${version} over the vscode-v* tag and exited cleanly"
+
+# GITHUB_TOKEN: sent to GitHub's API for the release lookup, and nowhere
+# else. A curl on PATH logs each call's arguments and sends GitHub's hosts
+# to the fixture server, so the default API_BASE and DOWNLOAD_BASE are used.
+real_curl="$(command -v curl)"
+shim_dir="$(mktemp -d)"
+curl_log="${shim_dir}/curl.log"
+cat > "${shim_dir}/curl" <<SHIM
+#!/bin/sh
+printf '%s\n' "\$*" >> "${curl_log}"
+for arg in "\$@"; do
+    case "\$arg" in
+        https://api.github.com/*) arg="${base_url}/\${arg#https://api.github.com/}" ;;
+        https://github.com/*) arg="${base_url}/\${arg#https://github.com/}" ;;
+    esac
+    set -- "\$@" "\$arg"
+    shift
+done
+exec "${real_curl}" "\$@"
+SHIM
+chmod +x "${shim_dir}/curl"
+
+token_home="$(mktemp -d)"
+set +e
+output="$(HOME="$token_home" PATH="${shim_dir}:$PATH" GITHUB_TOKEN=test-token \
+    sh "${repo_root}/install.sh" 2>&1)"
+status=$?
+set -e
+echo "$output"
+if [ "$status" -ne 0 ] || [ ! -x "${token_home}/.cmod/bin/cmod" ]; then
+    echo "FAIL: install.sh with GITHUB_TOKEN exited $status" >&2
+    exit 1
+fi
+if ! grep 'api.github.com/repos/satishbabariya/cmod/releases' "$curl_log" \
+        | grep -q 'Authorization: Bearer test-token'; then
+    echo "FAIL: the release lookup did not send GITHUB_TOKEN" >&2
+    cat "$curl_log" >&2
+    exit 1
+fi
+if grep -v 'api.github.com' "$curl_log" | grep -q 'test-token'; then
+    echo "FAIL: GITHUB_TOKEN was sent beyond GitHub's API" >&2
+    cat "$curl_log" >&2
+    exit 1
+fi
+
+# With CMOD_API_BASE overridden, the token is not sent there.
+: > "$curl_log"
+override_home="$(mktemp -d)"
+set +e
+output="$(HOME="$override_home" PATH="${shim_dir}:$PATH" GITHUB_TOKEN=test-token \
+    CMOD_API_BASE="$base_url" CMOD_DOWNLOAD_BASE="$base_url" sh "${repo_root}/install.sh" 2>&1)"
+status=$?
+set -e
+if [ "$status" -ne 0 ] || grep -q 'test-token' "$curl_log"; then
+    echo "FAIL: GITHUB_TOKEN was sent to a CMOD_API_BASE override (exit $status)" >&2
+    cat "$curl_log" >&2
+    exit 1
+fi
+rm -rf "$shim_dir" "$token_home" "$override_home"
+
+echo "OK: GITHUB_TOKEN goes to GitHub's API for the release lookup only"
