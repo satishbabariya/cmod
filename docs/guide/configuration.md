@@ -348,6 +348,14 @@ exclude = ["tests/**", ".git"]              # Files to exclude
 tags = ["v1.0.0", "latest"]                 # Release tags
 ```
 
+`registry` is the Git repository of the registry index. It is checked as a
+dependency's URL is before anything is cloned, fetched or pushed: an
+ambiguous URL (two `@` in the authority, a `..` path segment, whitespace,
+`?`, `#` and so on), plain `http://`, `git://` and a local path are
+refused, and `cmod publish` warns naming `[publish] registry` after making
+the tag. A local registry is allowed with `CMOD_ALLOW_LOCAL_GIT_URLS=1`, as
+a local dependency is.
+
 ## `[hooks]`
 
 Build lifecycle hooks. Shell commands that run at specific points. A non-zero exit code fails the build.

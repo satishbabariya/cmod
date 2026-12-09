@@ -376,6 +376,15 @@ fn publish_to_registry(
                 format!("published {} v{} to registry", name, version),
             );
         }
+        Err(e @ CmodError::SecurityViolation { .. }) => {
+            // A refused registry URL: nothing was contacted, and a PR
+            // against that URL is no way out.
+            shell.warn(format!("failed to publish to registry: {}", e));
+            shell.note(
+                "the git tag was created successfully; fix [publish] registry in cmod.toml \
+                 and retry the registry publish",
+            );
+        }
         Err(e) => {
             shell.warn(format!("failed to publish to registry: {}", e));
             shell.note("the git tag was created successfully; registry publish can be retried");

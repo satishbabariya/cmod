@@ -23,6 +23,17 @@ const ALLOW_LOCAL_GIT_URLS_ENV: &str = "CMOD_ALLOW_LOCAL_GIT_URLS";
 /// A URL that could name two hosts, or two repositories on one host, is
 /// refused first, whatever its scheme ([`normalize_repo_url`]).
 fn validate_git_url(url: &str) -> Result<(), CmodError> {
+    validate_git_url_with(url, local_git_urls_allowed())
+}
+
+/// Whether `CMOD_ALLOW_LOCAL_GIT_URLS` allows local Git URLs.
+pub(crate) fn local_git_urls_allowed() -> bool {
+    std::env::var(ALLOW_LOCAL_GIT_URLS_ENV).is_ok_and(|v| v == "1" || v == "true")
+}
+
+/// [`validate_git_url`], with local URLs allowed or not by `allow_local`
+/// instead of the environment.
+pub(crate) fn validate_git_url_with(url: &str, allow_local: bool) -> Result<(), CmodError> {
     // A URL that could name two hosts, or two repositories on one, is never
     // fetched: what is fetched must be what the resolver compared.
     normalize_repo_url(url)?;
@@ -35,9 +46,7 @@ fn validate_git_url(url: &str) -> Result<(), CmodError> {
     }
 
     // Allow file:// URLs if explicitly enabled (for testing)
-    if (url.starts_with("file://") || url.starts_with('/') || url.starts_with('.'))
-        && std::env::var(ALLOW_LOCAL_GIT_URLS_ENV).is_ok_and(|v| v == "1" || v == "true")
-    {
+    if (url.starts_with("file://") || url.starts_with('/') || url.starts_with('.')) && allow_local {
         return Ok(());
     }
 

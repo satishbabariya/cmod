@@ -3293,6 +3293,60 @@ fn test_publish_without_registry_explains_skip() {
     );
 }
 
+/// #194: a `[publish] registry` URL that a dependency could not use is
+/// refused before anything is cloned, with a warning naming the setting
+/// and no offer of a PR against it; the tag is still made.
+#[test]
+fn test_publish_refuses_an_ambiguous_registry_url() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "pubbad"]);
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        format!(
+            "{}\n[publish]\nregistry = \"https://a@evil.example@github.com/x/index\"\n",
+            manifest.replace(
+                "[package]",
+                "[package]\ndescription = \"t\"\nlicense = \"MIT\"",
+            )
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git")
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+
+    let output = run_cmod(tmp.path(), &["publish"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(
+        stderr.contains("the registry URL ([publish] registry) is refused")
+            && stderr.contains("ambiguous"),
+        "{}",
+        stderr
+    );
+    assert!(stderr.contains("fix [publish] registry"), "{}", stderr);
+    assert!(!stderr.contains("no write access"), "{}", stderr);
+    let tags = git(&["tag", "--list"]);
+    assert!(
+        !String::from_utf8_lossy(&tags.stdout).trim().is_empty(),
+        "the tag is still made"
+    );
+}
+
 /// Lay out a root package with `compiler = "gcc"` and one dependency whose
 /// manifest says `compiler = "clang"`, the way every cmod-ecosystem port does.
 /// `dep_dir` is where the dependency lives, relative to the root.
