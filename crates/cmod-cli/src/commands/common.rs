@@ -2197,12 +2197,7 @@ mod tests {
         let artifacts = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm").unwrap();
         assert_eq!(
             artifacts.pcms.get("dep.core"),
-            Some(
-                &tmp.path()
-                    .canonicalize()
-                    .unwrap()
-                    .join("dep/build/debug/pcm/dep_core.gcm")
-            ),
+            Some(&path_dep_dir(tmp.path(), Path::new("dep")).join("build/debug/pcm/dep_core.gcm")),
         );
     }
 
