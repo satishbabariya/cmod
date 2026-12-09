@@ -1977,6 +1977,60 @@ mod tests {
     }
 }
 
+/// Tool steps (ADR 0006) that need no tool: every platform.
+#[cfg(test)]
+mod step_env_tests {
+    use super::*;
+
+    /// The environment is built from cmod's: PATH is inherited, a secret is
+    /// not; the Windows variables only on Windows. Runs on every platform:
+    /// it needs no tool (#194).
+    #[test]
+    fn the_step_environment_keeps_only_what_it_lists() {
+        let env = || StepEnv {
+            host: "aarch64-apple-darwin".into(),
+            target: "aarch64-apple-darwin".into(),
+            profile: "debug".into(),
+            compiler: "clang".into(),
+        };
+        let parent = |name: &str| -> Option<std::ffi::OsString> {
+            match name {
+                "PATH" => Some("/bin".into()),
+                "SECRET" => Some("hunter2".into()),
+                "SystemRoot" => Some("C:\\Windows".into()),
+                _ => None,
+            }
+        };
+        let vars = step_environment(parent, false, Path::new("/s/tmp"), &env(), "calc");
+        let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "PATH",
+                "TMPDIR",
+                "TMP",
+                "TEMP",
+                "LC_ALL",
+                "SOURCE_DATE_EPOCH",
+                "CMOD_HOST",
+                "CMOD_TARGET",
+                "CMOD_PROFILE",
+                "CMOD_COMPILER",
+                "CMOD_PACKAGE"
+            ]
+        );
+        let windows = step_environment(parent, true, Path::new("/s/tmp"), &env(), "calc");
+        assert!(windows
+            .iter()
+            .any(|(k, v)| k == "SystemRoot" && v == "C:\\Windows"));
+        assert!(!windows.iter().any(|(k, _)| k == "SECRET" || k == "windir"));
+        let recorded = recorded_env(&windows);
+        assert!(!recorded.contains_key("PATH"));
+        assert_eq!(recorded["TMP"], "{gen}/tmp");
+        assert_eq!(recorded["CMOD_TARGET"], "aarch64-apple-darwin");
+    }
+}
+
 /// Tool steps (ADR 0006), with `/bin/sh` scripts as tools: no compiler.
 #[cfg(all(test, unix))]
 mod step_tests {
@@ -2439,46 +2493,9 @@ mod step_tests {
         );
     }
 
-    /// The environment is built from cmod's: PATH is inherited, a secret is
-    /// not; the Windows variables only on Windows.
+    /// Another target is another environment: the step reruns.
     #[test]
-    fn the_step_environment_keeps_only_what_it_lists() {
-        let parent = |name: &str| -> Option<std::ffi::OsString> {
-            match name {
-                "PATH" => Some("/bin".into()),
-                "SECRET" => Some("hunter2".into()),
-                "SystemRoot" => Some("C:\\Windows".into()),
-                _ => None,
-            }
-        };
-        let vars = step_environment(parent, false, Path::new("/s/tmp"), &env(), "calc");
-        let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "PATH",
-                "TMPDIR",
-                "TMP",
-                "TEMP",
-                "LC_ALL",
-                "SOURCE_DATE_EPOCH",
-                "CMOD_HOST",
-                "CMOD_TARGET",
-                "CMOD_PROFILE",
-                "CMOD_COMPILER",
-                "CMOD_PACKAGE"
-            ]
-        );
-        let windows = step_environment(parent, true, Path::new("/s/tmp"), &env(), "calc");
-        assert!(windows
-            .iter()
-            .any(|(k, v)| k == "SystemRoot" && v == "C:\\Windows"));
-        assert!(!windows.iter().any(|(k, _)| k == "SECRET" || k == "windir"));
-        let recorded = recorded_env(&windows);
-        assert!(!recorded.contains_key("PATH"));
-        assert_eq!(recorded["TMP"], "{gen}/tmp");
-        assert_eq!(recorded["CMOD_TARGET"], "aarch64-apple-darwin");
-        // Another target is another environment: the step reruns.
+    fn another_target_reruns_the_step() {
         let mut cross = env();
         cross.target = "x86_64-apple-darwin".into();
         let p = pkg(UPCASE);

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, `cmod emit-cmake` could write a path outside the exported tree, such as a path dependency's source or a tool's directory, in the verbatim form `//?/C:/...`, which CMake cannot read. It now writes `C:/...` (#194).
+- `install.sh` looks up the latest release through GitHub's API, which limits requests without a token, so it failed on shared CI machines. It now sends `GITHUB_TOKEN` when one is set, to GitHub's API only (#205).
+
 ## [0.1.0-alpha.11] - 2026-12-09
 
 Path dependencies now work as libraries depending on libraries do. A binary links and searches its path dependencies' own path dependencies, transitively. A package reached through several dependencies is built once per build, so a build with nothing to do does nothing: porting LLVM's `llvm-tblgen` ([cmod-ecosystem/llvm-tblgen](https://github.com/cmod-ecosystem/llvm-tblgen)) went from 2363 compiles to 416 on a clean build, and from minutes to seconds for a no-op one. A cached module interface is no longer shared between copies of a package in different directories.
