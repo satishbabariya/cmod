@@ -714,7 +714,7 @@ pub(crate) fn build_module(
     dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<(), CmodError> {
     // Build path dependencies first and collect their artifacts
-    let mut dep_artifacts = build_path_dependencies(
+    let (mut dep_artifacts, _) = build_path_dependencies(
         config, pkg, shell, jobs, force, remote_url, no_cache, dry_run,
     )?;
 
@@ -944,7 +944,11 @@ pub(crate) fn build_module(
 /// A dependency is found in one spelling however it is reached
 /// ([`super::common::path_dep_dir`]), and built at most once per build in a
 /// configuration (`consumer.path_deps`): a package reached through several
-/// dependencies compiles once, into one build state.
+/// dependencies compiles once, into one build state. A package that is a
+/// path dependency of itself, through others, is skipped where it recurs.
+///
+/// Also returns the build directory and configuration key of every package
+/// the artifacts come from.
 #[allow(clippy::too_many_arguments)]
 fn build_path_dependencies(
     config: &Config,
@@ -955,8 +959,15 @@ fn build_path_dependencies(
     remote_url: &Option<String>,
     no_cache: bool,
     dry_run: &Option<Arc<DryRunReport>>,
-) -> Result<super::common::DepArtifacts, CmodError> {
+) -> Result<
+    (
+        super::common::DepArtifacts,
+        Vec<(std::path::PathBuf, String)>,
+    ),
+    CmodError,
+> {
     let mut artifacts = super::common::DepArtifacts::default();
+    let mut outputs: Vec<(std::path::PathBuf, String)> = Vec::new();
 
     // The consumer's context has the build's triple (`build_triple`), so
     // these are the path dependencies the build's walk followed.
@@ -1008,8 +1019,20 @@ fn build_path_dependencies(
                 &dep_pkg.build,
             )
         );
-        if let Some(built) = consumer.path_deps.get(&key) {
+        if let Some((built, from)) = consumer.path_deps.get(&key) {
             artifacts.merge(&built);
+            outputs.extend(from);
+            continue;
+        }
+        if !consumer.path_deps.enter(&dep_path) {
+            shell.verbose(
+                "Skipping",
+                format!(
+                    "path dependency {} ({}): it is a path dependency of itself",
+                    dep_name,
+                    dep_path.display()
+                ),
+            );
             continue;
         }
 
@@ -1115,7 +1138,8 @@ fn build_path_dependencies(
         // uses it: their headers, modules and archives. Building it built
         // them, so this finds each built; a package without sources has
         // them built here.
-        let nested = build_path_dependencies(
+        consumer.path_deps.built_into(&dep_build_dir, &key);
+        let (nested, mut from) = build_path_dependencies(
             &dep_config,
             &dep_pkg,
             shell,
@@ -1126,8 +1150,11 @@ fn build_path_dependencies(
             dry_run,
         )?;
         own.merge(&nested);
-        consumer.path_deps.insert(key, own.clone());
+        from.insert(0, (dep_build_dir.clone(), key.clone()));
+        consumer.path_deps.leave(&dep_path);
+        consumer.path_deps.insert(key, own.clone(), from.clone());
         artifacts.merge(&own);
+        outputs.extend(from);
     }
 
     if !artifacts.pcms.is_empty() || !artifacts.objs.is_empty() {
@@ -1142,7 +1169,7 @@ fn build_path_dependencies(
         );
     }
 
-    Ok(artifacts)
+    Ok((artifacts, outputs))
 }
 
 /// Build vendored/resolved git dependencies and collect their artifacts.

@@ -699,22 +699,78 @@ impl DepArtifacts {
 /// path dependencies, transitively.
 #[derive(Debug, Default)]
 pub struct PathDepBuilds {
-    built: std::sync::Mutex<HashMap<String, DepArtifacts>>,
+    state: std::sync::Mutex<PathDepState>,
+}
+
+/// Where each build's artifacts are, the configuration last built into each
+/// build directory, and the packages being built.
+#[derive(Debug, Default)]
+struct PathDepState {
+    built: HashMap<String, BuiltPathDep>,
+    /// Build directory → the key of the configuration last built into it.
+    last: HashMap<PathBuf, String>,
+    /// The package directories being built, outermost first.
+    active: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+struct BuiltPathDep {
+    artifacts: DepArtifacts,
+    /// The build directory and key of every build the artifacts come from.
+    outputs: Vec<(PathBuf, String)>,
 }
 
 impl PathDepBuilds {
-    /// The artifacts of the build with this key, if it was built.
-    pub fn get(&self, key: &str) -> Option<DepArtifacts> {
-        self.lock().get(key).cloned()
+    /// The artifacts of the build with this key, and the builds they come
+    /// from, if it was built and no build of another configuration has
+    /// since written over any of them (two packages may need one library
+    /// with and without `-fPIC`, in the same build directory).
+    pub fn get(&self, key: &str) -> Option<(DepArtifacts, Vec<(PathBuf, String)>)> {
+        let state = self.lock();
+        let built = state.built.get(key)?;
+        built
+            .outputs
+            .iter()
+            .all(|(dir, key)| state.last.get(dir) == Some(key))
+            .then(|| (built.artifacts.clone(), built.outputs.clone()))
     }
 
-    /// Record a build's artifacts under its key.
-    pub fn insert(&self, key: String, artifacts: DepArtifacts) {
-        self.lock().insert(key, artifacts);
+    /// Record that the configuration `key` was built into `build_dir`.
+    pub fn built_into(&self, build_dir: &Path, key: &str) {
+        self.lock()
+            .last
+            .insert(build_dir.to_path_buf(), key.to_string());
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, DepArtifacts>> {
-        match self.built.lock() {
+    /// Record a build's artifacts under its key, with the builds they come
+    /// from.
+    pub fn insert(&self, key: String, artifacts: DepArtifacts, outputs: Vec<(PathBuf, String)>) {
+        self.lock()
+            .built
+            .insert(key, BuiltPathDep { artifacts, outputs });
+    }
+
+    /// Start building the package in `dir`: false when it is being built
+    /// already, as a path dependency of itself (a cycle).
+    pub fn enter(&self, dir: &Path) -> bool {
+        let mut state = self.lock();
+        if state.active.iter().any(|d| d == dir) {
+            return false;
+        }
+        state.active.push(dir.to_path_buf());
+        true
+    }
+
+    /// Finish building the package in `dir`.
+    pub fn leave(&self, dir: &Path) {
+        let mut state = self.lock();
+        if let Some(i) = state.active.iter().rposition(|d| d == dir) {
+            state.active.remove(i);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PathDepState> {
+        match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }

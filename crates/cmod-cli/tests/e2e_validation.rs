@@ -3617,6 +3617,122 @@ fn test_e2e_path_dependency_reached_twice_builds_once() {
     );
 }
 
+/// Write a library `name` in `dir/name`, of `kind`, with `deps` (a
+/// `[dependencies]` table's lines) and, unless `source` is empty, one
+/// source file.
+fn write_lib(dir: &Path, name: &str, kind: &str, deps: &str, header: &str, source: &str) {
+    let pkg = dir.join(name);
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::create_dir_all(pkg.join("include")).unwrap();
+    fs::write(
+        pkg.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\n{deps}\n\
+             [build]\ntype = \"{kind}\"\ninclude_dirs = [\"include\"]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(pkg.join(format!("include/{name}.h")), header).unwrap();
+    if !source.is_empty() {
+        fs::write(pkg.join(format!("src/{name}.cpp")), source).unwrap();
+    }
+}
+
+/// Two header-only libraries that are path dependencies of each other
+/// build: each is skipped where it recurs.
+#[test]
+fn test_e2e_header_only_path_dependency_cycle_builds() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_lib(
+        tmp.path(),
+        "a",
+        "static-lib",
+        "b = { path = \"../b\" }",
+        "#pragma once\n#include \"b.h\"\ninline int a_value() { return b_value() + 1; }\n",
+        "",
+    );
+    write_lib(
+        tmp.path(),
+        "b",
+        "static-lib",
+        "a = { path = \"../a\" }",
+        "#pragma once\ninline int b_value() { return 6; }\n",
+        "",
+    );
+    let app = tmp.path().join("app");
+    write_rebuild_manifest(&app, "app", "\n[dependencies]\na = { path = \"../a\" }\n");
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include <cstdio>\n#include \"a.h\"\nint main() { std::printf(\"%d\\n\", a_value()); }\n",
+    )
+    .unwrap();
+    assert_eq!(build_and_run(&app, "app", &["build"]), "7");
+}
+
+/// A library two shared libraries need with `-fPIC` and a static one
+/// without, all in one build directory: the second shared library gets it
+/// compiled with `-fPIC` again, not the static library's objects.
+#[test]
+fn test_e2e_path_dependency_rebuilt_after_another_configuration() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let leaf = "leaf = { path = \"../leaf\" }";
+    write_lib(
+        tmp.path(),
+        "leaf",
+        "static-lib",
+        "",
+        "int leaf_value();\n",
+        "#include \"leaf.h\"\nint leaf_value() { return 1; }\n",
+    );
+    for (name, kind) in [
+        ("a", "shared-lib"),
+        ("b", "static-lib"),
+        ("c", "shared-lib"),
+    ] {
+        write_lib(
+            tmp.path(),
+            name,
+            kind,
+            leaf,
+            &format!("int {name}_value();\n"),
+            &format!(
+                "#include \"{name}.h\"\n#include \"leaf.h\"\n\
+                 int {name}_value() {{ return leaf_value(); }}\n"
+            ),
+        );
+    }
+    let app = tmp.path().join("app");
+    write_rebuild_manifest(
+        &app,
+        "app",
+        "\n[dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\" }\n\
+         c = { path = \"../c\" }\n",
+    );
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include <cstdio>\n#include \"a.h\"\n#include \"b.h\"\n#include \"c.h\"\n\
+         int main() { std::printf(\"%d\\n\", a_value() + b_value() + c_value()); }\n",
+    )
+    .unwrap();
+    let output = run_cmod_with_llvm(&app, &["build", "--no-cache"]);
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(output.status.success(), "{}", text);
+    let compiles = text
+        .lines()
+        .filter(|l| l.contains("Compiled") && l.contains("leaf.cpp"))
+        .count();
+    assert_eq!(compiles, 3, "{}", text);
+}
+
 // ─── Group 30: Incremental Dependencies and Links ───────────────────────────
 
 /// A root binary with a path dependency whose module has a separate
