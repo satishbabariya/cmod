@@ -352,6 +352,12 @@ jobs:
         shell: bash
         run: ./scripts/generator-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" msvc
 
+      # ADR 0006 section 9 on Windows: calc and its tool mkinc fetched from
+      # git, refused without [security] build_tools, built with it (#194).
+      - name: Generator consent (MSVC)
+        shell: bash
+        run: ./scripts/generator-consent-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" msvc
+
       # ADR 0005, acceptance 4: llvm-blake3-asm with MSVC, its four .asm
       # files assembled by ml64, and the driver's hashes checked. The driver
       # is a binary that links the library as a static-lib path dependency,

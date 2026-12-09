@@ -99,55 +99,7 @@ expect "calc prints its generated table" "add=0 sub=1 mul=2 " \
 ls mkinc/build/host/*/mkinc* >/dev/null || fail "mkinc not built for the host"
 
 step "a code generator from git: refused without consent, built with it"
-export CMOD_ALLOW_LOCAL_GIT_URLS=1
-mkdir gen && cp -R "$FIXTURES/mkinc" gen/mkinc && cp -R "$FIXTURES/calc" gen/calc
-commit() { (cd "$1" && git init -q && git add -A &&
-  git -c user.name=t -c user.email=t@example.com commit -qm v1 && git tag v1.0.0); }
-commit gen/mkinc
-sed -i.bak "s#^mkinc = .*#mkinc = { git = \"file://$WORK/gen/mkinc\", version = \"^1\" }#" gen/calc/cmod.toml
-sed -i.bak 's/^type = "binary"/type = "static-lib"/' gen/calc/cmod.toml
-rm gen/calc/cmod.toml.bak
-rm gen/calc/src/main.cpp
-cat > gen/calc/src/calc.cpp <<'CPP'
-enum Op {
-#define OP(name, n) name = n,
-#include "calc/ops.inc"
-#undef OP
-};
-int calc_mul() { return mul; }
-CPP
-commit gen/calc
-mkdir app && cd app
-"$CMOD" init
-cat >> cmod.toml <<TOML
-
-[dependencies.calc]
-git = "file://$WORK/gen/calc"
-version = "^1"
-TOML
-cat > src/main.cpp <<'CPP'
-#include <cstdio>
-import local.app;
-int calc_mul();
-int main() { std::printf("%d\n", calc_mul()); return 0; }
-CPP
-set +e
-"$CMOD" --untrusted build > refused.log 2>&1
-code=$?
-set -e
-cat refused.log
-expect "unconsented build exit code" "3" "$code"
-grep -q 'build_tools' refused.log || fail "the refusal does not name [security] build_tools"
-[ ! -e build/host ] || fail "a tool was built before consent"
-cat >> cmod.toml <<TOML
-
-[security]
-build_tools = ["$WORK/gen/calc", "$WORK/gen/mkinc"]
-TOML
-"$CMOD" --untrusted build
-expect "consented app runs" "2" "$(run_out "$CMOD" --untrusted run -q)"
-unset CMOD_ALLOW_LOCAL_GIT_URLS
-cd "$WORK"
+"$REPO/scripts/generator-consent-smoke.sh" "$CMOD" clang
 
 if command -v cmake >/dev/null && command -v ninja >/dev/null; then
   step "the CMake export builds"
