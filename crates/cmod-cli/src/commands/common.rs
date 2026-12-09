@@ -300,14 +300,16 @@ pub fn check_assembler(
 /// context of the package in `root` that no `assembly` pattern names, in
 /// `[build]` or in any `[target.*.build]` block: cmod ignores them (ADR
 /// 0005), and `cmod build --verbose` and `cmod check` say so. A file listed
-/// only for another platform is not among them.
+/// only for another platform is not among them, nor one `[build] exclude`
+/// removes from the package.
 pub fn unlisted_assembly(root: &Path, manifest: &Manifest) -> Result<Vec<PathBuf>, CmodError> {
     let patterns: Vec<String> = manifest
         .assembly_patterns()
         .into_iter()
         .map(|(_, p)| p)
         .collect();
-    runner::unmatched_assembly(&manifest.all_contexts_build().source_dirs(root), &patterns)
+    let build = manifest.all_contexts_build();
+    runner::unmatched_assembly(&build.source_dirs(root), &patterns, &build.exclude)
 }
 
 /// The context a dependency's `[target.*]` blocks are evaluated in: the
@@ -1959,6 +1961,17 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("cfg(not(compiler = \"msvc\"))"), "{err}");
+    }
+
+    /// A file `exclude` removes from the package is not named as unlisted:
+    /// it was left out on purpose (another package builds it).
+    #[test]
+    fn test_excluded_assembly_is_not_unlisted() {
+        let (tmp, manifest) = asm_package(
+            &["a.S", "sub/x86.S", "sub/x86.asm"],
+            "[build]\nassembly = [\"a.S\"]\nexclude = [\"sub/*\"]\n",
+        );
+        assert!(unlisted_assembly(tmp.path(), &manifest).unwrap().is_empty());
     }
 
     /// A file only a non-matching block lists is neither built nor named as

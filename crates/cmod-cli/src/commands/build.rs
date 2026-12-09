@@ -794,6 +794,19 @@ pub(crate) fn build_module(
     )?;
 
     if sources.is_empty() && assembly.is_empty() {
+        // A header-only library: its dependencies are built and its headers
+        // generated, and there is nothing to compile or archive, as when it
+        // is built as a path dependency.
+        if is_header_only_library(config, &pkg.build) {
+            shell.status(
+                "Finished",
+                format!(
+                    "{} (header-only: nothing to compile)",
+                    config.manifest.package.name
+                ),
+            );
+            return Ok(());
+        }
         let dirs: Vec<_> = src_dirs.iter().map(|d| d.display().to_string()).collect();
         return Err(CmodError::BuildFailed {
             reason: format!("no source files found in {}", dirs.join(", ")),
@@ -2343,6 +2356,14 @@ fn dependency_package(
         path_deps: consumer.path_deps.clone(),
         relink: None,
     })
+}
+
+/// Whether a package without sources is a header-only library: a library
+/// that exports headers (`include_dirs`) or generates them
+/// (`[[generate]]`). Any other package without sources is a mistake.
+fn is_header_only_library(config: &Config, build: &Build) -> bool {
+    build.build_type.unwrap_or_default() != cmod_core::types::BuildType::Binary
+        && (!build.include_dirs.is_empty() || !config.manifest.generate.is_empty())
 }
 
 /// How Clang and GCC compile position-independent code.

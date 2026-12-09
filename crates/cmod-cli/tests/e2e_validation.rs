@@ -3525,6 +3525,61 @@ fn test_e2e_path_dependency_change_rebuilds_importer() {
     assert_eq!(build_and_run(tmp.path(), "pd", &["build"]), "2");
 }
 
+/// A header-only library builds on its own: its headers are generated and
+/// nothing is compiled. A binary without sources still fails.
+#[test]
+fn test_e2e_header_only_library_builds_as_the_root() {
+    let tmp = TempDir::new().unwrap();
+    let hdr = tmp.path().join("hdr");
+    fs::create_dir_all(hdr.join("include")).unwrap();
+    fs::create_dir_all(hdr.join("templates")).unwrap();
+    fs::write(
+        hdr.join("cmod.toml"),
+        "[package]\nname = \"hdr\"\nversion = \"0.1.0\"\n\n\
+         [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n\n\
+         [configure]\nHDR_VALUE = 42\n\n\
+         [[generate]]\ntemplate = \"templates/hdr_config.h.in\"\noutput = \"hdr/config.h\"\n",
+    )
+    .unwrap();
+    fs::write(
+        hdr.join("templates/hdr_config.h.in"),
+        "#define HDR_VALUE @HDR_VALUE@\n",
+    )
+    .unwrap();
+    fs::write(
+        hdr.join("include/hdr.h"),
+        "#include \"hdr/config.h\"\ninline int hdr_value() { return HDR_VALUE; }\n",
+    )
+    .unwrap();
+    let output = run_cmod(&hdr, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("header-only"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(hdr.join("build/debug/gen/include/hdr/config.h")).unwrap(),
+        "#define HDR_VALUE 42\n"
+    );
+
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(bin.join("src")).unwrap();
+    fs::write(
+        bin.join("cmod.toml"),
+        "[package]\nname = \"bin\"\nversion = \"0.1.0\"\n\n\
+         [build]\ntype = \"binary\"\ninclude_dirs = [\"include\"]\n",
+    )
+    .unwrap();
+    let output = run_cmod(&bin, &["build"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("no source files found"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// `app` (in `dir/app`) uses `mid` by path, which uses `leaf` by path;
 /// `mid.h` includes `leaf.h`. With `app_uses_leaf`, `app` lists `leaf` too,
 /// so it reaches `leaf` as `app/../leaf` and as `app/../mid/../leaf`.

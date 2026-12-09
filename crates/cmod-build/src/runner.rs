@@ -2182,15 +2182,18 @@ pub fn files_matching_assembly_pattern(
 }
 
 /// The assembly files under `dirs` (by extension, see
-/// [`is_assembly_source`]) that none of `patterns` matches, sorted.
+/// [`is_assembly_source`]) that none of `patterns` matches and no
+/// `exclude` pattern removes from the package, sorted.
 pub fn unmatched_assembly(
     dirs: &[PathBuf],
     patterns: &[String],
+    exclude: &[String],
 ) -> Result<Vec<PathBuf>, CmodError> {
     let patterns = patterns
         .iter()
         .map(|p| assembly_pattern(p))
         .collect::<Result<Vec<_>, _>>()?;
+    let exclude = exclude_patterns(exclude)?;
     Ok(files_under(dirs)
         .into_iter()
         .filter(|(dir, path)| {
@@ -2198,9 +2201,33 @@ pub fn unmatched_assembly(
                 && !patterns
                     .iter()
                     .any(|p| assembly_pattern_matches(p, dir, path))
+                && !is_excluded(&exclude, dir, path)
         })
         .map(|(_, path)| path)
         .collect())
+}
+
+/// The `[build] exclude` patterns, compiled.
+fn exclude_patterns(exclude: &[String]) -> Result<Vec<glob::Pattern>, CmodError> {
+    exclude
+        .iter()
+        .map(|p| {
+            glob::Pattern::new(p)
+                .map_err(|e| CmodError::Other(format!("invalid exclude pattern '{}': {}", p, e)))
+        })
+        .collect()
+}
+
+/// Whether an `exclude` pattern removes `path`, under the source directory
+/// `dir`, as `discover_sources_multi` applies them: matched against its
+/// path under `dir` and against its file name.
+fn is_excluded(exclude: &[glob::Pattern], dir: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy())
+        .unwrap_or_default();
+    exclude.iter().any(|p| p.matches(&rel) || p.matches(&name))
 }
 
 /// The assembly files of the package rooted at `root` with the `[build]`
@@ -2225,28 +2252,15 @@ pub fn discover_assembly(
         .iter()
         .map(|p| assembly_pattern(p))
         .collect::<Result<Vec<_>, _>>()?;
-    let exclude = build
-        .exclude
-        .iter()
-        .map(|p| {
-            glob::Pattern::new(p)
-                .map_err(|e| CmodError::Other(format!("invalid exclude pattern '{}': {}", p, e)))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let exclude = exclude_patterns(&build.exclude)?;
     let dirs = build.source_dirs(root);
     Ok(files_under(&dirs)
         .into_iter()
         .filter(|(dir, path)| {
-            // `exclude` as `discover_sources_multi` applies it.
-            let rel = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
-            let name = path
-                .file_name()
-                .map(|f| f.to_string_lossy())
-                .unwrap_or_default();
             patterns
                 .iter()
                 .any(|p| assembly_pattern_matches(p, dir, path))
-                && !exclude.iter().any(|p| p.matches(&rel) || p.matches(&name))
+                && !is_excluded(&exclude, dir, path)
                 && build.is_active_source(root, path)
         })
         .map(|(_, path)| path)

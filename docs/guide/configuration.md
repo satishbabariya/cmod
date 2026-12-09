@@ -132,8 +132,10 @@ mkinc = { path = "../mkinc" }
   build-dependencies as build edges.
 
 A tool is built for the host, not for your target, when a generator step
-of a local package runs it; see [Generator steps](#generator-steps). A
-fetched one is refused for now.
+runs it; see [Generator steps](#generator-steps). A fetched tool (from a git
+or vendored package) is built and run only when the root's
+`[security] build_tools` lists its repository: see "Fetched packages need
+your consent" there.
 
 ## `[features]`
 
