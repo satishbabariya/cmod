@@ -17,9 +17,12 @@ FIXTURES=$(cd "$(dirname "$0")/../crates/cmod-cli/tests/fixtures/generators" && 
 
 WORK=$(mktemp -d)
 # cmod is a native program: on Windows (Git Bash) it needs C:/... paths,
-# in the URLs and in build_tools, not the shell's /tmp/....
+# in its URLs, not the shell's /tmp/....
+# A file URL of a drive path has three slashes (file:///C:/...).
+URL=file://$WORK
 if command -v cygpath >/dev/null; then
   WORK=$(cygpath -m "$WORK")
+  URL=file:///$WORK
 fi
 export HOME=$WORK/home
 mkdir -p "$HOME"
@@ -43,10 +46,10 @@ use_compiler gen/calc/cmod.toml
 commit() { (cd "$1" && git init -q && git add -A &&
   git -c user.name=t -c user.email=t@example.com commit -qm v1 && git tag v1.0.0); }
 commit gen/mkinc
-sed -i.bak "s#^mkinc = .*#mkinc = { git = \"file://$WORK/gen/mkinc\", version = \"^1\" }#" gen/calc/cmod.toml
+sed -i.bak "s#^mkinc = .*#mkinc = { git = \"$URL/gen/mkinc\", version = \"^1\" }#" gen/calc/cmod.toml
 sed -i.bak 's/^type = "binary"/type = "static-lib"/' gen/calc/cmod.toml
 rm gen/calc/cmod.toml.bak
-grep -q "file://$WORK/gen/mkinc" gen/calc/cmod.toml || fail "calc does not fetch mkinc from git"
+grep -q "$URL/gen/mkinc" gen/calc/cmod.toml || fail "calc does not fetch mkinc from git"
 rm gen/calc/src/main.cpp
 cat > gen/calc/src/calc.cpp <<'CPP'
 enum Op {
@@ -64,7 +67,7 @@ use_compiler cmod.toml
 cat >> cmod.toml <<TOML
 
 [dependencies.calc]
-git = "file://$WORK/gen/calc"
+git = "$URL/gen/calc"
 version = "^1"
 TOML
 cat > src/main.cpp <<'CPP'
@@ -85,7 +88,7 @@ grep -q 'build_tools' refused.log || fail "the refusal does not name [security] 
 cat >> cmod.toml <<TOML
 
 [security]
-build_tools = ["$WORK/gen/calc", "$WORK/gen/mkinc"]
+build_tools = ["$URL/gen/calc", "$URL/gen/mkinc"]
 TOML
 "$CMOD" --untrusted build --verbose 2>&1 | tee consented.log
 grep -q 'Ran mkinc \[\[generate\]\] step 1' consented.log || fail "the consented build did not run mkinc"
