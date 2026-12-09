@@ -1,6 +1,6 @@
 # ADR 0003: Conditional build settings and generated headers
 
-- Status: Accepted
+- Status: Accepted (implemented in v0.1.0-alpha.10)
 - Date: 2026-10-01, revised and accepted 2026-12-07 after ADR 0004
 - Issue: #22 (Tier 3)
 

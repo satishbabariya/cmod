@@ -1,6 +1,6 @@
 # ADR 0005: Assembly sources
 
-- Status: Accepted
+- Status: Accepted (implemented in v0.1.0-alpha.10)
 - Date: 2026-12-08 (proposed and accepted)
 - Issue: #22 (Tier 3)
 
