@@ -1,6 +1,6 @@
 # ADR 0002: Build every dependency with the root package's compiler
 
-- Status: Proposed
+- Status: Accepted (implemented in v0.1.0-alpha.6, #127)
 - Date: 2026-09-30
 - Issue: #111
 

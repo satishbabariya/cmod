@@ -1,6 +1,6 @@
 # ADR 0006: Running code generators during the build
 
-- Status: Accepted
+- Status: Accepted (implemented in v0.1.0-alpha.10; see Implementation notes)
 - Date: 2026-12-08 (proposed and accepted)
 - Issue: #22 (Tier 3)
 
@@ -917,3 +917,57 @@ in CI. P1-P4 come with their own tests.
    Ninja and prints the same output. With a cross toolchain file it fails
    with the `MKINC_EXECUTABLE` message; with `MKINC_EXECUTABLE` set to a
    host `mkinc` it builds.
+
+## Implementation notes
+
+The implementation landed in stages: the prerequisites P1-P4 in #185;
+[build-dependencies], tool steps and `build_deps` in #187; host builds and
+local steps in #189; consent in #190; cross builds, the CMake export and
+`compile-commands` host entries in #191. Follow-ups: #193, #196, #197 and
+#198. It differs from the text above in these places.
+
+1. **Acceptance 1.** A lock has no entry for its root package, so
+   `build_deps = ["mkinc"]` cannot appear on `calc`'s entry when `calc` is
+   the root. The CI smoke test checks that `cmod.lock` lists `mkinc` and
+   that `cmod deps --tree` shows it as a build edge (`(build)`); a package's
+   `build_deps` in the lock is tested where that package is not the root.
+2. **`cmod plan`** prints an object (`nodes`, `generate`) only when the
+   root has tool steps, and the bare array of nodes otherwise, so its
+   output is unchanged for every package without them.
+3. **Dry runs and `cmod explain`** run nothing, as section 9 says, but
+   without consent they fail with the build's consent error rather than
+   reporting and exiting 0. `compile-commands` warns and skips the step.
+4. **`cmod emit-cmake`** writes `add_executable` for the
+   build-dependencies some step runs, not for every build-dependency
+   package. Libraries only tools link are left out of `all`, so a cross
+   build never compiles them for the target.
+5. **Load-time refusals beyond section 2:** `{dep:<name>}` may not name a
+   dependency declared only in a `[target.*]` block (steps are not
+   conditional); an `optional` build-dependency is refused; `depfile =
+   true` requires an argument with `{depfile}`; and the staging
+   directory's own names (`tmp/`, `.cmod-depfile.d`) may not be outputs.
+6. **Host triple.** Without `HOST_TARGET`, a Clang driver whose default
+   triple is not the machine cmod runs on is refused, as GCC's is: it
+   would build the tools for another machine. `HOST_SCAN_DEPS` names the
+   scanner of a Clang `HOST_CXX`. `CMOD_HOST` and `CMOD_TARGET` are the
+   normalised triples, so a native build sees them equal.
+7. **Consent covers the locked commit.** A listed fetched package runs
+   only when its checkout's origin is the locked repository and its HEAD
+   (or its vendored copy) is the locked commit; `compile-commands`,
+   `test` and `explain` read dependencies only at their locked commits; a
+   refused `resolve` or `update` puts cmod's own checkouts back at the
+   locked commits. Path parts ending in a dot or a space are refused in a
+   fetched package's path dependencies (Windows drops them outside
+   verbatim paths).
+8. **Steps.** A step's record is keyed by its outputs, so reordering
+   `[[generate]]` entries reruns nothing; staging directories are
+   numbered from 1, like the step labels; outputs are installed by
+   writing the staged bytes through the link-refusing write path rather
+   than by moving the file; a recorded mtime is trusted only when it is
+   older than the record, so a file written twice in one millisecond is
+   compared by content; and a dry run also reports `output edited`.
+9. **Readers of the graph.** `cmod deps --tree`, the flat `deps` list,
+   `--why`, `--conflicts`, `cmod graph` (all formats), `cmod sbom` and
+   `cmod audit` mark build edges; a workspace member's tools count as
+   build-only.
+

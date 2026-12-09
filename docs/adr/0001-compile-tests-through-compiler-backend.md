@@ -1,6 +1,6 @@
 # ADR 0001: Compile test binaries through `CompilerBackend`
 
-- Status: Proposed
+- Status: Accepted (implemented in v0.1.0-alpha.5, #122)
 - Date: 2026-09-30
 - Issue: #112
 
