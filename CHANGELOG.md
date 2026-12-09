@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.11] - 2026-12-09
+
+Path dependencies now work as libraries depending on libraries do. A binary links and searches its path dependencies' own path dependencies, transitively. A package reached through several dependencies is built once per build, so a build with nothing to do does nothing: porting LLVM's `llvm-tblgen` ([cmod-ecosystem/llvm-tblgen](https://github.com/cmod-ecosystem/llvm-tblgen)) went from 2363 compiles to 416 on a clean build, and from minutes to seconds for a no-op one. A cached module interface is no longer shared between copies of a package in different directories.
+
+### Upgrading
+
+- Path dependencies of path dependencies are now linked into binaries and their include directories searched. A manifest that listed them directly to work around this still builds; the extra entries can go.
+- Module interfaces cached by earlier versions are not found, and are compiled once again.
+
+### Fixed
+
+- A binary did not link or include its path dependencies' own path dependencies, so a library using another library by path could not be used by path (#201).
+- A path dependency reached by two path spellings (`app/../leaf` and `app/../mid/../leaf`) was compiled once per spelling into one build directory, and each spelling's build state replaced the other's, so no build was a no-op. A path dependency's directory is now resolved to one spelling, and each package built at most once per build and configuration (#201).
+- A header-only package that is a path dependency of itself, through others, is skipped where it recurs (#201).
+- A module interface's BMI was restored from the artifact cache for a copy of its source in another directory, and importers then opened the first copy's source, failing once it was gone. A module interface's cache key now holds its source's path (#202).
+- `cmod build` of a header-only library (a library with no sources that exports or generates headers) failed after generating its headers; it now finishes (#203).
+- The note on assembly files no `assembly` pattern lists named files `[build] exclude` removes (#203).
+- The configuration guide said a fetched build tool is refused; it runs once `[security] build_tools` lists it (#203).
+
 ## [0.1.0-alpha.10] - 2026-12-09
 
 Packages can now generate code while they build, and say what differs by platform. A `[[generate]]` step runs a tool from `[build-dependencies]`, built for the machine cmod runs on (also in cross builds, with `HOST_CXX`), in an empty staging directory with a cleared environment, and reruns only when its tool, arguments or inputs change: the mechanism LLVM's TableGen needs (ADR 0006). A fetched package runs code at build time only when the root lists its repository in `[security] build_tools`, for the commits locked at the time. `[target.'cfg(...)'.build]` selects sources, include directories and flags per platform, profile, compiler or feature, `[configure]` renders CMake-style configured headers (ADR 0003), and `[build] assembly` builds `.S`, `.s` and `.asm` sources with the right assembler (ADR 0005). `cmod.lock` locks every target's dependencies. The resolver was hardened: one dependency name is one package, git URLs are parsed strictly, a fetched package's path dependencies stay in its checkout, and cmod replaces or deletes only checkouts it cloned. `cmod emit-cmake` exports all of this to CMake. Linux links dependency chains GNU ld used to reject, GCC compiles C as C, and MSVC links static-library dependencies.
