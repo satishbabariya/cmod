@@ -513,6 +513,63 @@ fn test_graph_shows_imports_and_dependencies() {
     assert!(dot.contains("\"app\" -> \"shapes\";"), "{}", dot);
 }
 
+/// ADR 0006 (#194): the commands that read the dependency graph show a
+/// build edge, told apart from the others: `calc` runs `mkinc`, a path
+/// build-dependency of its own.
+#[test]
+fn test_graph_and_deps_show_build_edges() {
+    let tmp = TempDir::new().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators");
+    for (from, to) in [
+        ("mkinc/cmod.toml", "mkinc/cmod.toml"),
+        ("mkinc/src/main.cpp", "mkinc/src/main.cpp"),
+        ("calc/cmod.toml", "calc/cmod.toml"),
+        ("calc/ops.def", "calc/ops.def"),
+        ("calc/src/main.cpp", "calc/src/main.cpp"),
+    ] {
+        let to = tmp.path().join(to);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join(from), &to).unwrap();
+    }
+    let calc = tmp.path().join("calc");
+    let run = |args: &[&str]| {
+        let output = run_cmod(&calc, args);
+        assert!(
+            output.status.success(),
+            "cmod {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    run(&["resolve"]);
+
+    assert_eq!(
+        run(&["graph"]),
+        "calc\n├── src/main.cpp\n└── mkinc (build)\n"
+    );
+    let dot = run(&["graph", "--format", "dot"]);
+    assert!(
+        dot.contains("\"calc (package)\" -> \"mkinc (build)\" [style=dashed, label=\"build\"];"),
+        "{}",
+        dot
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&["graph", "--format", "json"])).unwrap();
+    assert_eq!(json["mkinc (build)"]["edge_kind"], "build");
+    assert_eq!(json["mkinc (build)"]["from"], "calc");
+    assert_eq!(json["src/main.cpp"]["name"], "main");
+
+    assert_eq!(
+        run(&["deps"]),
+        "mkinc v0.0.0 (path:../mkinc#local) (build)\n\n1 dependencies total.\n"
+    );
+    assert_eq!(
+        run(&["deps", "--why", "mkinc"]),
+        "  mkinc is a direct dependency (build)\n"
+    );
+}
+
 #[test]
 fn test_audit_no_deps() {
     let tmp = TempDir::new().unwrap();

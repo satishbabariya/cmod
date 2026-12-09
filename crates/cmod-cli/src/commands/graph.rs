@@ -103,6 +103,9 @@ struct GraphView<'a> {
     labels: BTreeMap<String, String>,
     /// Module of a dependency → the dependency providing it.
     dependency_modules: BTreeMap<String, String>,
+    /// The package's build-dependencies (ADR 0006): tools its build runs,
+    /// shown as build edges of the package, marked `(build)`.
+    tools: Vec<String>,
 }
 
 /// What a unit imports: another unit of the package, or a module of a
@@ -141,7 +144,18 @@ impl<'a> GraphView<'a> {
             graph,
             labels,
             dependency_modules,
+            tools: Vec::new(),
         }
+    }
+
+    /// The package's build-dependencies whose name contains `filter`, or
+    /// all of them.
+    fn tools(&self, filter: Option<&str>) -> Vec<&str> {
+        self.tools
+            .iter()
+            .map(String::as_str)
+            .filter(|tool| filter.map_or(true, |pattern| tool.contains(pattern)))
+            .collect()
     }
 
     fn label<'s>(&'s self, id: &'s str) -> &'s str {
@@ -319,7 +333,9 @@ pub fn run(
     }
 
     let graph = super::build::build_module_graph(&sources, &config.manifest.package.name, None)?;
-    let view = GraphView::new(&graph, &config.root, dependency_modules(&config));
+    let mut view = GraphView::new(&graph, &config.root, dependency_modules(&config));
+    view.tools = config.manifest.build_dependencies.keys().cloned().collect();
+    let package = &config.manifest.package.name;
 
     let statuses = if status {
         let build_state = BuildState::load(&config.build_dir());
@@ -370,18 +386,13 @@ pub fn run(
     match format {
         GraphFormat::Ascii => print!(
             "{}",
-            render_ascii(
-                &view,
-                &config.manifest.package.name,
-                filter.as_deref(),
-                &statuses
-            )
+            render_ascii(&view, package, filter.as_deref(), &statuses)
         ),
         GraphFormat::Dot => print!(
             "{}",
-            render_dot(&view, filter.as_deref(), &statuses, &timings)
+            render_dot(&view, package, filter.as_deref(), &statuses, &timings)
         ),
-        GraphFormat::Json => println!("{}", render_json(&view, &statuses, &timings)?),
+        GraphFormat::Json => println!("{}", render_json(&view, package, &statuses, &timings)?),
     }
 
     Ok(())
@@ -390,6 +401,8 @@ pub fn run(
 /// The graph as a tree, as `cargo tree` prints one: the package, then
 /// each entry point (or each unit matching `filter`) with what it imports
 /// beneath it. A unit already shown is marked `(*)` instead of repeated.
+/// The package's build-dependencies (those matching `filter`) follow,
+/// marked `(build)` as `cmod deps --tree` marks them.
 fn render_ascii(
     view: &GraphView,
     root_name: &str,
@@ -398,6 +411,8 @@ fn render_ascii(
 ) -> String {
     let mut out = format!("{}\n", root_name);
     let roots = view.roots(filter);
+    let tools = view.tools(filter);
+    let total = roots.len() + tools.len();
     let mut shown = BTreeSet::new();
     for (i, id) in roots.iter().enumerate() {
         let edge = Edge::Node(id.to_string());
@@ -405,11 +420,19 @@ fn render_ascii(
             view,
             &edge,
             "",
-            i + 1 == roots.len(),
+            i + 1 == total,
             statuses,
             &mut shown,
             &mut out,
         );
+    }
+    for (i, tool) in tools.iter().enumerate() {
+        let connector = if roots.len() + i + 1 == total {
+            "└── "
+        } else {
+            "├── "
+        };
+        out.push_str(&format!("{}{} (build)\n", connector, tool));
     }
     out
 }
@@ -487,9 +510,12 @@ fn dot_quote(text: &str) -> String {
 /// The graph in DOT format for Graphviz: one node per unit, labelled as in
 /// the tree, and one per dependency module imported (dashed), with an edge
 /// from each unit to what it imports. With `filter`, the units matching it
-/// and what they import.
+/// and what they import. The package's build-dependencies (ADR 0006), if
+/// any, are drawn as a node for the package with a dashed edge labelled
+/// `build` to each tool's node; with `filter`, the tools matching it.
 fn render_dot(
     view: &GraphView,
+    package: &str,
     filter: Option<&str>,
     statuses: &BTreeMap<String, NodeStatus>,
     timings: &BTreeMap<String, u64>,
@@ -561,11 +587,36 @@ fn render_dot(
             dot_quote(&view.external_label(module))
         ));
     }
+    // Node IDs with a space and parentheses, which no module name and no
+    // source path (it has an extension) can be.
+    let tools = view.tools(filter);
+    let package_id = format!("{} (package)", package);
+    if !tools.is_empty() {
+        out.push_str(&format!(
+            "  \"{}\" [shape=folder, style=\"filled\", fillcolor=\"white\", label=\"{}\"];\n",
+            dot_quote(&package_id),
+            dot_quote(package)
+        ));
+    }
+    for tool in &tools {
+        let id = dot_quote(&format!("{} (build)", tool));
+        out.push_str(&format!(
+            "  \"{}\" [shape=component, style=\"dashed\", label=\"{}\"];\n",
+            id, id
+        ));
+    }
     for (from, to) in edges {
         out.push_str(&format!(
             "  \"{}\" -> \"{}\";\n",
             dot_quote(&from),
             dot_quote(&to)
+        ));
+    }
+    for tool in &tools {
+        out.push_str(&format!(
+            "  \"{}\" -> \"{}\" [style=dashed, label=\"build\"];\n",
+            dot_quote(&package_id),
+            dot_quote(&format!("{} (build)", tool))
         ));
     }
     out.push_str("}\n");
@@ -574,9 +625,13 @@ fn render_dot(
 
 /// The graph as JSON: each unit keyed by its label, with its fields, the
 /// dependency modules it imports (`external_imports`), and with `--status`
-/// and `--timing` its `status` and `build_time_ms`.
+/// and `--timing` its `status` and `build_time_ms`. Each of the package's
+/// build-dependencies (ADR 0006) is an entry keyed `<tool> (build)`, which
+/// no unit's label can be, with its `name`, the package it is a build
+/// edge `from`, and `edge_kind` `build`.
 fn render_json(
     view: &GraphView,
+    package: &str,
     statuses: &BTreeMap<String, NodeStatus>,
     timings: &BTreeMap<String, u64>,
 ) -> Result<String, CmodError> {
@@ -596,6 +651,12 @@ fn render_json(
             }
         }
         entries.insert(view.label(id).to_string(), value);
+    }
+    for tool in view.tools(None) {
+        entries.insert(
+            format!("{} (build)", tool),
+            serde_json::json!({ "name": tool, "from": package, "edge_kind": "build" }),
+        );
     }
     serde_json::to_string_pretty(&entries)
         .map_err(|e| CmodError::Other(format!("failed to serialize graph: {}", e)))
@@ -693,7 +754,13 @@ mod tests {
     #[test]
     fn test_dot_has_edges_and_dependency_nodes() {
         let graph = sample_graph();
-        let out = render_dot(&view(&graph), None, &BTreeMap::new(), &BTreeMap::new());
+        let out = render_dot(
+            &view(&graph),
+            "pkg",
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         assert!(out.contains("\"src/main.cpp\" -> \"geo\";"), "{}", out);
         assert!(out.contains("\"geo\" -> \"geo:vec\";"), "{}", out);
         assert!(out.contains("\"geo\" -> \"fmt\";"), "{}", out);
@@ -705,6 +772,7 @@ mod tests {
         // With a filter: the matching unit and what it imports.
         let out = render_dot(
             &view(&graph),
+            "pkg",
             Some("main"),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -712,6 +780,123 @@ mod tests {
         assert!(out.contains("\"src/main.cpp\" [shape=diamond"), "{}", out);
         assert!(out.contains("\"geo\" [shape=box"), "{}", out);
         assert!(!out.contains("tool"), "{}", out);
+    }
+
+    /// `sample_graph` in a package whose build runs `mkinc` and `geo`
+    /// (a tool named like a module).
+    fn view_with_tools(graph: &ModuleGraph) -> GraphView<'_> {
+        let mut view = view(graph);
+        view.tools = vec!["geo".to_string(), "mkinc".to_string()];
+        view
+    }
+
+    /// ADR 0006 (#194): the tree lists the package's build-dependencies
+    /// after its entry points, marked `(build)`; `--filter` applies.
+    #[test]
+    fn test_ascii_marks_build_dependencies() {
+        let graph = sample_graph();
+        let out = render_ascii(&view_with_tools(&graph), "pkg", None, &BTreeMap::new());
+        assert_eq!(
+            out,
+            "pkg
+├── src/geo.cpp
+├── src/main.cpp
+│   └── geo
+│       ├── geo:vec
+│       └── fmt (dependency github.com/fmtlib/fmt)
+├── src/tool.cpp
+│   └── geo (*)
+├── geo (build)
+└── mkinc (build)
+"
+        );
+        let out = render_ascii(
+            &view_with_tools(&graph),
+            "pkg",
+            Some("mk"),
+            &BTreeMap::new(),
+        );
+        assert_eq!(out, "pkg\n└── mkinc (build)\n");
+    }
+
+    /// ADR 0006 (#194): DOT draws a build edge dashed and labelled, from a
+    /// node for the package to one for the tool, neither of which can be
+    /// a unit's or a module's node.
+    #[test]
+    fn test_dot_draws_build_edges() {
+        let graph = sample_graph();
+        let out = render_dot(
+            &view_with_tools(&graph),
+            "pkg",
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(
+            out.contains("\"pkg (package)\" [shape=folder, style=\"filled\", fillcolor=\"white\", label=\"pkg\"];"),
+            "{}",
+            out
+        );
+        assert!(
+            out.contains(
+                "\"mkinc (build)\" [shape=component, style=\"dashed\", label=\"mkinc (build)\"];"
+            ),
+            "{}",
+            out
+        );
+        assert!(
+            out.contains("\"pkg (package)\" -> \"mkinc (build)\" [style=dashed, label=\"build\"];"),
+            "{}",
+            out
+        );
+        assert!(
+            out.contains("\"pkg (package)\" -> \"geo (build)\" [style=dashed, label=\"build\"];"),
+            "{}",
+            out
+        );
+        // The module `geo` keeps its own node and edges.
+        assert!(out.contains("\"src/main.cpp\" -> \"geo\";"), "{}", out);
+        // Without tools, neither node.
+        let plain = render_dot(
+            &view(&graph),
+            "pkg",
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(!plain.contains("(package)"), "{}", plain);
+        assert!(!plain.contains("build"), "{}", plain);
+    }
+
+    /// ADR 0006 (#194): JSON gives each tool an entry with `edge_kind`
+    /// `build`, and the units' entries are unchanged.
+    #[test]
+    fn test_json_has_build_edges() {
+        let graph = sample_graph();
+        let plain: serde_json::Value = serde_json::from_str(
+            &render_json(&view(&graph), "pkg", &BTreeMap::new(), &BTreeMap::new()).unwrap(),
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(
+            &render_json(
+                &view_with_tools(&graph),
+                "pkg",
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            json["mkinc (build)"],
+            serde_json::json!({ "name": "mkinc", "from": "pkg", "edge_kind": "build" })
+        );
+        assert_eq!(json["geo (build)"]["edge_kind"], "build");
+        assert_eq!(json["geo"], plain["geo"]);
+        let mut units = json.as_object().unwrap().clone();
+        units.remove("mkinc (build)");
+        units.remove("geo (build)");
+        assert_eq!(serde_json::Value::Object(units), plain);
     }
 
     #[test]
@@ -725,7 +910,7 @@ mod tests {
         let statuses = BTreeMap::from([("/pkg/src/geo.cppm".to_string(), NodeStatus::UpToDate)]);
         let timings = BTreeMap::from([("/pkg/src/geo.cppm".to_string(), 120u64)]);
         let json: serde_json::Value =
-            serde_json::from_str(&render_json(&view(&graph), &statuses, &timings).unwrap())
+            serde_json::from_str(&render_json(&view(&graph), "pkg", &statuses, &timings).unwrap())
                 .unwrap();
         assert_eq!(json["geo"]["name"], "geo");
         assert_eq!(json["geo"]["status"], "up-to-date");

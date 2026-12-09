@@ -1148,12 +1148,29 @@ impl Resolver {
     /// A conflict occurs when two packages depend on the same transitive dep
     /// but the lockfile only pins one version. This reports cases where
     /// different direct deps might need incompatible versions.
+    ///
+    /// A package's build-dependencies (ADR 0006, its `build_deps`) count
+    /// as its requirements too, and are listed in `build_requesters`.
     pub fn check_conflicts(lockfile: &Lockfile) -> Vec<VersionConflict> {
         let mut dep_requesters: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut build_requesters: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         for pkg in &lockfile.packages {
             for dep_name in &pkg.deps {
                 dep_requesters
+                    .entry(dep_name.clone())
+                    .or_default()
+                    .push(pkg.name.clone());
+            }
+            for dep_name in &pkg.build_deps {
+                if pkg.deps.contains(dep_name) {
+                    continue;
+                }
+                dep_requesters
+                    .entry(dep_name.clone())
+                    .or_default()
+                    .push(pkg.name.clone());
+                build_requesters
                     .entry(dep_name.clone())
                     .or_default()
                     .push(pkg.name.clone());
@@ -1166,6 +1183,7 @@ impl Resolver {
                 conflicts.push(VersionConflict {
                     package: dep_name.clone(),
                     requesters: requesters.clone(),
+                    build_requesters: build_requesters.remove(dep_name).unwrap_or_default(),
                     resolved_version: lockfile
                         .find_package(dep_name)
                         .map(|p| p.version.clone())
@@ -1178,21 +1196,43 @@ impl Resolver {
     }
 
     /// Explain why a specific dependency is included in the lockfile.
-    pub fn explain_dep(lockfile: &Lockfile, dep_name: &str) -> Vec<String> {
+    ///
+    /// Each package requiring it gives a line. A line is marked `(build)`
+    /// (ADR 0006) when the requirement is there only for a tool: a build
+    /// edge (the requester's `build_deps`), or a requester in `build_only`
+    /// ([`Lockfile::build_only_packages`]). A tool of the root
+    /// (`root_tools`: its build-dependencies that are not also its
+    /// dependencies) is a direct dependency marked `(build)`.
+    pub fn explain_dep(
+        lockfile: &Lockfile,
+        dep_name: &str,
+        root_tools: &BTreeSet<&str>,
+        build_only: &BTreeSet<String>,
+    ) -> Vec<String> {
         let mut reasons = Vec::new();
 
         for pkg in &lockfile.packages {
-            if pkg.deps.contains(&dep_name.to_string()) {
-                reasons.push(format!(
-                    "{} (v{}) depends on {}",
-                    pkg.name, pkg.version, dep_name
-                ));
-            }
+            let build = if pkg.deps.iter().any(|d| d == dep_name) {
+                build_only.contains(&pkg.name)
+            } else if pkg.build_deps.iter().any(|d| d == dep_name) {
+                true
+            } else {
+                continue;
+            };
+            reasons.push(format!(
+                "{} (v{}) depends on {}{}",
+                pkg.name,
+                pkg.version,
+                dep_name,
+                if build { " (build)" } else { "" }
+            ));
         }
 
-        if reasons.is_empty() {
-            // It's a direct dependency
-            if lockfile.find_package(dep_name).is_some() {
+        if lockfile.find_package(dep_name).is_some() {
+            if root_tools.contains(dep_name) {
+                reasons.push(format!("{} is a direct dependency (build)", dep_name));
+            } else if reasons.is_empty() {
+                // It's a direct dependency
                 reasons.push(format!("{} is a direct dependency", dep_name));
             }
         }
@@ -1309,8 +1349,12 @@ impl Resolver {
 pub struct VersionConflict {
     /// Name of the conflicted package.
     pub package: String,
-    /// Packages that depend on this package.
+    /// Packages that depend on this package, its build-dependents
+    /// included.
     pub requesters: Vec<String>,
+    /// Those of `requesters` that require it as a build-dependency (ADR
+    /// 0006): a tool they run, not a library they link.
+    pub build_requesters: Vec<String>,
     /// The version that was resolved.
     pub resolved_version: String,
 }
@@ -2816,7 +2860,7 @@ mod tests {
             build_deps: Vec::new(),
         });
 
-        let reasons = Resolver::explain_dep(&lockfile, "fmt");
+        let reasons = Resolver::explain_dep(&lockfile, "fmt", &BTreeSet::new(), &BTreeSet::new());
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("direct dependency"));
     }
@@ -2853,7 +2897,7 @@ mod tests {
             build_deps: Vec::new(),
         });
 
-        let reasons = Resolver::explain_dep(&lockfile, "utils");
+        let reasons = Resolver::explain_dep(&lockfile, "utils", &BTreeSet::new(), &BTreeSet::new());
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("app"));
         assert!(reasons[0].contains("depends on utils"));
@@ -2862,8 +2906,76 @@ mod tests {
     #[test]
     fn test_explain_dep_not_found() {
         let lockfile = Lockfile::new();
-        let reasons = Resolver::explain_dep(&lockfile, "nonexistent");
+        let reasons =
+            Resolver::explain_dep(&lockfile, "nonexistent", &BTreeSet::new(), &BTreeSet::new());
         assert!(reasons.is_empty());
+    }
+
+    /// `app -> calc -(build)-> mkinc -> support`, `app -> support`, and
+    /// `gen`, a tool of the root, as a lock.
+    fn lock_with_build_edges() -> Lockfile {
+        use cmod_core::lockfile::LockedPackage;
+        let pkg = |name: &str, deps: &[&str], build_deps: &[&str]| LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            source: None,
+            repo: None,
+            commit: None,
+            hash: None,
+            toolchain: None,
+            targets: BTreeMap::new(),
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            features: vec![],
+            build_deps: build_deps.iter().map(|d| d.to_string()).collect(),
+        };
+        let mut lockfile = Lockfile::new();
+        lockfile.upsert_package(pkg("app", &["calc", "support"], &[]));
+        lockfile.upsert_package(pkg("calc", &[], &["mkinc"]));
+        lockfile.upsert_package(pkg("gen", &[], &[]));
+        lockfile.upsert_package(pkg("mkinc", &["support", "util"], &[]));
+        lockfile.upsert_package(pkg("support", &[], &[]));
+        lockfile.upsert_package(pkg("util", &[], &[]));
+        lockfile
+    }
+
+    /// ADR 0006 (#194): a build edge counts as a requester, and is told
+    /// apart from a `deps` one.
+    #[test]
+    fn test_check_conflicts_counts_build_edges() {
+        let mut lockfile = lock_with_build_edges();
+        lockfile.upsert_package(cmod_core::lockfile::LockedPackage {
+            build_deps: vec!["mkinc".to_string()],
+            ..lockfile.find_package("app").unwrap().clone()
+        });
+        let conflicts = Resolver::check_conflicts(&lockfile);
+        let mkinc = conflicts.iter().find(|c| c.package == "mkinc").unwrap();
+        assert_eq!(mkinc.requesters, ["app", "calc"]);
+        assert_eq!(mkinc.build_requesters, ["app", "calc"]);
+        let support = conflicts.iter().find(|c| c.package == "support").unwrap();
+        assert_eq!(support.requesters, ["app", "mkinc"]);
+        assert!(support.build_requesters.is_empty());
+    }
+
+    /// ADR 0006 (#194): `--why` marks a build edge, a requirement only a
+    /// tool has (its requester is in `build_only`), and a tool of the root.
+    #[test]
+    fn test_explain_dep_marks_build_edges() {
+        let lockfile = lock_with_build_edges();
+        let root_tools = BTreeSet::from(["gen"]);
+        let build_only = lockfile.build_only_packages(["app"], ["gen"]);
+        let why = |name: &str| Resolver::explain_dep(&lockfile, name, &root_tools, &build_only);
+        assert_eq!(why("mkinc"), ["calc (v1.0.0) depends on mkinc (build)"]);
+        assert_eq!(
+            why("support"),
+            [
+                "app (v1.0.0) depends on support",
+                "mkinc (v1.0.0) depends on support (build)"
+            ]
+        );
+        assert_eq!(why("util"), ["mkinc (v1.0.0) depends on util (build)"]);
+        assert_eq!(why("gen"), ["gen is a direct dependency (build)"]);
+        assert_eq!(why("calc"), ["app (v1.0.0) depends on calc"]);
+        assert_eq!(why("app"), ["app is a direct dependency"]);
     }
 
     #[test]

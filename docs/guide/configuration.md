@@ -125,8 +125,11 @@ mkinc = { path = "../mkinc" }
 - `optional = true` is not allowed here, and there is no
   `[target.*.build-dependencies]`.
 - A package only build-dependencies reach is never compiled for your
-  target or linked in. `cmod sbom` marks it `"scope": "excluded"`, and
-  `cmod deps --tree` marks the edge `(build)`.
+  target or linked in. `cmod sbom` marks it `"scope": "excluded"`.
+  `cmod deps --tree` marks the edge `(build)`, and so do `cmod deps` (the
+  packages only tools need), `cmod deps --why` and `cmod deps --conflicts`
+  (requirements through a tool); `cmod graph` shows the package's own
+  build-dependencies as build edges.
 
 A tool is built for the host, not for your target, when a generator step
 of a local package runs it; see [Generator steps](#generator-steps). A

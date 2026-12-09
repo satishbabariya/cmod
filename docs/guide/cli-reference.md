@@ -259,6 +259,14 @@ cmod deps [--tree] [--why <NAME>] [--conflicts]
 | `--why <NAME>` | Explain why a specific dependency is included |
 | `--conflicts` | Show transitive dependency conflicts |
 
+Build-dependencies (tools the build runs, see [`[build-dependencies]`](configuration.md#build-dependencies)) are marked `(build)`: in the tree, the edge to a tool; in the flat list, a package only tools need; with `--why`, a requirement that is there only for a tool (a build edge, or a package only tools need requiring it); with `--conflicts`, a package requiring it as a build-dependency.
+
+```
+$ cmod deps --why support
+  app (v1.0.0) depends on support
+  mkinc (v1.0.0) depends on support (build)
+```
+
 **Examples:**
 
 ```bash
@@ -335,6 +343,8 @@ app
 ```
 
 The tree starts from the units nothing else imports (sources with `main`, implementation units, exported interfaces); a unit already shown is marked `(*)`. `--format dot` draws the same edges, with dependency modules dashed; `--format json` keys each unit by the same name.
+
+The package's own [build-dependencies](configuration.md#build-dependencies), the tools its build runs, follow the units in the tree, marked `(build)` (`--filter` applies to their names too). `--format dot` draws a node for the package (`"<package> (package)"`) with a dashed edge labelled `build` to each tool's node (`"<tool> (build)"`); `--format json` adds an entry per tool, keyed `"<tool> (build)"`, with its `name`, the package it is a build edge `from`, and `"edge_kind": "build"`. A package without build-dependencies prints what it did before.
 
 | Option | Description |
 |--------|-------------|
