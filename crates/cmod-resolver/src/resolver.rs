@@ -1203,13 +1203,19 @@ impl Resolver {
     /// ([`Lockfile::build_only_packages`]). A tool of the root
     /// (`root_tools`: its build-dependencies that are not also its
     /// dependencies) is a direct dependency marked `(build)`.
+    ///
+    /// No lock entry is the root's, so a dependency no package requires is
+    /// a direct one; so is one of the root's own dependencies (`root_deps`)
+    /// that only tools require, or it would read as there only for them.
     pub fn explain_dep(
         lockfile: &Lockfile,
         dep_name: &str,
+        root_deps: &BTreeSet<&str>,
         root_tools: &BTreeSet<&str>,
         build_only: &BTreeSet<String>,
     ) -> Vec<String> {
         let mut reasons = Vec::new();
+        let mut only_tools = true;
 
         for pkg in &lockfile.packages {
             let build = if pkg.deps.iter().any(|d| d == dep_name) {
@@ -1219,6 +1225,7 @@ impl Resolver {
             } else {
                 continue;
             };
+            only_tools &= build;
             reasons.push(format!(
                 "{} (v{}) depends on {}{}",
                 pkg.name,
@@ -1231,8 +1238,7 @@ impl Resolver {
         if lockfile.find_package(dep_name).is_some() {
             if root_tools.contains(dep_name) {
                 reasons.push(format!("{} is a direct dependency (build)", dep_name));
-            } else if reasons.is_empty() {
-                // It's a direct dependency
+            } else if only_tools && (reasons.is_empty() || root_deps.contains(dep_name)) {
                 reasons.push(format!("{} is a direct dependency", dep_name));
             }
         }
@@ -2860,7 +2866,13 @@ mod tests {
             build_deps: Vec::new(),
         });
 
-        let reasons = Resolver::explain_dep(&lockfile, "fmt", &BTreeSet::new(), &BTreeSet::new());
+        let reasons = Resolver::explain_dep(
+            &lockfile,
+            "fmt",
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("direct dependency"));
     }
@@ -2897,7 +2909,13 @@ mod tests {
             build_deps: Vec::new(),
         });
 
-        let reasons = Resolver::explain_dep(&lockfile, "utils", &BTreeSet::new(), &BTreeSet::new());
+        let reasons = Resolver::explain_dep(
+            &lockfile,
+            "utils",
+            &BTreeSet::from(["app"]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("app"));
         assert!(reasons[0].contains("depends on utils"));
@@ -2906,8 +2924,13 @@ mod tests {
     #[test]
     fn test_explain_dep_not_found() {
         let lockfile = Lockfile::new();
-        let reasons =
-            Resolver::explain_dep(&lockfile, "nonexistent", &BTreeSet::new(), &BTreeSet::new());
+        let reasons = Resolver::explain_dep(
+            &lockfile,
+            "nonexistent",
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
         assert!(reasons.is_empty());
     }
 
@@ -2958,24 +2981,53 @@ mod tests {
 
     /// ADR 0006 (#194): `--why` marks a build edge, a requirement only a
     /// tool has (its requester is in `build_only`), and a tool of the root.
+    /// The lock holds no entry for the root, as a real one never does, so
+    /// a dependency of the root that only tools require in the lock is
+    /// said to be direct too.
     #[test]
     fn test_explain_dep_marks_build_edges() {
-        let lockfile = lock_with_build_edges();
+        let mut lockfile = lock_with_build_edges();
+        lockfile.remove_package("app");
+        let root_deps = BTreeSet::from(["calc", "support"]);
         let root_tools = BTreeSet::from(["gen"]);
-        let build_only = lockfile.build_only_packages(["app"], ["gen"]);
-        let why = |name: &str| Resolver::explain_dep(&lockfile, name, &root_tools, &build_only);
+        let build_only = lockfile.build_only_packages(root_deps.iter().copied(), ["gen"]);
+        let why = |name: &str| {
+            Resolver::explain_dep(&lockfile, name, &root_deps, &root_tools, &build_only)
+        };
         assert_eq!(why("mkinc"), ["calc (v1.0.0) depends on mkinc (build)"]);
         assert_eq!(
             why("support"),
             [
-                "app (v1.0.0) depends on support",
-                "mkinc (v1.0.0) depends on support (build)"
+                "mkinc (v1.0.0) depends on support (build)",
+                "support is a direct dependency"
             ]
         );
         assert_eq!(why("util"), ["mkinc (v1.0.0) depends on util (build)"]);
         assert_eq!(why("gen"), ["gen is a direct dependency (build)"]);
-        assert_eq!(why("calc"), ["app (v1.0.0) depends on calc"]);
-        assert_eq!(why("app"), ["app is a direct dependency"]);
+        assert_eq!(why("calc"), ["calc is a direct dependency"]);
+    }
+
+    /// #194: a dependency of the root that a package requires through no
+    /// build edge reads as it did before build edges were shown: that
+    /// requirement alone, with no line saying it is direct.
+    #[test]
+    fn test_explain_dep_direct_and_required_without_build_edges() {
+        let mut lockfile = lock_with_build_edges();
+        lockfile.remove_package("app");
+        lockfile.remove_package("calc");
+        lockfile.remove_package("gen");
+        let root_deps = BTreeSet::from(["mkinc", "support"]);
+        let why = |name: &str| {
+            Resolver::explain_dep(
+                &lockfile,
+                name,
+                &root_deps,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+        };
+        assert_eq!(why("support"), ["mkinc (v1.0.0) depends on support"]);
+        assert_eq!(why("mkinc"), ["mkinc is a direct dependency"]);
     }
 
     #[test]

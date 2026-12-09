@@ -259,12 +259,12 @@ cmod deps [--tree] [--why <NAME>] [--conflicts]
 | `--why <NAME>` | Explain why a specific dependency is included |
 | `--conflicts` | Show transitive dependency conflicts |
 
-Build-dependencies (tools the build runs, see [`[build-dependencies]`](configuration.md#build-dependencies)) are marked `(build)`: in the tree, the edge to a tool; in the flat list, a package only tools need; with `--why`, a requirement that is there only for a tool (a build edge, or a package only tools need requiring it); with `--conflicts`, a package requiring it as a build-dependency.
+Build-dependencies (tools the build runs, see [`[build-dependencies]`](configuration.md#build-dependencies)) are marked `(build)`: in the tree, the edge to a tool; in the flat list, a package only tools need; with `--why`, a requirement that is there only for a tool (a build edge, or a package only tools need requiring it); with `--conflicts`, a package requiring it as a build-dependency. A dependency of your own that in the lock only tools require is also said to be direct, as `support` here, which the project imports and its tool `mkinc` links:
 
 ```
 $ cmod deps --why support
-  app (v1.0.0) depends on support
   mkinc (v1.0.0) depends on support (build)
+  support is a direct dependency
 ```
 
 **Examples:**

@@ -10,7 +10,10 @@ use cmod_resolver::{Resolver, VersionConflict};
 /// The build edges (ADR 0006) the lock alone does not hold: the tools of
 /// the manifest the lock was resolved from
 /// ([`super::resolve::resolution_manifest`]), and what follows from them.
+#[derive(Default)]
 struct BuildEdges {
+    /// The root's dependencies, which no lock entry names either.
+    root_deps: BTreeSet<String>,
     /// The root's build-dependencies that are not also its dependencies:
     /// no lock entry names them.
     root_tools: BTreeSet<String>,
@@ -21,6 +24,7 @@ struct BuildEdges {
 impl BuildEdges {
     fn new(manifest: &Manifest, lockfile: &Lockfile) -> Self {
         let declared = manifest.all_dependencies();
+        let root_deps = declared.keys().cloned().collect();
         let root_tools = manifest
             .build_dependencies
             .keys()
@@ -32,13 +36,29 @@ impl BuildEdges {
             manifest.build_dependencies.keys().map(String::as_str),
         );
         BuildEdges {
+            root_deps,
             root_tools,
             build_only,
         }
     }
 
+    fn root_deps(&self) -> BTreeSet<&str> {
+        self.root_deps.iter().map(String::as_str).collect()
+    }
+
     fn root_tools(&self) -> BTreeSet<&str> {
         self.root_tools.iter().map(String::as_str).collect()
+    }
+
+    /// The lines `--why` prints for `dep_name` ([`Resolver::explain_dep`]).
+    fn explain(&self, lockfile: &Lockfile, dep_name: &str) -> Vec<String> {
+        Resolver::explain_dep(
+            lockfile,
+            dep_name,
+            &self.root_deps(),
+            &self.root_tools(),
+            &self.build_only,
+        )
     }
 }
 
@@ -61,12 +81,14 @@ pub fn run(
         let manifest = super::resolve::resolution_manifest(&config)?;
         Ok(BuildEdges::new(&manifest, &lockfile))
     };
+    // The flat list and `--why` read only the lock otherwise: members
+    // whose manifests cannot be combined cost them the `(build)` marks,
+    // not their output.
+    let lock_edges = || edges().unwrap_or_default();
 
     // --why <dep>: explain why a dependency is included
     if let Some(dep_name) = why {
-        let edges = edges()?;
-        let reasons =
-            Resolver::explain_dep(&lockfile, &dep_name, &edges.root_tools(), &edges.build_only);
+        let reasons = lock_edges().explain(&lockfile, &dep_name);
         if reasons.is_empty() {
             shell.status(
                 "Deps",
@@ -96,16 +118,15 @@ pub fn run(
         return Ok(());
     }
 
-    let edges = edges()?;
     if tree {
         print_tree(
             &config.manifest.package.name,
             &config.manifest.package.version,
             &lockfile,
-            &edges.root_tools(),
+            &edges()?.root_tools(),
         );
     } else {
-        print!("{}", render_flat(&lockfile, &edges.build_only));
+        print!("{}", render_flat(&lockfile, &lock_edges().build_only));
     }
 
     Ok(())
@@ -313,6 +334,30 @@ mod tests {
         assert_eq!(
             edges.build_only,
             BTreeSet::from(["gen", "mkinc", "util"].map(String::from))
+        );
+    }
+
+    /// #194: `--why` agrees with the flat list on a dependency of the root
+    /// that a tool also needs; with no manifest to read, it says only what
+    /// the lock does.
+    #[test]
+    fn test_why_names_the_root_dependencies() {
+        let (lockfile, manifest) = lock_and_manifest();
+        let edges = BuildEdges::new(&manifest, &lockfile);
+        assert_eq!(
+            edges.explain(&lockfile, "support"),
+            [
+                "mkinc (v1.0.0) depends on support (build)",
+                "support is a direct dependency"
+            ]
+        );
+        assert_eq!(
+            edges.explain(&lockfile, "calc"),
+            ["calc is a direct dependency"]
+        );
+        assert_eq!(
+            BuildEdges::default().explain(&lockfile, "support"),
+            ["mkinc (v1.0.0) depends on support"]
         );
     }
 

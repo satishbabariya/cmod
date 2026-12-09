@@ -570,6 +570,148 @@ fn test_graph_and_deps_show_build_edges() {
     );
 }
 
+/// Write `files` (path relative to `root`, contents) under `root`.
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (path, contents) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+}
+
+/// Run cmod in `dir`, assert it succeeded, and return its stdout.
+fn cmod_stdout(dir: &Path, args: &[&str]) -> String {
+    let output = run_cmod(dir, args);
+    assert!(
+        output.status.success(),
+        "cmod {:?}: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// #194: the flat `cmod deps` list and `--why` read the lock, as they did
+/// before build edges were shown. Members whose manifests disagree, so
+/// that no combined manifest can be made, cost the `(build)` marks, not
+/// the output.
+#[test]
+fn test_deps_list_and_why_survive_conflicting_members() {
+    let tmp = TempDir::new().unwrap();
+    write_files(
+        tmp.path(),
+        &[
+            (
+                "cmod.toml",
+                "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+                 [workspace]\nmembers = [\"core\", \"utils\", \"app\"]\n",
+            ),
+            (
+                "app/cmod.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\ncore = { path = \"../core\" }\n\
+                 utils = { path = \"../utils\" }\n",
+            ),
+            (
+                "core/cmod.toml",
+                "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "utils/cmod.toml",
+                "[package]\nname = \"utils\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\ncore = { path = \"../core\" }\n",
+            ),
+        ],
+    );
+    cmod_stdout(tmp.path(), &["--offline", "resolve"]);
+    write_files(
+        tmp.path(),
+        &[(
+            "utils/cmod.toml",
+            "[package]\nname = \"utils\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\ncore = { path = \"../core/\", version = \"^9\" }\n",
+        )],
+    );
+
+    assert_eq!(
+        cmod_stdout(tmp.path(), &["--offline", "deps"]),
+        "core v0.0.0 (path:core#local)\nutils v0.0.0 (path:utils#local)\n\n2 dependencies total.\n"
+    );
+    assert_eq!(
+        cmod_stdout(tmp.path(), &["--offline", "deps", "--why", "core"]),
+        "  utils (v0.0.0) depends on core\n"
+    );
+}
+
+/// #194: `--why` says a package the target needs is a direct dependency
+/// when the only package in the lock requiring it is a tool. The root is
+/// never in its own lock, so without that line `support` would read as
+/// there only for `mkinc`, which the flat list contradicts.
+#[test]
+fn test_deps_why_names_a_direct_dependency_a_tool_also_needs() {
+    let tmp = TempDir::new().unwrap();
+    let mkinc = "[package]\nname = \"mkinc\"\nversion = \"0.1.0\"\n\n\
+                 [build]\ntype = \"binary\"\n\n\
+                 [dependencies]\nsupport = { path = \"../support\" }\n";
+    let support = "[package]\nname = \"support\"\nversion = \"0.1.0\"\n";
+    write_files(
+        tmp.path(),
+        &[
+            (
+                "app/cmod.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\nsupport = { path = \"../support\" }\n\n\
+                 [build-dependencies]\nmkinc = { path = \"../mkinc\" }\n",
+            ),
+            ("mkinc/cmod.toml", mkinc),
+            ("support/cmod.toml", support),
+        ],
+    );
+    let app = tmp.path().join("app");
+    cmod_stdout(&app, &["--offline", "resolve"]);
+    let list = cmod_stdout(&app, &["--offline", "deps"]);
+    assert!(
+        list.contains("\nsupport v0.0.0 (path:../support#local)\n"),
+        "{}",
+        list
+    );
+    assert_eq!(
+        cmod_stdout(&app, &["--offline", "deps", "--why", "support"]),
+        "  mkinc (v0.0.0) depends on support (build)\n  support is a direct dependency\n"
+    );
+
+    // The same in a workspace: member `a` runs `mkinc`, member `b` links
+    // `support`.
+    let ws = tmp.path().join("ws");
+    write_files(
+        &ws,
+        &[
+            (
+                "cmod.toml",
+                "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+                 [workspace]\nmembers = [\"a\", \"b\"]\n",
+            ),
+            (
+                "a/cmod.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+                 [build-dependencies]\nmkinc = { path = \"../mkinc\" }\n",
+            ),
+            (
+                "b/cmod.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\nsupport = { path = \"../support\" }\n",
+            ),
+            ("mkinc/cmod.toml", mkinc),
+            ("support/cmod.toml", support),
+        ],
+    );
+    cmod_stdout(&ws, &["--offline", "resolve"]);
+    assert_eq!(
+        cmod_stdout(&ws, &["--offline", "deps", "--why", "support"]),
+        "  mkinc (v0.0.0) depends on support (build)\n  support is a direct dependency\n"
+    );
+}
+
 #[test]
 fn test_audit_no_deps() {
     let tmp = TempDir::new().unwrap();
