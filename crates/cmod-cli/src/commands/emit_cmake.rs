@@ -836,7 +836,7 @@ impl<'a> PackageGraph<'a> {
                         // The literal text escaped; each placeholder a CMake
                         // path, whose variable references stay live.
                         let expanded =
-                            cmod_core::manifest::expand_placeholders(&cmake_escape(arg), |name| {
+                            cmod_core::manifest::expand_placeholders(&cmake_literal(arg), |name| {
                                 Ok(match name {
                                     "input" => inputs.first().cloned().unwrap_or_default(),
                                     "output" => outputs.first().cloned().unwrap_or_default(),
@@ -852,7 +852,7 @@ impl<'a> PackageGraph<'a> {
                                     }
                                 })
                             })
-                            .unwrap_or_else(|_| cmake_escape(arg));
+                            .unwrap_or_else(|_| cmake_literal(arg));
                         args.push(quoted(&expanded));
                     }
                 }
@@ -1139,6 +1139,15 @@ fn cmake_escape(text: &str) -> String {
         .replace('$', "\\$")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
+}
+
+/// `text` escaped as [`cmake_escape`] does, for an argument of
+/// `add_custom_command`, whose arguments CMake evaluates as generator
+/// expressions after reading them: `\$` stops a variable reference, but
+/// the `$<` it leaves would start a generator expression. `$<1:$>` gives
+/// the `$` instead, so `$<CONFIG>` reaches the tool as written (#192).
+fn cmake_literal(text: &str) -> String {
+    cmake_escape(text).replace("\\$<", "\\$<1:\\$><")
 }
 
 /// Quote `arg` when CMake would split or expand it.
@@ -1549,7 +1558,7 @@ mod tests {
                 "[[generate]]\ntool = \"llvm-tblgen\"\n",
                 "args = [\"-I\", \"{root}/include\", \"-I{dep:td}/include\", \"{inputs}\", ",
                 "\"-o\", \"{output}\", \"-d\", \"{depfile}\", \"--gen={gen}\", \"{{lit}}\", ",
-                "\"a b$c\"]\n",
+                "\"a b$c\", \"x$<CONFIG>\"]\n",
                 "inputs = [\"include/a.td\", \"{dep:td}/x.td\"]\n",
                 "outputs = [\"llvm/IR/a.inc\"]\ndepfile = true\n\n",
                 "[[generate]]\ntool = \"llvm-tblgen\"\nargs = [\"{outputs}\"]\n",
@@ -1574,7 +1583,8 @@ mod tests {
                 "  COMMAND \"${{_CMOD_LLVM_TBLGEN_COMMAND}}\" \"-I\" \"{src}/include\" \
                  \"-I{src}/third_party/td/include\" \"{src}/include/a.td\" \
                  \"{src}/third_party/td/x.td\" \"-o\" \"{gen}/include/llvm/IR/a.inc\" \
-                 \"-d\" \"{gen}/steps/1.d\" \"--gen={gen}/include\" \"{{lit}}\" \"a b\\$c\"\n"
+                 \"-d\" \"{gen}/steps/1.d\" \"--gen={gen}/include\" \"{{lit}}\" \"a b\\$c\" \
+                 \"x\\$<1:\\$><CONFIG>\"\n"
             ),
             format!(
                 "  DEPENDS \"{src}/include/a.td\" \"{src}/third_party/td/x.td\" \
