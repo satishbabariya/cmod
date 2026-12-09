@@ -49,6 +49,9 @@ pub struct PackageCfg {
     /// The build's host side (ADR 0006): which packages run at build
     /// time, and the host builds of the tools their steps run.
     pub host: Arc<super::host::HostBuilds>,
+    /// The path dependencies this build has built so far, shared by every
+    /// package of the build: each is built once per configuration.
+    pub path_deps: Arc<PathDepBuilds>,
     /// Why this package's link must run whatever its inputs: set for a
     /// host tool whose executable is not the one cmod linked (ADR 0006).
     pub relink: Option<cmod_build::incremental::RebuildReason>,
@@ -131,6 +134,7 @@ impl PackageCfg {
             packages,
             features: Arc::new(features),
             host: Arc::new(host),
+            path_deps: Default::default(),
             relink: None,
         })
     }
@@ -671,11 +675,118 @@ pub struct DepArtifacts {
 }
 
 impl DepArtifacts {
+    /// Add `other`'s artifacts after these. An object or include directory
+    /// already here is not added again: a package reached through two
+    /// dependencies is linked and searched once.
     pub fn merge(&mut self, other: &DepArtifacts) {
         self.pcms.extend(other.pcms.clone());
-        self.objs.extend(other.objs.clone());
-        self.include_dirs.extend(other.include_dirs.clone());
+        for obj in &other.objs {
+            if !self.objs.contains(obj) {
+                self.objs.push(obj.clone());
+            }
+        }
+        for dir in &other.include_dirs {
+            if !self.include_dirs.contains(dir) {
+                self.include_dirs.push(dir.clone());
+            }
+        }
         self.generators.extend(other.generators.clone());
+    }
+}
+
+/// The path dependencies a build has built, each with the artifacts a
+/// package depending on it uses: its own and, after them, those of its own
+/// path dependencies, transitively.
+#[derive(Debug, Default)]
+pub struct PathDepBuilds {
+    state: std::sync::Mutex<PathDepState>,
+}
+
+/// Where each build's artifacts are, the configuration last built into each
+/// build directory, and the packages being built.
+#[derive(Debug, Default)]
+struct PathDepState {
+    built: HashMap<String, BuiltPathDep>,
+    /// Build directory → the key of the configuration last built into it.
+    last: HashMap<PathBuf, String>,
+    /// The package directories being built, outermost first.
+    active: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+struct BuiltPathDep {
+    artifacts: DepArtifacts,
+    /// The build directory and key of every build the artifacts come from.
+    outputs: Vec<(PathBuf, String)>,
+}
+
+impl PathDepBuilds {
+    /// The artifacts of the build with this key, and the builds they come
+    /// from, if it was built and no build of another configuration has
+    /// since written over any of them (two packages may need one library
+    /// with and without `-fPIC`, in the same build directory).
+    pub fn get(&self, key: &str) -> Option<(DepArtifacts, Vec<(PathBuf, String)>)> {
+        let state = self.lock();
+        let built = state.built.get(key)?;
+        built
+            .outputs
+            .iter()
+            .all(|(dir, key)| state.last.get(dir) == Some(key))
+            .then(|| (built.artifacts.clone(), built.outputs.clone()))
+    }
+
+    /// Record that the configuration `key` was built into `build_dir`.
+    pub fn built_into(&self, build_dir: &Path, key: &str) {
+        self.lock()
+            .last
+            .insert(build_dir.to_path_buf(), key.to_string());
+    }
+
+    /// Record a build's artifacts under its key, with the builds they come
+    /// from.
+    pub fn insert(&self, key: String, artifacts: DepArtifacts, outputs: Vec<(PathBuf, String)>) {
+        self.lock()
+            .built
+            .insert(key, BuiltPathDep { artifacts, outputs });
+    }
+
+    /// Start building the package in `dir`: false when it is being built
+    /// already, as a path dependency of itself (a cycle).
+    pub fn enter(&self, dir: &Path) -> bool {
+        let mut state = self.lock();
+        if state.active.iter().any(|d| d == dir) {
+            return false;
+        }
+        state.active.push(dir.to_path_buf());
+        true
+    }
+
+    /// Finish building the package in `dir`.
+    pub fn leave(&self, dir: &Path) {
+        let mut state = self.lock();
+        if let Some(i) = state.active.iter().rposition(|d| d == dir) {
+            state.active.remove(i);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PathDepState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+/// The directory of a path dependency declared as `path` by the package in
+/// `declarer_dir`, in one spelling however it is reached (`app/../leaf`
+/// and `app/../mid/../leaf` are the same package): symbolic links and `..`
+/// resolved, without the verbatim prefix Windows adds. As joined when it
+/// does not exist.
+pub fn path_dep_dir(declarer_dir: &Path, path: &Path) -> PathBuf {
+    let dir = declarer_dir.join(path);
+    match dir.canonicalize() {
+        Ok(real) => super::host::plain(&real),
+        Err(_) => dir,
     }
 }
 
@@ -1558,11 +1669,13 @@ pub fn detect_include_dirs(dep_dir: &Path, build: &Build) -> Vec<PathBuf> {
 /// Collect already-built artifacts (PCMs, objects, include dirs) from path dependencies.
 ///
 /// Walks the build's dependencies with `path = "..."` (`[dependencies]` and
-/// the `[target.*.dependencies]` blocks that match `root`'s context), loads their
-/// config, and collects BMIs, static archives, and include dirs.
+/// the `[target.*.dependencies]` blocks that match `root`'s context), and
+/// theirs, transitively, loads their config, and collects BMIs, static
+/// archives, and include dirs: a package's before its own dependencies',
+/// each package once.
 /// Dependencies are built with the root's compiler, so `bmi_ext` is the root
 /// backend's extension. Each dependency's `[target.*.build]` blocks are
-/// evaluated as the build evaluates them: in `root`'s context with the
+/// evaluated as the build evaluates them: in its consumer's context with the
 /// dependency's own features from the build's [`FeaturePlan`].
 ///
 /// A dependency without a `cmod.toml` is skipped; one whose `cmod.toml` does
@@ -1573,14 +1686,28 @@ pub fn collect_path_dep_artifacts(
     bmi_ext: &str,
 ) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
+    let mut seen = BTreeSet::new();
+    collect_path_deps_of(config, &root.cfg, root, bmi_ext, &mut seen, &mut result)?;
+    Ok(result)
+}
 
-    for (dep_name, dep) in &config.manifest.dependencies_for(&root.cfg) {
+/// [`collect_path_dep_artifacts`] for the path dependencies of the package
+/// `config`, evaluated in `cfg`, skipping the directories in `seen`.
+fn collect_path_deps_of(
+    config: &Config,
+    cfg: &CfgContext,
+    root: &PackageCfg,
+    bmi_ext: &str,
+    seen: &mut BTreeSet<PathBuf>,
+    result: &mut DepArtifacts,
+) -> Result<(), CmodError> {
+    for (dep_name, dep) in &config.manifest.dependencies_for(cfg) {
         let dep_path = match dep.path() {
-            Some(p) => config.root.join(p),
+            Some(p) => path_dep_dir(&config.root, p),
             None => continue,
         };
 
-        if !dep_path.join("cmod.toml").exists() {
+        if !dep_path.join("cmod.toml").exists() || !seen.insert(dep_path.clone()) {
             continue;
         }
 
@@ -1592,7 +1719,7 @@ pub fn collect_path_dep_artifacts(
         dep_config.host_cxx = config.host_cxx.clone();
         dep_config.host_scan_deps = config.host_scan_deps.clone();
         let dep_cfg = dependency_cfg_context(
-            &root.cfg,
+            cfg,
             &root.features,
             &config.manifest,
             dep_name,
@@ -1602,9 +1729,10 @@ pub fn collect_path_dep_artifacts(
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
         // Include directories, generated headers' first
-        result
-            .include_dirs
-            .extend(exported_include_dirs(&dep_config, &dep_build));
+        result.merge(&DepArtifacts {
+            include_dirs: exported_include_dirs(&dep_config, &dep_build),
+            ..Default::default()
+        });
         if !dep_config.manifest.generate.is_empty() {
             result.generators.push(DepGenerator {
                 root: dep_path.clone(),
@@ -1626,10 +1754,16 @@ pub fn collect_path_dep_artifacts(
         ));
 
         // Prefer .a archives over individual .o files
-        result.objs.extend(linkable_artifacts(&dep_build_dir));
+        result.merge(&DepArtifacts {
+            objs: linkable_artifacts(&dep_build_dir),
+            ..Default::default()
+        });
+
+        // Its own path dependencies, after it
+        collect_path_deps_of(&dep_config, &dep_cfg, root, bmi_ext, seen, result)?;
     }
 
-    Ok(result)
+    Ok(())
 }
 
 /// Collect already-built artifacts (PCMs, objects, include dirs) for the
@@ -2081,6 +2215,7 @@ mod tests {
             build: config.default_build().unwrap(),
             packages,
             features: Default::default(),
+            path_deps: Default::default(),
             relink: None,
         }
     }
@@ -2118,7 +2253,7 @@ mod tests {
         let artifacts = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm").unwrap();
         assert_eq!(
             artifacts.pcms.get("dep.core"),
-            Some(&tmp.path().join("app/../dep/build/debug/pcm/dep_core.gcm")),
+            Some(&path_dep_dir(tmp.path(), Path::new("dep")).join("build/debug/pcm/dep_core.gcm")),
         );
     }
 

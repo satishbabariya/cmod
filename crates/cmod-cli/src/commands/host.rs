@@ -936,6 +936,7 @@ impl HostBuilds {
             packages: self.packages.clone(),
             features: ctx.features.clone(),
             host: self.clone(),
+            path_deps: Default::default(),
             relink: None,
         };
         Ok((config, pkg))
@@ -1853,7 +1854,7 @@ fn canonical(path: &Path) -> PathBuf {
 /// (`\\?\C:\x` is `C:\x`, `\\?\UNC\server\share` is
 /// `\\server\share`), for paths handed to compilers and other tools,
 /// which do not all accept verbatim paths. Unchanged elsewhere.
-fn plain(path: &Path) -> PathBuf {
+pub(crate) fn plain(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{}", rest));
