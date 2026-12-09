@@ -3580,6 +3580,214 @@ fn test_e2e_header_only_library_builds_as_the_root() {
     );
 }
 
+/// `app` (in `dir/app`) uses `mid` by path, which uses `leaf` by path;
+/// `mid.h` includes `leaf.h`. With `app_uses_leaf`, `app` lists `leaf` too,
+/// so it reaches `leaf` as `app/../leaf` and as `app/../mid/../leaf`.
+fn write_path_dep_chain(dir: &Path, app_uses_leaf: bool) -> std::path::PathBuf {
+    let app = dir.join("app");
+    let extra = if app_uses_leaf {
+        "\n[dependencies]\nmid = { path = \"../mid\" }\nleaf = { path = \"../leaf\" }\n"
+    } else {
+        "\n[dependencies]\nmid = { path = \"../mid\" }\n"
+    };
+    write_rebuild_manifest(&app, "app", extra);
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include <cstdio>\n#include \"mid.h\"\n\
+         int main() { std::printf(\"%d\\n\", mid_value()); }\n",
+    )
+    .unwrap();
+    for (name, deps, header, source) in [
+        (
+            "mid",
+            "[dependencies]\nleaf = { path = \"../leaf\" }\n\n",
+            "#include \"leaf.h\"\nint mid_value();\n",
+            "#include \"mid.h\"\nint mid_value() { return leaf_value() + 1; }\n",
+        ),
+        (
+            "leaf",
+            "",
+            "int leaf_value();\n",
+            "#include \"leaf.h\"\nint leaf_value() { return 41; }\n",
+        ),
+    ] {
+        let pkg = dir.join(name);
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(pkg.join("include")).unwrap();
+        fs::write(
+            pkg.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{deps}\
+                 [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n"
+            ),
+        )
+        .unwrap();
+        fs::write(pkg.join(format!("include/{name}.h")), header).unwrap();
+        fs::write(pkg.join(format!("src/{name}.cpp")), source).unwrap();
+    }
+    app
+}
+
+/// A path dependency's own path dependencies reach the binary: their
+/// headers through the one it includes, and their archives in its link.
+#[test]
+fn test_e2e_transitive_path_dependencies_are_linked() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let app = write_path_dep_chain(tmp.path(), false);
+    assert_eq!(build_and_run(&app, "app", &["build"]), "42");
+}
+
+/// A package reached by two paths is one package: one build compiles it
+/// once, and the next build, without the artifact cache, compiles and
+/// links nothing.
+#[test]
+fn test_e2e_path_dependency_reached_twice_builds_once() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let app = write_path_dep_chain(tmp.path(), true);
+    let output = run_cmod_with_llvm(&app, &["build", "--no-cache"]);
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(output.status.success(), "{}", text);
+    let compiles = text
+        .lines()
+        .filter(|l| l.contains("Compiled") && l.contains("leaf.cpp"))
+        .count();
+    assert_eq!(compiles, 1, "{}", text);
+    assert_eq!(build_and_run(&app, "app", &["build", "--no-cache"]), "42");
+
+    let output = run_cmod_with_llvm(&app, &["build", "--no-cache"]);
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(output.status.success(), "{}", text);
+    assert!(
+        !text.contains("Compiled") && !text.contains("Linked"),
+        "a second build did work: {}",
+        text
+    );
+}
+
+/// Write a library `name` in `dir/name`, of `kind`, with `deps` (a
+/// `[dependencies]` table's lines) and, unless `source` is empty, one
+/// source file.
+fn write_lib(dir: &Path, name: &str, kind: &str, deps: &str, header: &str, source: &str) {
+    let pkg = dir.join(name);
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::create_dir_all(pkg.join("include")).unwrap();
+    fs::write(
+        pkg.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\n{deps}\n\
+             [build]\ntype = \"{kind}\"\ninclude_dirs = [\"include\"]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(pkg.join(format!("include/{name}.h")), header).unwrap();
+    if !source.is_empty() {
+        fs::write(pkg.join(format!("src/{name}.cpp")), source).unwrap();
+    }
+}
+
+/// Two header-only libraries that are path dependencies of each other
+/// build: each is skipped where it recurs.
+#[test]
+fn test_e2e_header_only_path_dependency_cycle_builds() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    write_lib(
+        tmp.path(),
+        "a",
+        "static-lib",
+        "b = { path = \"../b\" }",
+        "#pragma once\n#include \"b.h\"\ninline int a_value() { return b_value() + 1; }\n",
+        "",
+    );
+    write_lib(
+        tmp.path(),
+        "b",
+        "static-lib",
+        "a = { path = \"../a\" }",
+        "#pragma once\ninline int b_value() { return 6; }\n",
+        "",
+    );
+    let app = tmp.path().join("app");
+    write_rebuild_manifest(&app, "app", "\n[dependencies]\na = { path = \"../a\" }\n");
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include <cstdio>\n#include \"a.h\"\nint main() { std::printf(\"%d\\n\", a_value()); }\n",
+    )
+    .unwrap();
+    assert_eq!(build_and_run(&app, "app", &["build"]), "7");
+}
+
+/// A library two shared libraries need with `-fPIC` and a static one
+/// without, all in one build directory: the second shared library gets it
+/// compiled with `-fPIC` again, not the static library's objects.
+#[test]
+fn test_e2e_path_dependency_rebuilt_after_another_configuration() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let leaf = "leaf = { path = \"../leaf\" }";
+    write_lib(
+        tmp.path(),
+        "leaf",
+        "static-lib",
+        "",
+        "int leaf_value();\n",
+        "#include \"leaf.h\"\nint leaf_value() { return 1; }\n",
+    );
+    for (name, kind) in [
+        ("a", "shared-lib"),
+        ("b", "static-lib"),
+        ("c", "shared-lib"),
+    ] {
+        write_lib(
+            tmp.path(),
+            name,
+            kind,
+            leaf,
+            &format!("int {name}_value();\n"),
+            &format!(
+                "#include \"{name}.h\"\n#include \"leaf.h\"\n\
+                 int {name}_value() {{ return leaf_value(); }}\n"
+            ),
+        );
+    }
+    let app = tmp.path().join("app");
+    write_rebuild_manifest(
+        &app,
+        "app",
+        "\n[dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\" }\n\
+         c = { path = \"../c\" }\n",
+    );
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include <cstdio>\n#include \"a.h\"\n#include \"b.h\"\n#include \"c.h\"\n\
+         int main() { std::printf(\"%d\\n\", a_value() + b_value() + c_value()); }\n",
+    )
+    .unwrap();
+    let output = run_cmod_with_llvm(&app, &["build", "--no-cache"]);
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(output.status.success(), "{}", text);
+    let compiles = text
+        .lines()
+        .filter(|l| l.contains("Compiled") && l.contains("leaf.cpp"))
+        .count();
+    assert_eq!(compiles, 3, "{}", text);
+}
+
 /// Two copies of one project, built one after the other with one artifact
 /// cache: the second's path dependency must not get the first's BMI, which
 /// sends an importer to the first copy's source, deleted by then.
@@ -5967,7 +6175,12 @@ fn test_e2e_msvc_binary_links_static_lib_dependency() {
             .map(|c| slashed(c))
             .collect()
     };
-    let archive = format!("{}/build/debug/libdep.a", dep.display()).replace('\\', "/");
+    // The dependency's directory as cmod finds it: links resolved (macOS's
+    // temporary directory is under one), without Windows' verbatim prefix.
+    let dep_dir = dep.canonicalize().unwrap();
+    let dep_dir = dep_dir.to_string_lossy();
+    let dep_dir = dep_dir.trim_start_matches(r"\\?\");
+    let archive = format!("{}/build/debug/libdep.a", dep_dir).replace('\\', "/");
     let libs = with_tool("lib.exe");
     assert_eq!(libs.len(), 1, "{ran:?}");
     assert!(libs[0].contains(&format!("/OUT:{archive}")), "{libs:?}");
