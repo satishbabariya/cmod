@@ -56,7 +56,7 @@ config-file search or automatic Homebrew probing:
 | C++ compiler | `CXX` | first `clang++` on `PATH` | literal `clang++` (OS lookup at spawn) |
 | Dependency scanner | `SCAN_DEPS` | the compiler's own: next to it, named like it (`clang++-20` → `clang-scan-deps-20`), or next to the binary it links to (Debian's `/usr/bin/clang++` → `/usr/lib/llvm-18/bin/`); then the first `clang-scan-deps` on `PATH` | literal `clang-scan-deps` |
 
-The host tools of [code generator steps](building.md#code-generators) are built with `HOST_CXX` when it is set, and the scanner beside it; otherwise with the compiler above (for Clang with `--target=<host triple>`). `HOST_TARGET` sets the host triple. See [Cross builds with code generators](building.md#cross-builds-with-code-generators).
+The host tools of [code generator steps](building.md#code-generators) are built with `HOST_CXX` when it is set, and the scanner beside it; otherwise with the compiler above (for Clang with `--target=<host triple>`). `HOST_SCAN_DEPS`, when set, is the scanner of those host builds instead, with or without `HOST_CXX` (`SCAN_DEPS` goes with `CXX` only); GCC and MSVC ignore it. `HOST_TARGET` sets the host triple. See [Cross builds with code generators](building.md#cross-builds-with-code-generators).
 
 The scanner is looked up beside the compiler so that it is the same LLVM: with only `clang-scan-deps-18` on `PATH` (Debian and Ubuntu packages), `CXX=clang++-20` scans with `clang-scan-deps-20`, and a plain `clang++` with LLVM 18's own scanner.
 

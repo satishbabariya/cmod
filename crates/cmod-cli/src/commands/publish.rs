@@ -446,6 +446,7 @@ mod tests {
             host: None,
             host_dir: None,
             host_cxx: None,
+            host_scan_deps: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);
@@ -476,6 +477,7 @@ mod tests {
             host: None,
             host_dir: None,
             host_cxx: None,
+            host_scan_deps: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);
@@ -516,6 +518,7 @@ mod tests {
             host: None,
             host_dir: None,
             host_cxx: None,
+            host_scan_deps: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);

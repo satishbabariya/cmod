@@ -763,12 +763,13 @@ sandbox: see [Security](security.md#build-time-code).
 **Cross builds.** A build for another platform (`--target` or
 `[toolchain] target`) builds its tools for the host and runs them there;
 `CMOD_TARGET` is the target and `CMOD_HOST` the host in a step's
-environment. Two environment variables choose the host side:
+environment. These environment variables choose the host side:
 
 | Variable | Meaning |
 |---|---|
 | `HOST_CXX` | The compiler that builds tools, of your compiler family, instead of the target build's (`CXX`, or `clang++`, `g++`, `cl` on `PATH`). The host triple is then asked of it. |
 | `HOST_TARGET` | The host triple, instead of what the host compiler reports (Clang's `-print-target-triple`, GCC's `-dumpmachine`, the `Host<arch>` directory of `cl.exe`). It names the `build/host/<triple>-<compiler>/` directory too. |
+| `HOST_SCAN_DEPS` | Clang only: the `clang-scan-deps` host builds scan with. Unset, a host build uses the scanner beside `HOST_CXX`, or without `HOST_CXX` the target build's (`SCAN_DEPS`, or the one beside `CXX`). `SCAN_DEPS` never reaches a host build that has `HOST_CXX`, and `HOST_SCAN_DEPS` never reaches the target build. GCC and MSVC ignore it. |
 
 - **Clang** needs neither: the target build's `clang++` builds the tools
   with `--target=<host triple>`, and none of the target's `--target`,

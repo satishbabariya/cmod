@@ -986,6 +986,7 @@ fn build_path_dependencies(
         // (and, fetched, consented to) before the build.
         dep_config.host = config.host.clone();
         dep_config.host_cxx = config.host_cxx.clone();
+        dep_config.host_scan_deps = config.host_scan_deps.clone();
         if config.host.is_some() {
             consumer.host.check_may_run(dep_name, &dep_path, true)?;
             dep_config.host_dir = consumer.host.fetched_host_dir(&dep_path)?;
@@ -1183,6 +1184,7 @@ fn build_vendored_dependencies(
             consumer.host.check_may_run(&pkg.name, &dep_dir, true)?;
             dep_config.host = config.host.clone();
             dep_config.host_cxx = config.host_cxx.clone();
+            dep_config.host_scan_deps = config.host_scan_deps.clone();
             dep_config.host_dir = consumer.host.fetched_host_dir(&dep_dir)?;
         }
         use_root_compiler(&mut dep_config, config, &pkg.name, shell);
@@ -2326,6 +2328,8 @@ pub(crate) fn setup_compiler(
         profile: config.profile,
         // A host build's driver (`HOST_CXX`, ADR 0006); `None` otherwise.
         compiler_path: config.host_cxx.clone(),
+        // And its scanner (`HOST_SCAN_DEPS`); `None` otherwise.
+        scan_deps_path: config.host_scan_deps.clone(),
         ..Default::default()
     };
 

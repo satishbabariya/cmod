@@ -396,6 +396,10 @@ pub struct BackendConfig {
     /// of [`CompilerBackend::fingerprint`]; the incremental record hashes
     /// the driver's path and version, and cache keys its version.
     pub compiler_path: Option<PathBuf>,
+    /// Clang's dependency scanner, instead of `SCAN_DEPS` (or the one
+    /// beside the driver): `HOST_SCAN_DEPS` for a host build (ADR 0006
+    /// section 5). Other families have no separate scanner and ignore it.
+    pub scan_deps_path: Option<PathBuf>,
 }
 
 /// Construct a compiler backend for the requested compiler family.
@@ -468,6 +472,9 @@ impl ClangBackend {
             // scanner.
             backend.clang_path = driver.clone();
             backend.scan_deps_path = scanner_for(driver);
+        }
+        if let Some(scanner) = &config.scan_deps_path {
+            backend.scan_deps_path = scanner.clone();
         }
         backend.stdlib = config.stdlib.clone();
         backend.sysroot = config.sysroot.clone();
@@ -1930,6 +1937,58 @@ mod tests {
         }
     }
 
+    /// `scan_deps_path` (`HOST_SCAN_DEPS` for a host build, ADR 0006) is
+    /// the scanner, with or without another driver; without it a driver
+    /// gets the scanner beside it, as before. Not part of the fingerprint.
+    #[test]
+    fn test_scan_deps_path_is_the_scanner() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("host/bin");
+        touch(&bin.join("clang++"));
+        touch(&bin.join("clang-scan-deps"));
+        let scanner = tmp.path().join("elsewhere/clang-scan-deps-19");
+        let plain = BackendConfig {
+            cxx_standard: "20".into(),
+            ..Default::default()
+        };
+        let with_driver = BackendConfig {
+            compiler_path: Some(bin.join("clang++")),
+            scan_deps_path: Some(scanner.clone()),
+            ..plain.clone()
+        };
+        let clang = ClangBackend::from_config(&with_driver);
+        assert_eq!(clang.clang_path, bin.join("clang++"));
+        assert_eq!(clang.scan_deps_path, scanner);
+        assert_eq!(
+            CompilerBackend::fingerprint(&clang),
+            CompilerBackend::fingerprint(&ClangBackend::from_config(&plain))
+        );
+
+        let without_driver = BackendConfig {
+            scan_deps_path: Some(scanner.clone()),
+            ..plain.clone()
+        };
+        let clang = ClangBackend::from_config(&without_driver);
+        assert_eq!(
+            clang.clang_path,
+            ClangBackend::from_config(&plain).clang_path
+        );
+        assert_eq!(clang.scan_deps_path, scanner);
+
+        let driver_only = BackendConfig {
+            compiler_path: Some(bin.join("clang++")),
+            ..plain.clone()
+        };
+        assert_eq!(
+            ClangBackend::from_config(&driver_only).scan_deps_path,
+            bin.join("clang-scan-deps")
+        );
+        assert_eq!(
+            ClangBackend::from_config(&plain).scan_deps_path,
+            ClangBackend::new("20", Profile::Debug).scan_deps_path
+        );
+    }
+
     /// Debian's `/usr/bin/clang++` links into `/usr/lib/llvm-N/bin`, where
     /// the scanner is.
     #[cfg(unix)]
@@ -2769,6 +2828,7 @@ mod tests {
             lto_mode: LtoMode::Thin,
             optimization: None,
             compiler_path: None,
+            scan_deps_path: None,
         };
         let backend = make_backend(cmod_core::types::Compiler::Clang, &cfg).unwrap();
         let flags = backend.common_flags();
