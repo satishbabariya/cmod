@@ -1349,6 +1349,7 @@ fn test_workspace(
             packages: root.packages.clone(),
             features: root.features.clone(),
             host: root.host.clone(),
+            path_deps: root.path_deps.clone(),
             relink: None,
         };
 

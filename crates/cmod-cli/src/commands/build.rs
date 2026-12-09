@@ -937,8 +937,14 @@ pub(crate) fn build_module(
 /// For each dependency with `path = "..."` the build uses (`[dependencies]`
 /// and the `[target.*.dependencies]` blocks that match its target), load
 /// its config, build it, and return the aggregated artifacts for the parent
-/// project. Each is evaluated in `consumer`'s context with its own features
-/// (see [`dependency_package`]).
+/// project: the dependency's own and, after them, those of its own path
+/// dependencies, transitively, each once. Each is evaluated in `consumer`'s
+/// context with its own features (see [`dependency_package`]).
+///
+/// A dependency is found in one spelling however it is reached
+/// ([`super::common::path_dep_dir`]), and built at most once per build in a
+/// configuration (`consumer.path_deps`): a package reached through several
+/// dependencies compiles once, into one build state.
 #[allow(clippy::too_many_arguments)]
 fn build_path_dependencies(
     config: &Config,
@@ -957,18 +963,13 @@ fn build_path_dependencies(
     let deps = config.manifest.dependencies_for(&consumer.cfg);
     for (dep_name, dep) in &deps {
         let dep_path = match dep.path() {
-            Some(p) => config.root.join(p),
+            Some(p) => super::common::path_dep_dir(&config.root, p),
             None => continue,
         };
 
         if !dep_path.join("cmod.toml").exists() {
             continue;
         }
-
-        shell.verbose(
-            "Building",
-            format!("path dependency: {} ({})", dep_name, dep_path.display()),
-        );
 
         // Load the dependency's config and propagate the active profile so
         // release builds of the parent produce release path-dep artifacts.
@@ -994,10 +995,33 @@ fn build_path_dependencies(
         use_root_compiler(&mut dep_config, config, dep_name, shell);
         let dep_pkg = dependency_package(&dep_config, config, consumer, dep_name, shell)?;
 
+        // Built already in this configuration: through another dependency,
+        // or by an earlier package of the build.
+        let key = format!(
+            "{:?}",
+            (
+                &dep_path,
+                &dep_config.host_dir,
+                &dep_config.target,
+                dep_config.profile,
+                &dep_pkg.cfg,
+                &dep_pkg.build,
+            )
+        );
+        if let Some(built) = consumer.path_deps.get(&key) {
+            artifacts.merge(&built);
+            continue;
+        }
+
+        shell.verbose(
+            "Building",
+            format!("path dependency: {} ({})", dep_name, dep_path.display()),
+        );
+        let mut own = super::common::DepArtifacts::default();
+
         // Collect include directories from the dependency, generated
         // headers' first
-        artifacts
-            .include_dirs
+        own.include_dirs
             .extend(super::common::exported_include_dirs(
                 &dep_config,
                 &dep_pkg.build,
@@ -1076,7 +1100,7 @@ fn build_path_dependencies(
         let (backend_cfg, compiler_kind, _) = setup_compiler(&dep_config, &dep_pkg.build, &[]);
         let bmi_ext =
             cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?.bmi_extension();
-        artifacts.pcms.extend(super::common::collect_module_bmis(
+        own.pcms.extend(super::common::collect_module_bmis(
             &dep_build_dir.join("pcm"),
             &dep_sources,
             bmi_ext,
@@ -1084,9 +1108,26 @@ fn build_path_dependencies(
 
         // Prefer .a archives over individual .o files, to avoid duplicate
         // symbols from stale path-encoded objects.
-        artifacts
-            .objs
+        own.objs
             .extend(super::common::linkable_artifacts(&dep_build_dir));
+
+        // What the dependency's own path dependencies give a package that
+        // uses it: their headers, modules and archives. Building it built
+        // them, so this finds each built; a package without sources has
+        // them built here.
+        let nested = build_path_dependencies(
+            &dep_config,
+            &dep_pkg,
+            shell,
+            jobs,
+            force,
+            remote_url,
+            no_cache,
+            dry_run,
+        )?;
+        own.merge(&nested);
+        consumer.path_deps.insert(key, own.clone());
+        artifacts.merge(&own);
     }
 
     if !artifacts.pcms.is_empty() || !artifacts.objs.is_empty() {
@@ -2272,6 +2313,7 @@ fn dependency_package(
         packages: consumer.packages.clone(),
         features: consumer.features.clone(),
         host: consumer.host.clone(),
+        path_deps: consumer.path_deps.clone(),
         relink: None,
     })
 }
