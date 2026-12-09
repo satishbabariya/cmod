@@ -4,7 +4,7 @@
 
 **cmod** is a Cargo-inspired, Git-native package and build tool for modern C++20+ modules. It provides dependency resolution, build orchestration, workspace management, and caching — all without a central package registry.
 
-**Status:** Rust implementation (Phase 0-5 complete), latest release v0.1.0-alpha.9. Since then main has gained ADR 0003 (conditional build settings, generated headers), ADR 0005 (assembly sources) and ADR 0006 (code generators run during the build, with `[security] build_tools` consent). The Cargo workspace has 8 crates and about 1,360 passing tests. The 21 RFCs, the ADRs under `docs/adr/` and the design documents under `docs/` remain the canonical specification.
+**Status:** Rust implementation (Phase 0-5 complete), latest release v0.1.0-alpha.10, which added ADR 0003 (conditional build settings, generated headers), ADR 0005 (assembly sources) and ADR 0006 (code generators run during the build, with `[security] build_tools` consent). Before a release is tagged, `scripts/release-smoke.sh` must pass on the release binary. The Cargo workspace has 8 crates and about 1,360 passing tests. The 21 RFCs, the ADRs under `docs/adr/` and the design documents under `docs/` remain the canonical specification.
 
 **Implementation language:** Rust (with LLVM/Clang C++ APIs for build hooks).
 
