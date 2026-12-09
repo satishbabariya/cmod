@@ -164,6 +164,13 @@ jobs:
             pipx install cmake && echo "$HOME/.local/bin" >> "$GITHUB_PATH" && export PATH="$HOME/.local/bin:$PATH"
           fi
           ./scripts/generator-cmake-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" clang++
+      # The release gate: the binary used as a new user would, from empty
+      # directories with a fresh HOME (init, a git dependency, a workspace,
+      # tests, a generator with and without consent, the CMake export).
+      - name: Release smoke (as a new user)
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          ./scripts/release-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" "$version"
 
   msrv:
     name: MSRV (1.80)
