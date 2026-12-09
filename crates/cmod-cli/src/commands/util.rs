@@ -29,5 +29,6 @@ pub fn create_member_config(
         host: None,
         host_dir: None,
         host_cxx: None,
+        host_scan_deps: None,
     })
 }

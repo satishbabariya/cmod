@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use cmod_core::error::CmodError;
 
+use crate::git;
+
 /// A module registry entry describing a published module.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryEntry {
@@ -184,11 +186,18 @@ impl RegistryIndex {
 }
 
 /// Registry client for fetching and updating the registry index.
+///
+/// The registry URL (`[publish] registry`) is checked as a dependency's URL
+/// is before it is fetched ([`RegistryClient::check_url`]), before anything
+/// is cloned, fetched or pushed.
 pub struct RegistryClient {
     /// URL of the registry Git repository.
     registry_url: String,
     /// Local cache path for the registry.
     cache_dir: PathBuf,
+    /// Whether a local URL is allowed, as `CMOD_ALLOW_LOCAL_GIT_URLS`
+    /// allows one for a dependency.
+    allow_local: bool,
 }
 
 impl RegistryClient {
@@ -197,7 +206,38 @@ impl RegistryClient {
         RegistryClient {
             registry_url: registry_url.to_string(),
             cache_dir,
+            allow_local: git::local_git_urls_allowed(),
         }
+    }
+
+    /// Allow a local registry URL (`file://`, a path) or not, instead of
+    /// what `CMOD_ALLOW_LOCAL_GIT_URLS` says.
+    pub fn allow_local_urls(mut self, allow: bool) -> Self {
+        self.allow_local = allow;
+        self
+    }
+
+    /// Check the registry URL as a dependency's URL is checked before it
+    /// is fetched: an ambiguous URL, plain HTTP, `git://` and a local path
+    /// (unless allowed) are refused, with an error naming the setting.
+    pub fn check_url(&self) -> Result<(), CmodError> {
+        git::validate_git_url_with(&self.registry_url, self.allow_local)
+            .map_err(|e| refused("the registry URL ([publish] registry)", e))
+    }
+
+    /// Check the URL of the registry clone's `origin`, which a fetch or a
+    /// push uses, as [`RegistryClient::check_url`] checks the setting.
+    fn check_origin(&self, remote: &git2::Remote<'_>, repo_path: &Path) -> Result<(), CmodError> {
+        let url = remote.url().unwrap_or_default();
+        git::validate_git_url_with(url, self.allow_local).map_err(|e| {
+            refused(
+                &format!(
+                    "the `origin` of the registry clone in {} (from [publish] registry)",
+                    repo_path.display()
+                ),
+                e,
+            )
+        })
     }
 
     /// Get the default registry URL.
@@ -207,6 +247,7 @@ impl RegistryClient {
 
     /// Fetch or update the local registry cache.
     pub fn update(&self) -> Result<RegistryIndex, CmodError> {
+        self.check_url()?;
         let index_dir = self.cache_dir.join("registry");
         std::fs::create_dir_all(&index_dir)?;
 
@@ -245,6 +286,7 @@ impl RegistryClient {
     ///
     /// Creates or updates the registry entry with the module's metadata and version.
     pub fn publish_module(&self, params: &PublishModuleParams) -> Result<(), CmodError> {
+        self.check_url()?;
         let mut index = match self.cached_index()? {
             Some(idx) => idx,
             None => {
@@ -340,6 +382,7 @@ impl RegistryClient {
             .map_err(|e| CmodError::GitError {
                 reason: format!("registry remote: {}", e),
             })?;
+        self.check_origin(&remote, &repo_path)?;
         let config = repo.config().map_err(|e| CmodError::GitError {
             reason: format!("git config: {}", e),
         })?;
@@ -382,6 +425,7 @@ impl RegistryClient {
             .map_err(|e| CmodError::GitError {
                 reason: format!("registry has no origin remote: {}", e),
             })?;
+        self.check_origin(&remote, repo_path)?;
 
         // Determine the default branch dynamically instead of assuming "main".
         let default_branch = repo
@@ -405,6 +449,17 @@ impl RegistryClient {
             })?;
 
         Ok(())
+    }
+}
+
+/// `err`, the refusal of `what`'s URL, as a security violation naming it.
+fn refused(what: &str, err: CmodError) -> CmodError {
+    let why = match err {
+        CmodError::SecurityViolation { reason } => reason,
+        other => other.to_string(),
+    };
+    CmodError::SecurityViolation {
+        reason: format!("{} is refused: {}", what, why),
     }
 }
 
@@ -902,9 +957,9 @@ mod tests {
     }
 
     /// Seed a local bare registry remote containing `index` and return its
-    /// path. Publish tests must go through real git — a cache-only fixture
-    /// is how the missing-push bug stayed hidden (#78).
-    fn local_registry(tmp: &std::path::Path, index: &RegistryIndex) -> PathBuf {
+    /// `file://` URL. Publish tests must go through real git — a cache-only
+    /// fixture is how the missing-push bug stayed hidden (#78).
+    fn local_registry(tmp: &std::path::Path, index: &RegistryIndex) -> String {
         let seed = tmp.join("seed");
         std::fs::create_dir_all(&seed).unwrap();
         index.save(&seed.join("index.json")).unwrap();
@@ -921,7 +976,13 @@ mod tests {
             .bare(true)
             .clone(seed.to_str().unwrap(), &bare)
             .unwrap();
-        bare
+        let path = bare.to_string_lossy().replace('\\', "/");
+        if path.starts_with('/') {
+            format!("file://{}", path)
+        } else {
+            // A Windows path, `C:/...`.
+            format!("file:///{}", path)
+        }
     }
 
     #[test]
@@ -932,7 +993,8 @@ mod tests {
         let bare = local_registry(tmp.path(), &RegistryIndex::new("t", "t"));
 
         // Publisher client publishes.
-        let publisher = RegistryClient::new(bare.to_str().unwrap(), tmp.path().join("cache-a"));
+        let publisher =
+            RegistryClient::new(&bare, tmp.path().join("cache-a")).allow_local_urls(true);
         publisher
             .publish_module(&PublishModuleParams {
                 name: "com.github.example.demo".to_string(),
@@ -946,7 +1008,8 @@ mod tests {
             .unwrap();
 
         // A fresh consumer (separate cache) must see the publication.
-        let consumer = RegistryClient::new(bare.to_str().unwrap(), tmp.path().join("cache-b"));
+        let consumer =
+            RegistryClient::new(&bare, tmp.path().join("cache-b")).allow_local_urls(true);
         let index = consumer.update().unwrap();
         assert!(
             index.modules.contains_key("com.github.example.demo"),
@@ -958,7 +1021,7 @@ mod tests {
     fn test_publish_module_creates_entry() {
         let tmp = tempfile::tempdir().unwrap();
         let bare = local_registry(tmp.path(), &RegistryIndex::new("test", "Test registry"));
-        let client = RegistryClient::new(bare.to_str().unwrap(), tmp.path().join("cache"));
+        let client = RegistryClient::new(&bare, tmp.path().join("cache")).allow_local_urls(true);
 
         let params = PublishModuleParams {
             name: "github.user.mylib".into(),
@@ -1005,7 +1068,7 @@ mod tests {
             deprecated: None,
         });
         let bare = local_registry(tmp.path(), &index);
-        let client = RegistryClient::new(bare.to_str().unwrap(), tmp.path().join("cache"));
+        let client = RegistryClient::new(&bare, tmp.path().join("cache")).allow_local_urls(true);
 
         let params = PublishModuleParams {
             name: "github.user.mylib".into(),
@@ -1023,6 +1086,82 @@ mod tests {
         assert_eq!(entry.versions.len(), 2);
         assert_eq!(entry.versions[1].version, "1.0.0");
         assert_eq!(entry.description.as_deref(), Some("Updated desc"));
+    }
+
+    /// The reason of a `SecurityViolation`, or a panic.
+    fn refusal(result: Result<impl std::fmt::Debug, CmodError>) -> String {
+        match result {
+            Err(CmodError::SecurityViolation { reason }) => reason,
+            other => panic!("expected a security violation, got {other:?}"),
+        }
+    }
+
+    /// #194: the registry URL gets the check a dependency URL gets before
+    /// it is fetched: an ambiguous URL, plain HTTP, `git://` and (unless
+    /// local URLs are allowed) a local path are refused, naming the
+    /// setting, before anything is cloned or written.
+    #[test]
+    fn test_registry_url_is_checked_before_any_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = local_registry(tmp.path(), &RegistryIndex::new("t", "t"));
+        let params = PublishModuleParams {
+            name: "com.github.example.demo".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "v1.0.0".to_string(),
+            commit: "0".repeat(40),
+            description: Some("probe".to_string()),
+            license: Some("MIT".to_string()),
+            repository: "https://github.com/example/demo".to_string(),
+        };
+        let cache = tmp.path().join("cache");
+        for (url, why) in [
+            ("https://a@evil.example@github.com/x/index", "ambiguous"),
+            ("https://github.com/x/../index", "ambiguous"),
+            ("http://github.com/x/index", "unencrypted HTTP"),
+            ("git://github.com/x/index", "git://"),
+            (bare.as_str(), "local file paths"),
+        ] {
+            let client = RegistryClient::new(url, cache.clone()).allow_local_urls(false);
+            for reason in [
+                refusal(client.update()),
+                refusal(client.publish_module(&params)),
+            ] {
+                assert!(reason.contains("[publish] registry"), "{reason}");
+                assert!(reason.contains(why), "{url}: {reason}");
+            }
+            assert!(!cache.exists(), "{url}");
+        }
+        // The default passes, and a local registry does when allowed.
+        RegistryClient::new(RegistryClient::default_url(), cache.clone())
+            .check_url()
+            .unwrap();
+        RegistryClient::new(&bare, cache.clone())
+            .allow_local_urls(true)
+            .update()
+            .unwrap();
+    }
+
+    /// #194: a registry cache is fetched from its clone's `origin`, which
+    /// is checked as the setting is.
+    #[test]
+    fn test_registry_clone_origin_is_checked_before_a_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = local_registry(tmp.path(), &RegistryIndex::new("t", "t"));
+        let cache = tmp.path().join("cache");
+        RegistryClient::new(&bare, cache.clone())
+            .allow_local_urls(true)
+            .update()
+            .unwrap();
+        let repo = git2::Repository::open(cache.join("registry/index")).unwrap();
+        repo.remote_set_url("origin", "https://a@evil.example@github.com/x/index")
+            .unwrap();
+        let reason = refusal(
+            RegistryClient::new(&bare, cache.clone())
+                .allow_local_urls(true)
+                .update(),
+        );
+        assert!(reason.contains("origin"), "{reason}");
+        assert!(reason.contains("ambiguous"), "{reason}");
     }
 
     #[test]

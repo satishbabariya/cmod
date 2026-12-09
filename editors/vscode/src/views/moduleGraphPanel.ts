@@ -191,7 +191,11 @@ ${graphJs}
                 container.style.overflowY = 'auto';
                 container.style.height = '100vh';
 
-                var keys = Object.keys(data);
+                // Build-dependencies ("<tool> (build)", with "edge_kind")
+                // are tools the build runs, not module units.
+                var keys = Object.keys(data).filter(function(k) {
+                    return !(data[k] && data[k].edge_kind);
+                });
                 var statsEl = document.getElementById('stats');
                 var upToDate = 0;
                 keys.forEach(function(k) {

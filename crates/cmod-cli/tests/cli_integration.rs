@@ -513,6 +513,205 @@ fn test_graph_shows_imports_and_dependencies() {
     assert!(dot.contains("\"app\" -> \"shapes\";"), "{}", dot);
 }
 
+/// ADR 0006 (#194): the commands that read the dependency graph show a
+/// build edge, told apart from the others: `calc` runs `mkinc`, a path
+/// build-dependency of its own.
+#[test]
+fn test_graph_and_deps_show_build_edges() {
+    let tmp = TempDir::new().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generators");
+    for (from, to) in [
+        ("mkinc/cmod.toml", "mkinc/cmod.toml"),
+        ("mkinc/src/main.cpp", "mkinc/src/main.cpp"),
+        ("calc/cmod.toml", "calc/cmod.toml"),
+        ("calc/ops.def", "calc/ops.def"),
+        ("calc/src/main.cpp", "calc/src/main.cpp"),
+    ] {
+        let to = tmp.path().join(to);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join(from), &to).unwrap();
+    }
+    let calc = tmp.path().join("calc");
+    let run = |args: &[&str]| {
+        let output = run_cmod(&calc, args);
+        assert!(
+            output.status.success(),
+            "cmod {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    run(&["resolve"]);
+
+    assert_eq!(
+        run(&["graph"]),
+        "calc\n├── src/main.cpp\n└── mkinc (build)\n"
+    );
+    let dot = run(&["graph", "--format", "dot"]);
+    assert!(
+        dot.contains("\"calc (package)\" -> \"mkinc (build)\" [style=dashed, label=\"build\"];"),
+        "{}",
+        dot
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&["graph", "--format", "json"])).unwrap();
+    assert_eq!(json["mkinc (build)"]["edge_kind"], "build");
+    assert_eq!(json["mkinc (build)"]["from"], "calc");
+    assert_eq!(json["src/main.cpp"]["name"], "main");
+
+    assert_eq!(
+        run(&["deps"]),
+        "mkinc v0.0.0 (path:../mkinc#local) (build)\n\n1 dependencies total.\n"
+    );
+    assert_eq!(
+        run(&["deps", "--why", "mkinc"]),
+        "  mkinc is a direct dependency (build)\n"
+    );
+}
+
+/// Write `files` (path relative to `root`, contents) under `root`.
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (path, contents) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+}
+
+/// Run cmod in `dir`, assert it succeeded, and return its stdout.
+fn cmod_stdout(dir: &Path, args: &[&str]) -> String {
+    let output = run_cmod(dir, args);
+    assert!(
+        output.status.success(),
+        "cmod {:?}: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// #194: the flat `cmod deps` list and `--why` read the lock, as they did
+/// before build edges were shown. Members whose manifests disagree, so
+/// that no combined manifest can be made, cost the `(build)` marks, not
+/// the output.
+#[test]
+fn test_deps_list_and_why_survive_conflicting_members() {
+    let tmp = TempDir::new().unwrap();
+    write_files(
+        tmp.path(),
+        &[
+            (
+                "cmod.toml",
+                "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+                 [workspace]\nmembers = [\"core\", \"utils\", \"app\"]\n",
+            ),
+            (
+                "app/cmod.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\ncore = { path = \"../core\" }\n\
+                 utils = { path = \"../utils\" }\n",
+            ),
+            (
+                "core/cmod.toml",
+                "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "utils/cmod.toml",
+                "[package]\nname = \"utils\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\ncore = { path = \"../core\" }\n",
+            ),
+        ],
+    );
+    cmod_stdout(tmp.path(), &["--offline", "resolve"]);
+    write_files(
+        tmp.path(),
+        &[(
+            "utils/cmod.toml",
+            "[package]\nname = \"utils\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\ncore = { path = \"../core/\", version = \"^9\" }\n",
+        )],
+    );
+
+    assert_eq!(
+        cmod_stdout(tmp.path(), &["--offline", "deps"]),
+        "core v0.0.0 (path:core#local)\nutils v0.0.0 (path:utils#local)\n\n2 dependencies total.\n"
+    );
+    assert_eq!(
+        cmod_stdout(tmp.path(), &["--offline", "deps", "--why", "core"]),
+        "  utils (v0.0.0) depends on core\n"
+    );
+}
+
+/// #194: `--why` says a package the target needs is a direct dependency
+/// when the only package in the lock requiring it is a tool. The root is
+/// never in its own lock, so without that line `support` would read as
+/// there only for `mkinc`, which the flat list contradicts.
+#[test]
+fn test_deps_why_names_a_direct_dependency_a_tool_also_needs() {
+    let tmp = TempDir::new().unwrap();
+    let mkinc = "[package]\nname = \"mkinc\"\nversion = \"0.1.0\"\n\n\
+                 [build]\ntype = \"binary\"\n\n\
+                 [dependencies]\nsupport = { path = \"../support\" }\n";
+    let support = "[package]\nname = \"support\"\nversion = \"0.1.0\"\n";
+    write_files(
+        tmp.path(),
+        &[
+            (
+                "app/cmod.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\nsupport = { path = \"../support\" }\n\n\
+                 [build-dependencies]\nmkinc = { path = \"../mkinc\" }\n",
+            ),
+            ("mkinc/cmod.toml", mkinc),
+            ("support/cmod.toml", support),
+        ],
+    );
+    let app = tmp.path().join("app");
+    cmod_stdout(&app, &["--offline", "resolve"]);
+    let list = cmod_stdout(&app, &["--offline", "deps"]);
+    assert!(
+        list.contains("\nsupport v0.0.0 (path:../support#local)\n"),
+        "{}",
+        list
+    );
+    assert_eq!(
+        cmod_stdout(&app, &["--offline", "deps", "--why", "support"]),
+        "  mkinc (v0.0.0) depends on support (build)\n  support is a direct dependency\n"
+    );
+
+    // The same in a workspace: member `a` runs `mkinc`, member `b` links
+    // `support`.
+    let ws = tmp.path().join("ws");
+    write_files(
+        &ws,
+        &[
+            (
+                "cmod.toml",
+                "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+                 [workspace]\nmembers = [\"a\", \"b\"]\n",
+            ),
+            (
+                "a/cmod.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+                 [build-dependencies]\nmkinc = { path = \"../mkinc\" }\n",
+            ),
+            (
+                "b/cmod.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\nsupport = { path = \"../support\" }\n",
+            ),
+            ("mkinc/cmod.toml", mkinc),
+            ("support/cmod.toml", support),
+        ],
+    );
+    cmod_stdout(&ws, &["--offline", "resolve"]);
+    assert_eq!(
+        cmod_stdout(&ws, &["--offline", "deps", "--why", "support"]),
+        "  mkinc (v0.0.0) depends on support (build)\n  support is a direct dependency\n"
+    );
+}
+
 #[test]
 fn test_audit_no_deps() {
     let tmp = TempDir::new().unwrap();
@@ -3233,6 +3432,60 @@ fn test_publish_without_registry_explains_skip() {
         stderr.contains("no [publish] registry configured"),
         "must explain the skipped registry listing, got: {}",
         stderr
+    );
+}
+
+/// #194: a `[publish] registry` URL that a dependency could not use is
+/// refused before anything is cloned, with a warning naming the setting
+/// and no offer of a PR against it; the tag is still made.
+#[test]
+fn test_publish_refuses_an_ambiguous_registry_url() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "pubbad"]);
+    let manifest = fs::read_to_string(tmp.path().join("cmod.toml")).unwrap();
+    fs::write(
+        tmp.path().join("cmod.toml"),
+        format!(
+            "{}\n[publish]\nregistry = \"https://a@evil.example@github.com/x/index\"\n",
+            manifest.replace(
+                "[package]",
+                "[package]\ndescription = \"t\"\nlicense = \"MIT\"",
+            )
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git")
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+
+    let output = run_cmod(tmp.path(), &["publish"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(
+        stderr.contains("the registry URL ([publish] registry) is refused")
+            && stderr.contains("ambiguous"),
+        "{}",
+        stderr
+    );
+    assert!(stderr.contains("fix [publish] registry"), "{}", stderr);
+    assert!(!stderr.contains("no write access"), "{}", stderr);
+    let tags = git(&["tag", "--list"]);
+    assert!(
+        !String::from_utf8_lossy(&tags.stdout).trim().is_empty(),
+        "the tag is still made"
     );
 }
 

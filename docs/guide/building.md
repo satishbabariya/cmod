@@ -239,6 +239,7 @@ cmod build --target aarch64-unknown-linux-gnu   # on an x86-64 Linux host
 more is needed: the same `clang++` builds the tools with
 `--target=<host triple>`. `HOST_CXX` names another compiler for the tools
 (required for a GCC cross build, whose `CXX` builds for the target only),
+`HOST_SCAN_DEPS` the `clang-scan-deps` a Clang host build scans with,
 and `HOST_TARGET` the host triple when the compiler's own is not the one
 you want. MSVC cross builds with steps are not supported. See [Cross
 builds](configuration.md#generator-steps) under Generator steps.
