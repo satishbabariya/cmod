@@ -5,6 +5,9 @@
 #   curl -sSf https://raw.githubusercontent.com/satishbabariya/cmod/main/install.sh | sh
 #   curl -sSf https://raw.githubusercontent.com/satishbabariya/cmod/main/install.sh | sh -s -- --version v0.1.0
 #   curl -sSf https://raw.githubusercontent.com/satishbabariya/cmod/main/install.sh | sh -s -- --to /usr/local/bin
+#
+# With GITHUB_TOKEN set, the lookup of the latest version is authenticated
+# (GitHub limits unauthenticated API calls, which CI runners share).
 
 set -eu
 
@@ -90,10 +93,26 @@ get_latest_version() {
     # Code extension's vscode-v* tags) instead of the newest cmod build.
     _url="${API_BASE}/repos/${REPO}/releases"
 
+    # GitHub limits unauthenticated API calls per address, which CI runners
+    # share: with GITHUB_TOKEN set (as in a GitHub Actions job), the lookup
+    # is authenticated. The token goes to GitHub's API only.
+    _auth=""
+    if [ -n "${GITHUB_TOKEN:-}" ] && [ "$API_BASE" = "https://api.github.com" ]; then
+        _auth="Authorization: Bearer ${GITHUB_TOKEN}"
+    fi
+
     if command -v curl > /dev/null 2>&1; then
-        _tags="$(curl -sSf "$_url" 2>/dev/null | grep '"tag_name"' | sed 's/.*"tag_name": *"//;s/".*//')" || true
+        if [ -n "$_auth" ]; then
+            _tags="$(curl -sSf -H "$_auth" "$_url" 2>/dev/null | grep '"tag_name"' | sed 's/.*"tag_name": *"//;s/".*//')" || true
+        else
+            _tags="$(curl -sSf "$_url" 2>/dev/null | grep '"tag_name"' | sed 's/.*"tag_name": *"//;s/".*//')" || true
+        fi
     elif command -v wget > /dev/null 2>&1; then
-        _tags="$(wget -qO- "$_url" 2>/dev/null | grep '"tag_name"' | sed 's/.*"tag_name": *"//;s/".*//')" || true
+        if [ -n "$_auth" ]; then
+            _tags="$(wget -qO- --header="$_auth" "$_url" 2>/dev/null | grep '"tag_name"' | sed 's/.*"tag_name": *"//;s/".*//')" || true
+        else
+            _tags="$(wget -qO- "$_url" 2>/dev/null | grep '"tag_name"' | sed 's/.*"tag_name": *"//;s/".*//')" || true
+        fi
     else
         err "need 'curl' or 'wget' to download"
     fi
@@ -104,7 +123,7 @@ get_latest_version() {
     _version="$(printf '%s\n' "$_tags" | grep -E '^v[0-9]' | head -1)"
 
     if [ -z "$_version" ]; then
-        err "could not determine latest version"
+        err "could not determine latest version (GitHub's API may be rate-limiting this address: set GITHUB_TOKEN, or pass --version)"
     fi
 
     echo "$_version"
