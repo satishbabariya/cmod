@@ -172,7 +172,7 @@ impl BuildPlan {
 
                 cmod_core::types::ModuleUnitKind::ImplementationUnit => {
                     // Use source-path based ID to avoid collision with interface
-                    let sanitized_source = sanitize_name(&graph_node.source.display().to_string());
+                    let sanitized_source = source_stem(&graph_node.source);
                     let obj_path = obj_dir.join(format!("{}.o", sanitized_source));
 
                     // Implementation units depend on their module's interface PCM
@@ -210,7 +210,7 @@ impl BuildPlan {
                 }
 
                 cmod_core::types::ModuleUnitKind::LegacyUnit => {
-                    let sanitized_source = sanitize_name(&graph_node.source.display().to_string());
+                    let sanitized_source = source_stem(&graph_node.source);
                     let obj_path = obj_dir.join(format!("{}.o", sanitized_source));
 
                     // Legacy TUs may import modules — track those as dependencies
@@ -250,7 +250,7 @@ impl BuildPlan {
                     ),
                 });
             };
-            let sanitized_source = sanitize_name(&source.display().to_string());
+            let sanitized_source = source_stem(source);
             let obj_path = obj_dir.join(format!("{}.o", sanitized_source));
             nodes.push(BuildNode {
                 id: format!("asm:{}", sanitized_source),
@@ -556,6 +556,36 @@ fn shared_lib_extension(target: &str) -> &'static str {
     } else {
         "so"
     }
+}
+
+/// The longest name [`source_stem`] gives a source's outputs, before
+/// their extensions (`.o`, `.o.d`, `.o.json`).
+const MAX_SOURCE_STEM: usize = 96;
+
+/// How much of a long [`sanitize_name`] [`source_stem`] keeps, from its end.
+const SOURCE_STEM_TAIL: usize = 64;
+
+/// The name, in `obj/`, of the outputs of the unit `source`: its path
+/// through [`sanitize_name`], or, when that is longer than
+/// [`MAX_SOURCE_STEM`], its last [`SOURCE_STEM_TAIL`] characters, `-`, and
+/// 16 hex digits of the SHA-256 of the whole sanitized path. The name
+/// encodes the full path, so a source deep in the file system, such as a
+/// git dependency's under a project's `build/deps/`, would otherwise give a
+/// name longer than the 255 bytes file systems allow, and on Windows a path
+/// longer than 260 characters. Code that predicts a plan's object names or
+/// node ids must use this too.
+pub fn source_stem(source: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let full = sanitize_name(&source.display().to_string());
+    if full.len() <= MAX_SOURCE_STEM {
+        return full;
+    }
+    let hash = format!("{:x}", Sha256::digest(full.as_bytes()));
+    let mut start = full.len() - SOURCE_STEM_TAIL;
+    while !full.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{}-{}", &full[start..], &hash[..16])
 }
 
 /// Sanitize a module name or source path for use as one file name: `.`,
@@ -948,6 +978,35 @@ mod tests {
 
     /// #176: a Windows path's backslashes are separators too, so the name
     /// is one flat file name on every platform.
+    #[test]
+    fn test_source_stem_bounds_long_paths() {
+        // Short paths keep the plain sanitized name, as before.
+        assert_eq!(source_stem(Path::new("/p/src/a.cpp")), "_p_src_a_cpp");
+        let deep = "/Users/someone/Documents/work/company-projects/platform-team/\
+                    my-project/build/deps/llvm-tblgen/llvm/utils/TableGen/Common/\
+                    GlobalISel/GlobalISelMatchTableExecutorEmitter.cpp";
+        let stem = source_stem(Path::new(deep));
+        let full = sanitize_name(deep);
+        assert!(full.len() > MAX_SOURCE_STEM);
+        assert_eq!(stem.len(), SOURCE_STEM_TAIL + 1 + 16);
+        assert_eq!(
+            &stem[..SOURCE_STEM_TAIL],
+            &full[full.len() - SOURCE_STEM_TAIL..]
+        );
+        assert!(stem.contains("GlobalISelMatchTableExecutorEmitter_cpp-"));
+        // Deterministic, and distinct for paths that share their tail.
+        assert_eq!(stem, source_stem(Path::new(deep)));
+        let other = deep.replace("my-project", "my-project2");
+        let other_stem = source_stem(Path::new(&other));
+        assert_ne!(stem, other_stem);
+        assert_eq!(stem[..SOURCE_STEM_TAIL], other_stem[..SOURCE_STEM_TAIL]);
+        // A tail that would start inside a multi-byte character starts after it.
+        let wide = format!("/{}/a{}.cpp", "d".repeat(100), "é".repeat(40));
+        let wide_stem = source_stem(Path::new(&wide));
+        assert!(wide_stem.len() <= SOURCE_STEM_TAIL + 1 + 16);
+        assert!(wide_stem.starts_with('é') || wide_stem.starts_with('_'));
+    }
+
     #[test]
     fn test_sanitize_name_flattens_backslash_paths() {
         assert_eq!(sanitize_name(r"C:\b3\src\a.asm"), "C__b3_src_a_asm");
