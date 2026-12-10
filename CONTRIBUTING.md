@@ -107,7 +107,7 @@ Releases follow a branch + changelog pattern (maintainers only):
    (regenerating `Cargo.lock`), and document the release in `CHANGELOG.md`.
 2. Write user-facing notes in `RELEASE.md` (upgrade notes, behavior changes).
 3. Before tagging, use a release build of the merged commit as a user would,
-   and do not tag if either check fails:
+   and do not tag if any check fails:
    - `scripts/release-smoke.sh target/release/cmod X.Y.Z`: init, build, run,
      a git dependency, a workspace, tests, code generators with and without
      consent, and the CMake export, from empty directories with a fresh HOME.
@@ -116,9 +116,18 @@ Releases follow a branch + changelog pattern (maintainers only):
      project, with a program that must print what `ecosystem/*/expected.txt`
      says (see `ecosystem/README.md`). The `Ecosystem` workflow runs the same
      check on Linux and macOS.
+   - Windows, and the other platforms again: run the `check` workflow of
+     [cmod-ecosystem/llvm-tblgen](https://github.com/cmod-ecosystem/llvm-tblgen)
+     with `cmod_ref` set to the commit to be tagged. It builds cmod from that
+     commit on Windows (MSVC), Linux (Clang, GCC) and macOS, builds
+     llvm-tblgen with it and compares the outputs with CMake's. It then
+     builds two new projects that use llvm-tblgen as a host build
+     dependency, one by path and one by git from a user-depth directory.
 4. Tag `vX.Y.Z` on `main` — the tag triggers the `Release` workflow, which
    builds and publishes multi-platform binaries. Then install the published
-   binary with `install.sh` and run both checks again.
+   binary with `install.sh` and run the first two checks again. Run the
+   llvm-tblgen `check` workflow again with `cmod_version` set to the tag: on
+   Windows it installs cmod with the README's PowerShell steps.
 
 ## RFCs
 
