@@ -423,7 +423,9 @@ uses it must link (ADR 0007):
   binary links its package's lists and those of everything it depends on,
   transitively (path, git and workspace dependencies, and packages with
   nothing to compile), each name once, where it first appears, after every
-  object and archive. A static library links nothing and passes them on.
+  object and archive. Where archives are grouped for GNU ld, the `-l`
+  libraries join the group, so their order does not matter. A static
+  library links nothing and passes them on.
 - **Spelling.** Clang and GCC get `-l<name>` and, on Apple targets only
   (the triple's vendor is `apple`), `-framework <name>`. MSVC's link.exe
   gets `<name>.lib`, or the name as it is when it ends in `.lib`; it never
@@ -437,8 +439,10 @@ uses it must link (ADR 0007):
   compile commands and cache keys do not change. A package without either
   list keeps the link key it had.
 - **`cmod emit-cmake`** writes `target_link_libraries(<target> PUBLIC ...)`
-  (`INTERFACE` for a package with nothing to compile), with the frameworks
-  as `"$<LINK_LIBRARY:FRAMEWORK,<name>>"` inside `if(APPLE)`.
+  (`INTERFACE` for a package with nothing to compile). Each library is
+  spelled `"$<IF:$<BOOL:${MSVC}>,<name>.lib,-l<name>>"`, so that no target
+  of the same name is linked in its place. The frameworks are written as
+  `"$<LINK_LIBRARY:FRAMEWORK,<name>>"` inside `if(APPLE)`.
 
 ## Assembly Sources: `assembly`
 

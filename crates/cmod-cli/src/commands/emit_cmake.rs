@@ -788,7 +788,11 @@ impl<'a> PackageGraph<'a> {
                 "target_link_libraries({} {} {})\n",
                 p.target,
                 link,
-                p.system_libs.join(" ")
+                p.system_libs
+                    .iter()
+                    .map(|name| cmake_system_lib(name))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             ));
         }
         if !p.frameworks.is_empty() {
@@ -1104,6 +1108,20 @@ fn cmake_path(path: &Path, root: &Path) -> String {
     } else {
         cmake_quote(&text)
     }
+}
+
+/// The `target_link_libraries` item for the system library `name` (ADR
+/// 0007): spelled out as the linker gets it from `cmod build`, `<name>.lib`
+/// for MSVC and `-l<name>` otherwise, because a bare name that is also a
+/// target's (a package named `z` and `system_libs = ["z"]`) links the
+/// target instead. A name that already ends in `.lib` is as it is for MSVC.
+fn cmake_system_lib(name: &str) -> String {
+    let msvc = if name.to_ascii_lowercase().ends_with(".lib") {
+        name.to_string()
+    } else {
+        format!("{}.lib", name)
+    };
+    format!("\"$<IF:$<BOOL:${{MSVC}}>,{},-l{}>\"", msvc, name)
 }
 
 /// `path` resolved, as the export compares and writes it: without
@@ -1615,18 +1633,30 @@ mod tests {
             hdr.join("cmod.toml"),
             "[package]\nname = \"hdr\"\nversion = \"0.1.0\"\n\n\
              [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n\
-             system_libs = [\"pthread\"]\n",
+             system_libs = [\"pthread\", \"hdr\"]\n",
         )
         .unwrap();
 
         let text = export(&app).unwrap();
+        // `hdr` is also the package's own target: spelled out, the system
+        // library cannot be taken for it.
         assert!(
-            text.contains("target_link_libraries(hdr INTERFACE pthread)\n"),
+            text.contains(
+                "target_link_libraries(hdr INTERFACE \"$<IF:$<BOOL:${MSVC}>,pthread.lib,-lpthread>\" \
+                 \"$<IF:$<BOOL:${MSVC}>,hdr.lib,-lhdr>\")\n"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("target_link_libraries(app PUBLIC m dl)\n"),
+            text.contains(
+                "target_link_libraries(app PUBLIC \"$<IF:$<BOOL:${MSVC}>,m.lib,-lm>\" \
+                 \"$<IF:$<BOOL:${MSVC}>,dl.lib,-ldl>\")\n"
+            ),
             "{text}"
+        );
+        assert_eq!(
+            cmake_system_lib("Bcrypt.LIB"),
+            "\"$<IF:$<BOOL:${MSVC}>,Bcrypt.LIB,-lBcrypt.LIB>\""
         );
         assert!(
             text.contains(

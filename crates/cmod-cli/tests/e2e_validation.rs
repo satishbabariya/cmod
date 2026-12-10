@@ -6285,15 +6285,16 @@ fn llvm_clang() -> &'static Path {
     }
 }
 
-/// A static library `lib<name>.a` in `dir`, defining `int <name>_value()`
-/// returning `value`: a "system" library the linker finds through
-/// `LIBRARY_PATH`, as it would find one in /usr/lib.
-fn write_system_lib(dir: &Path, name: &str, value: i32) {
+/// A static library `lib<name>.a` in `dir` defining `int <name>_value()`
+/// as `body` (a C++ expression, after the declarations `decls`): a
+/// "system" library the linker finds through `LIBRARY_PATH`, as it would
+/// find one in /usr/lib.
+fn write_system_lib(dir: &Path, name: &str, decls: &str, body: &str) {
     fs::create_dir_all(dir).unwrap();
     let source = dir.join(format!("{name}.cpp"));
     fs::write(
         &source,
-        format!("int {name}_value() {{ return {value}; }}\n"),
+        format!("{decls}\nint {name}_value() {{ return {body}; }}\n"),
     )
     .unwrap();
     let object = dir.join(format!("{name}.o"));
@@ -6378,7 +6379,8 @@ fn run_cmod_with_library_path(
 
 /// ADR 0007: a library's `system_libs` reach the binary's link through a
 /// package with nothing to compile; an unchanged list links nothing again,
-/// and a changed one relinks.
+/// and a changed one relinks. `cmodouter` calls into `cmodinner` and is
+/// listed after it, the order GNU ld cannot resolve outside a group.
 #[test]
 fn test_e2e_system_libs_reach_the_binary_through_its_dependencies() {
     if !has_llvm_clang() {
@@ -6387,13 +6389,19 @@ fn test_e2e_system_libs_reach_the_binary_through_its_dependencies() {
     }
     let tmp = TempDir::new().unwrap();
     let syslib = tmp.path().join("syslib");
-    write_system_lib(&syslib, "cmodsys", 40);
-    write_system_lib(&syslib, "cmodextra", 2);
+    write_system_lib(&syslib, "cmodinner", "", "39");
+    write_system_lib(
+        &syslib,
+        "cmodouter",
+        "int cmodinner_value();",
+        "cmodinner_value() + 1",
+    );
+    write_system_lib(&syslib, "cmodextra", "", "2");
     let app = write_link_chain(
         tmp.path(),
-        "system_libs = [\"cmodsys\"]",
-        "cmodsys_value() + 2",
-        "int cmodsys_value();",
+        "system_libs = [\"cmodinner\", \"cmodouter\"]",
+        "cmodouter_value() + 2",
+        "int cmodouter_value();",
     );
 
     let first = run_cmod_with_library_path(&app, &["build"], &syslib);
@@ -6415,7 +6423,7 @@ fn test_e2e_system_libs_reach_the_binary_through_its_dependencies() {
         app.join("cmod.toml"),
         manifest.replace(
             "[build]\ntype = \"binary\"\n",
-            "[build]\ntype = \"binary\"\nsystem_libs = [\"cmodextra\", \"cmodsys\"]\n",
+            "[build]\ntype = \"binary\"\nsystem_libs = [\"cmodextra\", \"cmodouter\"]\n",
         ),
     )
     .unwrap();

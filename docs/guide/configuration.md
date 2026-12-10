@@ -228,11 +228,14 @@ system_libs = ["bcrypt"]            # bcrypt.lib with MSVC, -lbcrypt otherwise
   `_`, and holds only letters, digits and `_ . + -`. Anything else, such as
   `-Wl,...` or a path, stops the manifest from loading.
 - They come after every object and archive on the link line, each once.
+  With GNU ld they join the archives' `--start-group`, so the order in which
+  packages name them does not matter.
   A static library links nothing itself: it passes them on to whatever
   links it, as a package with nothing to compile does.
 - Changing either list relinks; it never recompiles.
 - `cmod emit-cmake` writes them as `target_link_libraries(... PUBLIC ...)`,
-  the frameworks inside `if(APPLE)`.
+  each library spelled out (`-l<name>`, or `<name>.lib` with MSVC), the
+  frameworks inside `if(APPLE)`.
 - Older cmod versions ignore both keys in `[build]` and reject them in a
   `[target.*.build]` block.
 

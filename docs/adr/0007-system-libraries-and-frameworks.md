@@ -98,9 +98,15 @@ framework.
 | Clang, GCC | `-lname` | `-framework name`, on Apple targets only |
 | MSVC | `name.lib`; an entry ending in `.lib` is passed as it is | never (MSVC has no Apple targets) |
 
-They come after every object and archive, and after `--end-group` where
-archives are grouped. Each appears once, in the order it was first met
-(section 4).
+They come after every object and archive, each once, in the order it was
+first met (section 4). Where a linker reads archives once, left to right
+(GNU ld, gold), the `-l` libraries join the archives' `--start-group` ...
+`--end-group`. A system library is then found however the packages ordered
+it, including one that another system library or a dependency's archive
+calls into. Packages are collected dependencies first, so `-linner
+-louter`, where `libouter.a` calls `libinner.a`, is otherwise an undefined
+reference (checked with GNU ld). ld64 and link.exe search every library for
+every symbol, so they need no group.
 
 ### 4. Who links them
 
@@ -131,11 +137,15 @@ file does not change.
 ### 6. `cmod emit-cmake`
 
 Each target gets its own lists:
-- `target_link_libraries(<target> PUBLIC <name>...)` for `system_libs`;
+- for `system_libs`, `target_link_libraries(<target> PUBLIC
+  "$<IF:$<BOOL:${MSVC}>,<name>.lib,-l<name>>"...)`. That is the linker's own
+  spelling, as `cmod build` gives it. A bare `<name>` would link a target of
+  the same name, if the export has one, instead of the system library;
 - inside `if(APPLE)`, `target_link_libraries(<target> PUBLIC
   "$<LINK_LIBRARY:FRAMEWORK,<name>>"...)` for `frameworks`.
 
-`PUBLIC` makes CMake pass them on to dependents, as cmod does.
+`PUBLIC` (`INTERFACE` for a package with nothing to compile) makes CMake
+pass them on to dependents, as cmod does.
 
 ## Consequences
 
