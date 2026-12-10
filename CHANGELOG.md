@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **MSVC release builds define `NDEBUG`**, as Clang and GCC builds do, so `assert` is off in them. The MSVC backend also honours `[build] optimization` now: `size` is `/O1`, `release` and `speed` are `/O2`, and `debug` is `/Od`. Before, it used the profile alone and never defined `NDEBUG`.
+
 ## [0.1.0-alpha.12] - 2026-12-10
 
 A library can now say which system libraries and Apple frameworks the programs that use it must link (ADR 0007), so a program using Abseil's time or synchronization code, or protobuf, links on macOS. Every cmod-ecosystem port is now checked the way a user would use it: `scripts/ecosystem-check.sh` and the new `Ecosystem` workflow build a program against each port, from a new project, and compare its output. That check found four ports with broken manifests (abseil, googletest, rapidjson, protobuf), all repaired in their repositories. On Windows, `cmod emit-cmake` no longer writes paths CMake cannot read.
