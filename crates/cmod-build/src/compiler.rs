@@ -1831,9 +1831,20 @@ impl CompilerBackend for MsvcBackend {
             "/EHsc".to_string(),
             "/nologo".to_string(),
         ];
-        match self.config.profile {
-            Profile::Debug => flags.push("/Od".to_string()),
-            Profile::Release => flags.push("/O2".to_string()),
+        // As the Clang and GCC backends: an optimised build defines NDEBUG,
+        // and `[build] optimization` wins over the profile. cl has no -O3;
+        // /O2 is its fastest.
+        let release = |opt: &str| [opt.to_string(), "/DNDEBUG".to_string()];
+        match self.config.optimization {
+            Some(OptimizationLevel::Debug) => flags.push("/Od".to_string()),
+            Some(OptimizationLevel::Release | OptimizationLevel::Speed) => {
+                flags.extend(release("/O2"))
+            }
+            Some(OptimizationLevel::Size) => flags.extend(release("/O1")),
+            None => match self.config.profile {
+                Profile::Debug => flags.push("/Od".to_string()),
+                Profile::Release => flags.extend(release("/O2")),
+            },
         }
         flags.extend(self.config.extra_flags.clone());
         flags
@@ -2221,6 +2232,33 @@ mod tests {
         assert!(flags.contains(&"/std:c++20".to_string()));
         assert!(flags.contains(&"/EHsc".to_string()));
         assert!(flags.contains(&"/DFOO=1".to_string()));
+        assert!(flags.contains(&"/Od".to_string()));
+        assert!(!flags.contains(&"/DNDEBUG".to_string()));
+    }
+
+    /// A release build defines NDEBUG under MSVC too, so `assert` is off as
+    /// with Clang and GCC; `[build] optimization` picks the level.
+    #[test]
+    fn test_msvc_release_defines_ndebug() {
+        let flags_for = |profile, optimization| {
+            let cfg = BackendConfig {
+                cxx_standard: "20".to_string(),
+                profile,
+                optimization,
+                ..Default::default()
+            };
+            CompilerBackend::common_flags(&MsvcBackend::from_config(&cfg))
+        };
+        let has = |flags: &[String], f: &str| flags.iter().any(|x| x == f);
+
+        let release = flags_for(Profile::Release, None);
+        assert!(has(&release, "/O2") && has(&release, "/DNDEBUG"));
+        let size = flags_for(Profile::Debug, Some(OptimizationLevel::Size));
+        assert!(has(&size, "/O1") && has(&size, "/DNDEBUG") && !has(&size, "/Od"));
+        let speed = flags_for(Profile::Debug, Some(OptimizationLevel::Speed));
+        assert!(has(&speed, "/O2") && has(&speed, "/DNDEBUG"));
+        let debug = flags_for(Profile::Release, Some(OptimizationLevel::Debug));
+        assert!(has(&debug, "/Od") && !has(&debug, "/DNDEBUG"));
     }
 
     /// ADR 0007: each name once, where it first appears; `-l` for every
