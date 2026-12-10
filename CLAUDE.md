@@ -4,7 +4,7 @@
 
 **cmod** is a Cargo-inspired, Git-native package and build tool for modern C++20+ modules. It provides dependency resolution, build orchestration, workspace management, and caching — all without a central package registry.
 
-**Status:** Rust implementation (Phase 0-5 complete), latest release v0.1.0-alpha.11 (transitive path dependencies, each built once per build). v0.1.0-alpha.10 added ADR 0003 (conditional build settings, generated headers), ADR 0005 (assembly sources) and ADR 0006 (code generators run during the build, with `[security] build_tools` consent). Before a release is tagged, `scripts/release-smoke.sh` must pass on the release binary. The Cargo workspace has 8 crates and about 1,390 passing tests. The 21 RFCs, the ADRs under `docs/adr/` and the design documents under `docs/` remain the canonical specification.
+**Status:** Rust implementation (Phase 0-5 complete), latest release v0.1.0-alpha.12 (ADR 0007: system libraries and frameworks a package links). v0.1.0-alpha.10 added ADR 0003 (conditional build settings, generated headers), ADR 0005 (assembly sources) and ADR 0006 (code generators run during the build, with `[security] build_tools` consent). Before a release is tagged, `scripts/release-smoke.sh` and `scripts/ecosystem-check.sh` (every cmod-ecosystem port used from a new project) must pass on the release binary. The Cargo workspace has 8 crates and about 1,400 passing tests. The 21 RFCs, the ADRs under `docs/adr/` and the design documents under `docs/` remain the canonical specification.
 
 **Implementation language:** Rust (with LLVM/Clang C++ APIs for build hooks).
 
@@ -106,6 +106,8 @@ cmod/
 │                                          #   hello, library, with-deps, workspace, path-deps,
 │                                          #   header-only, include-dirs, ixx-modules, multi-binary,
 │                                          #   nested-deps, plugin, shared-lib, with-tests
+├── ecosystem/                             # One program per cmod-ecosystem port, run by
+│                                          #   scripts/ecosystem-check.sh (release gate)
 ├── scripts/                               # CI smoke scripts (header rebuilds, generator steps,
 │                                          #   cross builds, CMake export) and install test
 ├── blog/                                  # Blog posts
