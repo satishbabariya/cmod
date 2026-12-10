@@ -74,7 +74,7 @@ detect_target() {
             esac
             ;;
         MINGW*|MSYS*|CYGWIN*)
-            err "use PowerShell on Windows: see https://github.com/${REPO}#install"
+            err "use PowerShell on Windows: see https://github.com/${REPO}#install-on-windows"
             ;;
         *)
             err "unsupported OS: $_os"

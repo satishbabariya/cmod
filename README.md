@@ -47,7 +47,21 @@ Or install a specific version:
 curl -sSf https://raw.githubusercontent.com/satishbabariya/cmod/main/install.sh | sh -s -- --version v0.1.0-alpha.1
 ```
 
-Supports Linux (x86_64, aarch64) and macOS (x86_64, Apple Silicon). For Windows, download binaries from the [releases page](https://github.com/satishbabariya/cmod/releases).
+Supports Linux (x86_64, aarch64) and macOS (x86_64, Apple Silicon).
+
+### Install on Windows
+
+Each release has a zip holding `cmod.exe` for x86_64 and ARM64. In PowerShell, with a tag from the [releases page](https://github.com/satishbabariya/cmod/releases):
+
+```powershell
+$v = "v0.1.0-alpha.12"
+$zip = "cmod-$v-x86_64-pc-windows-msvc.zip"   # or aarch64-pc-windows-msvc
+Invoke-WebRequest "https://github.com/satishbabariya/cmod/releases/download/$v/$zip" -OutFile $zip
+Expand-Archive $zip -DestinationPath "$HOME\.cmod\bin" -Force
+[Environment]::SetEnvironmentVariable("Path", "$HOME\.cmod\bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
+```
+
+Open a new terminal for the `Path` change. To build with MSVC (`compiler = "msvc"` in `[toolchain]`), run cmod from a Developer PowerShell or Developer Command Prompt for Visual Studio, where `cl`, `link` and `ml64` are on `Path`. See [toolchains](docs/guide/toolchains.md).
 
 ### Install from Source
 
