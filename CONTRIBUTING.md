@@ -106,8 +106,19 @@ Releases follow a branch + changelog pattern (maintainers only):
 1. Branch `release/vX.Y.Z`, bump the workspace `version` in `Cargo.toml`
    (regenerating `Cargo.lock`), and document the release in `CHANGELOG.md`.
 2. Write user-facing notes in `RELEASE.md` (upgrade notes, behavior changes).
-3. PR, merge, then tag `vX.Y.Z` on `main` — the tag triggers the `Release`
-   workflow, which builds and publishes multi-platform binaries.
+3. Before tagging, use a release build of the merged commit as a user would,
+   and do not tag if either check fails:
+   - `scripts/release-smoke.sh target/release/cmod X.Y.Z`: init, build, run,
+     a git dependency, a workspace, tests, code generators with and without
+     consent, and the CMake export, from empty directories with a fresh HOME.
+   - `scripts/ecosystem-check.sh target/release/cmod`: every
+     [cmod-ecosystem](https://github.com/cmod-ecosystem) port added to a new
+     project, with a program that must print what `ecosystem/*/expected.txt`
+     says (see `ecosystem/README.md`). The `Ecosystem` workflow runs the same
+     check on Linux and macOS.
+4. Tag `vX.Y.Z` on `main` — the tag triggers the `Release` workflow, which
+   builds and publishes multi-platform binaries. Then install the published
+   binary with `install.sh` and run both checks again.
 
 ## RFCs
 
