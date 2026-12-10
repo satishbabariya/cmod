@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.14] - 2026-12-10
+
+A project on Windows can now use a git dependency with many sources, such as llvm-tblgen as a host build dependency, from a directory as deep as `C:\Users\<name>\source\repos\<project>`: object names no longer grow with the project's path. The release gate now includes a Windows check.
+
 ### Fixed
 
 - **Object names stay short when sources are deep in the file system.** An object's name in `obj/` encodes its source's whole path, so the sources of a git dependency under a project's `build/deps/` gave names longer than file systems allow. On Windows, from a project in `C:\Users\<name>\source\repos\<project>`, `cl` failed with `C1083: Cannot open compiler generated file`, because the path passed 260 characters. On macOS and Linux it failed with "File name too long" from about 150 characters of project path. A name longer than 96 characters now keeps its last 64 and adds a hash of the whole path. Shorter names are unchanged; objects with longer names are compiled once more after upgrading.
