@@ -55,7 +55,7 @@ impl NodeStatus {
 /// `impl:` or `object:` with the module and the sanitized source path for
 /// other units.
 fn state_key(node: &ModuleNode) -> String {
-    let source = cmod_build::plan::sanitize_name(&node.source.display().to_string());
+    let source = cmod_build::plan::source_stem(&node.source);
     match node.kind {
         ModuleUnitKind::InterfaceUnit | ModuleUnitKind::PartitionUnit => {
             format!("interface:{}", node.name)
