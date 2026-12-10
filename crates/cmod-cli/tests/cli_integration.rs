@@ -2500,7 +2500,13 @@ fn test_build_with_msvc_outside_dev_env_hints_vcvars() {
 
     // The CI test matrix never runs under vcvars, so cl is absent on every
     // platform here; the error must point at the developer environment.
-    let output = run_cmod(tmp.path(), &["build"]);
+    // CXX, if the caller set it, would name a compiler and skip the search.
+    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .arg("build")
+        .current_dir(tmp.path())
+        .env_remove("CXX")
+        .output()
+        .expect("failed to run cmod");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
