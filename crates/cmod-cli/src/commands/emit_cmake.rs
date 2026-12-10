@@ -554,7 +554,7 @@ impl<'a> PackageGraph<'a> {
 
     /// `name` as a CMake target name, unlike any target before it.
     fn unique_target(&mut self, name: &str) -> String {
-        let base: String = name
+        let mut base: String = name
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || "_.+-".contains(c) {
@@ -564,6 +564,15 @@ impl<'a> PackageGraph<'a> {
                 }
             })
             .collect();
+        // Never the spelling of a system library's link item (ADR 0007,
+        // [`cmake_system_lib`]): CMake would link the target in its place.
+        if base.starts_with('-') {
+            base.insert(0, '_');
+        }
+        if base.to_ascii_lowercase().ends_with(".lib") {
+            let dot = base.len() - 4;
+            base.replace_range(dot..dot + 1, "_");
+        }
         let count = self.taken.entry(base.clone()).or_insert(0);
         *count += 1;
         if *count == 1 {
@@ -1653,6 +1662,37 @@ mod tests {
                  \"$<IF:$<BOOL:${MSVC}>,dl.lib,-ldl>\")\n"
             ),
             "{text}"
+        );
+        // A target is never named like a library's link item: a
+        // dependency directory `hdr.lib` without a manifest is the target
+        // `hdr_lib`, so `hdr.lib` under MSVC still names the system library.
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let app2 = tmp2.path().join("app");
+        std::fs::create_dir_all(app2.join("src")).unwrap();
+        std::fs::create_dir_all(tmp2.path().join("hdr.lib/include")).unwrap();
+        std::fs::write(
+            app2.join("cmod.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"binary\"\nsystem_libs = [\"hdr\"]\n\n\
+             [dependencies]\nhdrlib = { path = \"../hdr.lib\" }\n",
+        )
+        .unwrap();
+        std::fs::write(app2.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        let text2 = export(&app2).unwrap();
+        assert!(
+            text2.contains("add_library(hdr_lib INTERFACE)\n"),
+            "{text2}"
+        );
+        assert!(!text2.contains("add_library(hdr.lib"), "{text2}");
+        assert!(
+            text2.contains("target_link_libraries(app PUBLIC hdr_lib)\n"),
+            "{text2}"
+        );
+        assert!(
+            text2.contains(
+                "target_link_libraries(app PUBLIC \"$<IF:$<BOOL:${MSVC}>,hdr.lib,-lhdr>\")\n"
+            ),
+            "{text2}"
         );
         assert_eq!(
             cmake_system_lib("Bcrypt.LIB"),
