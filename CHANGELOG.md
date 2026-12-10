@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.12] - 2026-12-10
+
+A library can now say which system libraries and Apple frameworks the programs that use it must link (ADR 0007), so a program using Abseil's time or synchronization code, or protobuf, links on macOS. Every cmod-ecosystem port is now checked the way a user would use it: `scripts/ecosystem-check.sh` and the new `Ecosystem` workflow build a program against each port, from a new project, and compare its output. That check found four ports with broken manifests (abseil, googletest, rapidjson, protobuf), all repaired in their repositories. On Windows, `cmod emit-cmake` no longer writes paths CMake cannot read.
+
 ### Upgrading
 
 - A manifest that names `system_libs` or `frameworks` in a `[target.*.build]` block needs this version: earlier ones reject the block. In plain `[build]`, earlier versions ignore both keys, so a package can name a framework there without breaking anyone on an older cmod.
