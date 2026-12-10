@@ -88,6 +88,10 @@ struct Package {
     assembly: Vec<PathBuf>,
     include_dirs: Vec<PathBuf>,
     extra_flags: Vec<String>,
+    /// System libraries and Apple frameworks it and its dependents link
+    /// (ADR 0007).
+    system_libs: Vec<String>,
+    frameworks: Vec<String>,
     /// Directories of the packages it depends on.
     deps: Vec<PathBuf>,
     /// Its `[[generate]]` headers, for CMake's `configure_file`.
@@ -472,6 +476,8 @@ impl<'a> PackageGraph<'a> {
                 assembly: Vec::new(),
                 include_dirs,
                 extra_flags: Vec::new(),
+                system_libs: Vec::new(),
+                frameworks: Vec::new(),
                 deps,
                 generated: Vec::new(),
                 steps,
@@ -525,6 +531,7 @@ impl<'a> PackageGraph<'a> {
             }
         };
 
+        let link = super::common::link_libs(&build);
         Ok(Package {
             target,
             dir: dir.to_path_buf(),
@@ -534,6 +541,8 @@ impl<'a> PackageGraph<'a> {
             assembly,
             include_dirs: detect_include_dirs(dir, &build),
             extra_flags: build.extra_flags.clone(),
+            system_libs: link.system_libs,
+            frameworks: link.frameworks,
             deps,
             generated: generated_headers(config, &cfg)?,
             steps,
@@ -759,17 +768,39 @@ impl<'a> PackageGraph<'a> {
             .filter(|d| !targets.stems.contains_key(d.as_path()))
             .filter_map(|d| targets.names.get(d.as_path()).copied())
             .collect();
+        let link = if p.kind == TargetKind::Interface {
+            "INTERFACE"
+        } else {
+            "PUBLIC"
+        };
         if !deps.is_empty() {
-            let link = if p.kind == TargetKind::Interface {
-                "INTERFACE"
-            } else {
-                "PUBLIC"
-            };
             out.push_str(&format!(
                 "target_link_libraries({} {} {})\n",
                 p.target,
                 link,
                 deps.join(" ")
+            ));
+        }
+        // ADR 0007: passed on to dependents, as cmod does. The names were
+        // checked when the manifest loaded: no quoting is needed.
+        if !p.system_libs.is_empty() {
+            out.push_str(&format!(
+                "target_link_libraries({} {} {})\n",
+                p.target,
+                link,
+                p.system_libs.join(" ")
+            ));
+        }
+        if !p.frameworks.is_empty() {
+            out.push_str(&format!(
+                "if(APPLE)\n  target_link_libraries({} {} {})\nendif()\n",
+                p.target,
+                link,
+                p.frameworks
+                    .iter()
+                    .map(|f| format!("\"$<LINK_LIBRARY:FRAMEWORK,{}>\"", f))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             ));
         }
         match targets.stems.get(p.dir.as_path()) {
@@ -1559,6 +1590,52 @@ mod tests {
         );
         assert!(text.contains(&format!("    {}\n", dep_source)), "{text}");
         assert!(text.contains("    src/main.cpp\n"), "{text}");
+    }
+
+    /// ADR 0007: a package's system libraries and frameworks are linked
+    /// `PUBLIC` (`INTERFACE` for a header-only one), the frameworks on
+    /// Apple platforms only.
+    #[test]
+    fn test_system_libs_and_frameworks_are_linked_publicly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = tmp.path().join("app");
+        let hdr = tmp.path().join("hdr");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(hdr.join("include")).unwrap();
+        std::fs::write(
+            app.join("cmod.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"binary\"\nsystem_libs = [\"m\", \"dl\"]\n\
+             frameworks = [\"CoreFoundation\", \"Security\"]\n\n\
+             [dependencies]\nhdr = { path = \"../hdr\" }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        std::fs::write(
+            hdr.join("cmod.toml"),
+            "[package]\nname = \"hdr\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n\
+             system_libs = [\"pthread\"]\n",
+        )
+        .unwrap();
+
+        let text = export(&app).unwrap();
+        assert!(
+            text.contains("target_link_libraries(hdr INTERFACE pthread)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("target_link_libraries(app PUBLIC m dl)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "if(APPLE)\n  target_link_libraries(app PUBLIC \
+                 \"$<LINK_LIBRARY:FRAMEWORK,CoreFoundation>\" \
+                 \"$<LINK_LIBRARY:FRAMEWORK,Security>\")\nendif()\n"
+            ),
+            "{text}"
+        );
     }
 
     /// Every placeholder becomes a CMake path: `{root}` and inputs under

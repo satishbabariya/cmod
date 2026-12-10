@@ -441,9 +441,14 @@ fn compile_tests(
             .into_iter()
             .collect();
 
+    // The package's system libraries and frameworks, then its
+    // dependencies' (ADR 0007)
+    let mut link = super::common::link_libs(&pkg.build);
+
     // Path dependencies
     let path_dep_artifacts =
         super::common::collect_path_dep_artifacts(config, pkg, backend.bmi_extension())?;
+    link.merge(&path_dep_artifacts.link);
     for (mod_name, pcm_path) in &path_dep_artifacts.pcms {
         bmis.push((mod_name.clone(), pcm_path.clone()));
     }
@@ -458,6 +463,7 @@ fn compile_tests(
     if let Ok(lockfile) = cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
         let dep_artifacts =
             super::common::collect_dep_artifacts(config, pkg, &lockfile, backend.bmi_extension())?;
+        link.merge(&dep_artifacts.link);
 
         for (mod_name, pcm_path) in &dep_artifacts.pcms {
             bmis.push((mod_name.clone(), pcm_path.clone()));
@@ -514,6 +520,7 @@ fn compile_tests(
             bmis: &bmis,
             flags: &flags,
             objects: &obj_files,
+            libs: &link,
         };
         let cmd = backend.test_binary_command(&test)?;
         let key = test_binary_key(&cmd, &compiler_version, &test);
@@ -1759,6 +1766,7 @@ mod tests {
                 bmis: &[("local.demo".to_string(), gcm.clone())],
                 flags: &["-Iinclude".to_string()],
                 objects: std::slice::from_ref(&obj),
+                libs: &Default::default(),
             })
             .unwrap();
         let args = args_of(&cmd);
@@ -1819,6 +1827,7 @@ mod tests {
                 )],
                 flags: &["-Iinclude".to_string(), "-fsanitize=address".to_string()],
                 objects: &[PathBuf::from("/p/build/obj/lib.o")],
+                libs: &Default::default(),
             })
             .unwrap();
 

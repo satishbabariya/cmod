@@ -15,7 +15,7 @@
 //!   cargo test --test e2e_validation -- test_e2e_build
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -6271,4 +6271,175 @@ fn test_e2e_emit_cmake_builds_blake3_with_assembly() {
     let out = run_binary(&prefix, &driver.join("cmake-build/b3sum"));
     eprintln!("{out}");
     assert_eq!(lines_starting(&out, "hash "), expected_blake3_hashes());
+}
+
+// ─── System libraries and frameworks (ADR 0007) ─────────────────────────────
+
+/// The Clang `has_llvm_clang` found.
+fn llvm_clang() -> &'static Path {
+    let homebrew = Path::new("/opt/homebrew/opt/llvm/bin/clang++");
+    if homebrew.exists() {
+        homebrew
+    } else {
+        Path::new("clang++")
+    }
+}
+
+/// A static library `lib<name>.a` in `dir`, defining `int <name>_value()`
+/// returning `value`: a "system" library the linker finds through
+/// `LIBRARY_PATH`, as it would find one in /usr/lib.
+fn write_system_lib(dir: &Path, name: &str, value: i32) {
+    fs::create_dir_all(dir).unwrap();
+    let source = dir.join(format!("{name}.cpp"));
+    fs::write(
+        &source,
+        format!("int {name}_value() {{ return {value}; }}\n"),
+    )
+    .unwrap();
+    let object = dir.join(format!("{name}.o"));
+    let status = Command::new(llvm_clang())
+        .arg("-c")
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("ar")
+        .arg("rcs")
+        .arg(dir.join(format!("lib{name}.a")))
+        .arg(&object)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// `app` (a binary) depends on `mid`, a header-only package with nothing
+/// to compile, which depends on `leaf`, a static library whose code calls
+/// `leaf_call()` from what `leaf_libs` (a `[build]` line) names.
+fn write_link_chain(dir: &Path, leaf_libs: &str, leaf_call: &str, decl: &str) -> PathBuf {
+    let app = dir.join("app");
+    write_rebuild_manifest(
+        &app,
+        "app",
+        "\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    );
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include <cstdio>\n#include \"leaf.h\"\n\
+         int main() { std::printf(\"%d\\n\", leaf_value()); }\n",
+    )
+    .unwrap();
+    let mid = dir.join("mid");
+    fs::create_dir_all(mid.join("include")).unwrap();
+    fs::write(
+        mid.join("cmod.toml"),
+        "[package]\nname = \"mid\"\nversion = \"0.1.0\"\n\n\
+         [dependencies]\nleaf = { path = \"../leaf\" }\n\n\
+         [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n",
+    )
+    .unwrap();
+    fs::write(mid.join("include/mid.h"), "#include \"leaf.h\"\n").unwrap();
+    let leaf = dir.join("leaf");
+    fs::create_dir_all(leaf.join("src")).unwrap();
+    fs::create_dir_all(leaf.join("include")).unwrap();
+    fs::write(
+        leaf.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n{leaf_libs}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(leaf.join("include/leaf.h"), "int leaf_value();\n").unwrap();
+    fs::write(
+        leaf.join("src/leaf.cpp"),
+        format!("#include \"leaf.h\"\n{decl}\nint leaf_value() {{ return {leaf_call}; }}\n"),
+    )
+    .unwrap();
+    app
+}
+
+/// Run `cmod <args>` in `dir` with LLVM Clang and `LIBRARY_PATH`.
+fn run_cmod_with_library_path(
+    dir: &Path,
+    args: &[&str],
+    library_path: &Path,
+) -> std::process::Output {
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .args(args)
+        .current_dir(dir)
+        .env("PATH", format!("/opt/homebrew/opt/llvm/bin:{current_path}"))
+        .env("LIBRARY_PATH", library_path)
+        .output()
+        .expect("failed to run cmod")
+}
+
+/// ADR 0007: a library's `system_libs` reach the binary's link through a
+/// package with nothing to compile; an unchanged list links nothing again,
+/// and a changed one relinks.
+#[test]
+fn test_e2e_system_libs_reach_the_binary_through_its_dependencies() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let syslib = tmp.path().join("syslib");
+    write_system_lib(&syslib, "cmodsys", 40);
+    write_system_lib(&syslib, "cmodextra", 2);
+    let app = write_link_chain(
+        tmp.path(),
+        "system_libs = [\"cmodsys\"]",
+        "cmodsys_value() + 2",
+        "int cmodsys_value();",
+    );
+
+    let first = run_cmod_with_library_path(&app, &["build"], &syslib);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let run = Command::new(app.join("build/debug/app")).output().unwrap();
+    assert_eq!(stdout(&run).trim(), "42");
+
+    let second = run_cmod_with_library_path(&app, &["build"], &syslib);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let log = format!("{}{}", stdout(&second), stderr(&second));
+    assert!(
+        !log.contains("Linked") && !log.contains("Compiled"),
+        "{log}"
+    );
+
+    // The binary's own list changes: it relinks, compiling nothing.
+    let manifest = fs::read_to_string(app.join("cmod.toml")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        manifest.replace(
+            "[build]\ntype = \"binary\"\n",
+            "[build]\ntype = \"binary\"\nsystem_libs = [\"cmodextra\", \"cmodsys\"]\n",
+        ),
+    )
+    .unwrap();
+    let third = run_cmod_with_library_path(&app, &["build"], &syslib);
+    assert!(third.status.success(), "{}", stderr(&third));
+    let log = format!("{}{}", stdout(&third), stderr(&third));
+    assert!(log.contains("Linked") && !log.contains("Compiled"), "{log}");
+}
+
+/// ADR 0007: a framework a library names is linked into the binary on
+/// macOS (abseil's time zone code needs CoreFoundation).
+#[cfg(target_os = "macos")]
+#[test]
+fn test_e2e_frameworks_reach_the_binary_on_macos() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let app = write_link_chain(
+        tmp.path(),
+        "frameworks = [\"CoreFoundation\"]",
+        "CFAbsoluteTimeGetCurrent() > 0 ? 42 : 0",
+        "extern \"C\" double CFAbsoluteTimeGetCurrent();",
+    );
+    assert_eq!(build_and_run(&app, "app", &["build"]), "42");
 }
