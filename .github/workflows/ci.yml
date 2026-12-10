@@ -440,7 +440,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - run: npm ci
       # Catches Dependabot-alert regressions before they reach main — nothing
       # else in CI installs editors/vscode/package-lock.json.
