@@ -818,7 +818,7 @@ fn collect_obj_files(config: &Config, build: &Build, obj_dir: &Path) -> Vec<Path
         for source in &sources {
             let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             if stem == "main" {
-                let sanitized = cmod_build::plan::sanitize_name(&source.display().to_string());
+                let sanitized = cmod_build::plan::source_stem(source);
                 main_obj_stems.insert(sanitized);
             }
         }
