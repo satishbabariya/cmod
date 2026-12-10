@@ -1,0 +1,2 @@
+info spdlog:    42|
+warning spdlog: warned
