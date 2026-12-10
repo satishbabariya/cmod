@@ -72,6 +72,8 @@ incremental = true                  # Incremental builds
 sources = ["src/"]                  # Source directories (default: ["src"])
 exclude = ["*_test.cc", "test/**"]  # Glob patterns to exclude from source discovery
 assembly = ["arch/*.S"]             # Assembly files to build (ADR 0005); never discovered
+system_libs = ["m"]                 # System libraries linked into what uses this package (ADR 0007)
+frameworks = ["CoreFoundation"]     # Apple frameworks, linked on Apple targets only (ADR 0007)
 
 # === Target-Specific Dependencies (ADR 0003) ===
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -324,7 +326,7 @@ or give one of the declarations another name.
 ## Target Build Blocks: `[target.*.build]`
 
 A `[target.*]` table may have a `build` block (ADR 0003, section 2). It may
-set only these five lists, each appended to the `[build]` list of the same
+set only these seven lists, each appended to the `[build]` list of the same
 name when the key matches:
 
 | Key | Appended to |
@@ -334,6 +336,8 @@ name when the key matches:
 | `include_dirs` | `[build] include_dirs` |
 | `extra_flags` | `[build] extra_flags` |
 | `assembly` | `[build] assembly` (ADR 0005; see "Assembly sources") |
+| `system_libs` | `[build] system_libs` (ADR 0007; see "System Libraries and Frameworks") |
+| `frameworks` | `[build] frameworks` (ADR 0007) |
 
 Any other key (`type`, `optimization`, `lto`, `parallel`, `incremental`,
 `distributed`) is an error when the manifest is loaded, naming the block:
@@ -409,6 +413,36 @@ only another platform's files define gets a warning, since building for the
 host would not find it; a file only another platform builds may import any
 platform's modules. The LSP keeps the default context: it describes the
 build the editor's host would run.
+
+## System Libraries and Frameworks: `system_libs`, `frameworks`
+
+A package names the system libraries and Apple frameworks that whatever
+uses it must link (ADR 0007):
+
+- **Who links them.** Every executable, shared library and `cmod test`
+  binary links its package's lists and those of everything it depends on,
+  transitively (path, git and workspace dependencies, and packages with
+  nothing to compile), each name once, where it first appears, after every
+  object and archive. Where archives are grouped for GNU ld, the `-l`
+  libraries join the group, so their order does not matter. A static
+  library links nothing and passes them on.
+- **Spelling.** Clang and GCC get `-l<name>` and, on Apple targets only
+  (the triple's vendor is `apple`), `-framework <name>`. MSVC's link.exe
+  gets `<name>.lib`, or the name as it is when it ends in `.lib`; it never
+  gets frameworks.
+- **Names only.** Each entry must start with an ASCII letter, a digit or
+  `_`, hold only ASCII letters, digits and `_ . + -`, and be at most 128
+  characters; anything else stops the manifest from loading, naming the
+  table, the key and the entry. A fetched dependency can name a library,
+  never pass its consumers' links an option.
+- **Rebuilds.** The list is part of the link key: changing it relinks, and
+  compile commands and cache keys do not change. A package without either
+  list keeps the link key it had.
+- **`cmod emit-cmake`** writes `target_link_libraries(<target> PUBLIC ...)`
+  (`INTERFACE` for a package with nothing to compile). Each library is
+  spelled `"$<IF:$<BOOL:${MSVC}>,<name>.lib,-l<name>>"`, so that no target
+  of the same name is linked in its place. The frameworks are written as
+  `"$<LINK_LIBRARY:FRAMEWORK,<name>>"` inside `if(APPLE)`.
 
 ## Assembly Sources: `assembly`
 
@@ -771,7 +805,8 @@ target), with `HOST_CXX` or not (ADR 0006, Open question 10).
 4. **Compatibility constraints must be satisfiable**: Toolchain requirements must be compatible
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
-7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs`, `extra_flags` and `assembly`**: any other key is an error when the manifest is loaded, naming the block.
+7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`, `system_libs` and `frameworks`**: any other key is an error when the manifest is loaded, naming the block.
+13. **`system_libs` and `frameworks` entries are names** (ADR 0007): in `[build]` and every `[target.*.build]` block, an entry that is empty, longer than 128 characters, starts with anything but an ASCII letter, digit or `_`, or holds anything but ASCII letters, digits and `_ . + -` is an error when the manifest is loaded, naming the table, the key and the entry.
 10. **`assembly` patterns name assembly files**: every pattern, in `[build]` or any `[target.*.build]` block, must match a file in the source directories of every context, and only `.S`, `.s` or `.asm` files; the files a build assembles must suit its compiler (`.asm` for MSVC, `.S` and `.s` for Clang and GCC). Checked on every build, naming the package, the manifest and the pattern or file.
 11. **`[security] build_tools` entries name one repository each**: in the root manifest, each entry must parse as a repository URL and have no `*`; otherwise the manifest fails to load, naming the entry. A dependency's `[security]` is not read.
 8. **Configure values are booleans, integers or strings**: any other value in `[configure]` or a `[target.*.configure]` block is an error when the manifest is loaded, naming the variable and the table.

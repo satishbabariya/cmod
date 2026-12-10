@@ -867,12 +867,18 @@ pub(crate) fn build_module(
 
     let build_type = pkg.build.build_type.unwrap_or_default();
 
+    // Its own system libraries and frameworks, then its dependencies'
+    // (ADR 0007)
+    let mut package_link = super::common::link_libs(&pkg.build);
+    package_link.merge(&dep_artifacts.link);
+
     let mut runner = BuildRunner::new(backend, Some(cache))
         .with_jobs(jobs)
         .with_force(force)
         .with_no_cache(no_cache)
         .with_extra_pcm_paths(dep_artifacts.pcms)
         .with_extra_obj_paths(dep_artifacts.objs)
+        .with_link_libs(package_link)
         .with_assembly(assembly)
         .with_shell(Arc::new(Shell::new(shell.verbosity())))
         .with_dry_run(dry_run.clone())
@@ -1062,6 +1068,9 @@ fn build_path_dependencies(
                 &dep_config,
                 &dep_pkg.build,
             ));
+        // What it needs linked into its consumers' links (ADR 0007), even
+        // with nothing to compile
+        own.link = super::common::link_libs(&dep_pkg.build);
 
         // Load the path dep's own lockfile so its git dependencies get built.
         // A host tool links its git packages itself (`build_module`).
@@ -1279,6 +1288,11 @@ fn build_vendored_dependencies(
             (!dep_config.manifest.generate.is_empty()).then(|| dep_config.generated_include_dir());
         artifacts.include_dirs.extend(own_gen.iter().cloned());
         artifacts.include_dirs.extend(inc_dirs.clone());
+        // What it needs linked into its consumers' links (ADR 0007), even
+        // with nothing to compile
+        artifacts
+            .link
+            .merge(&super::common::link_libs(&dep_pkg.build));
 
         // Generated headers, before anything scans the sources (a package
         // without sources can still generate headers its consumers use).
@@ -1402,6 +1416,7 @@ fn build_vendored_dependencies(
             .with_no_cache(no_cache)
             .with_extra_pcm_paths(artifacts.pcms.clone())
             .with_extra_obj_paths(extra_objs)
+            .with_link_libs(artifacts.link.clone())
             .with_assembly(assembly)
             .with_shell(Arc::new(Shell::new(shell.verbosity())))
             .with_dry_run(dry_run.clone())
@@ -1456,6 +1471,31 @@ fn build_vendored_dependencies(
     }
 
     Ok(artifacts)
+}
+
+/// The system libraries and frameworks a workspace member links (ADR 0007):
+/// its own, then those of the members it depends on (`transitive_deps`),
+/// whether or not they compile anything, then the git dependencies'.
+fn member_link_libs(
+    root: &super::common::PackageCfg,
+    ws: &WorkspaceManager,
+    member: &cmod_workspace::workspace::WorkspaceMember,
+    transitive_deps: &[String],
+    git: &cmod_build::compiler::LinkLibs,
+) -> Result<cmod_build::compiler::LinkLibs, CmodError> {
+    let libs_of = |m: &cmod_workspace::workspace::WorkspaceMember| {
+        m.manifest
+            .effective_build(&root.member_cfg(&m.path, &m.manifest))
+            .map(|build| super::common::link_libs(&build))
+    };
+    let mut link = libs_of(member)?;
+    for name in transitive_deps {
+        if let Some(dep) = ws.members.iter().find(|m| &m.name == name) {
+            link.merge(&libs_of(dep)?);
+        }
+    }
+    link.merge(git);
+    Ok(link)
 }
 
 /// What a workspace member is built from, as `cmod build` sees it:
@@ -1815,6 +1855,13 @@ fn build_workspace(
         if let Some(remote) = make_remote_cache(config, remote_url, shell) {
             runner_instance = runner_instance.with_remote_cache(remote);
         }
+        runner_instance = runner_instance.with_link_libs(member_link_libs(
+            &root,
+            &ws,
+            member,
+            &transitive_deps,
+            &git_dep_artifacts.link,
+        )?);
         match runner_instance.build_with_stats(
             &graph,
             &build_dir,

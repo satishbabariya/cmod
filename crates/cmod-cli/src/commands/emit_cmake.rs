@@ -88,6 +88,10 @@ struct Package {
     assembly: Vec<PathBuf>,
     include_dirs: Vec<PathBuf>,
     extra_flags: Vec<String>,
+    /// System libraries and Apple frameworks it and its dependents link
+    /// (ADR 0007).
+    system_libs: Vec<String>,
+    frameworks: Vec<String>,
     /// Directories of the packages it depends on.
     deps: Vec<PathBuf>,
     /// Its `[[generate]]` headers, for CMake's `configure_file`.
@@ -472,6 +476,8 @@ impl<'a> PackageGraph<'a> {
                 assembly: Vec::new(),
                 include_dirs,
                 extra_flags: Vec::new(),
+                system_libs: Vec::new(),
+                frameworks: Vec::new(),
                 deps,
                 generated: Vec::new(),
                 steps,
@@ -525,6 +531,7 @@ impl<'a> PackageGraph<'a> {
             }
         };
 
+        let link = super::common::link_libs(&build);
         Ok(Package {
             target,
             dir: dir.to_path_buf(),
@@ -534,6 +541,8 @@ impl<'a> PackageGraph<'a> {
             assembly,
             include_dirs: detect_include_dirs(dir, &build),
             extra_flags: build.extra_flags.clone(),
+            system_libs: link.system_libs,
+            frameworks: link.frameworks,
             deps,
             generated: generated_headers(config, &cfg)?,
             steps,
@@ -545,7 +554,7 @@ impl<'a> PackageGraph<'a> {
 
     /// `name` as a CMake target name, unlike any target before it.
     fn unique_target(&mut self, name: &str) -> String {
-        let base: String = name
+        let mut base: String = name
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || "_.+-".contains(c) {
@@ -555,6 +564,15 @@ impl<'a> PackageGraph<'a> {
                 }
             })
             .collect();
+        // Never the spelling of a system library's link item (ADR 0007,
+        // [`cmake_system_lib`]): CMake would link the target in its place.
+        if base.starts_with('-') {
+            base.insert(0, '_');
+        }
+        if base.to_ascii_lowercase().ends_with(".lib") {
+            let dot = base.len() - 4;
+            base.replace_range(dot..dot + 1, "_");
+        }
         let count = self.taken.entry(base.clone()).or_insert(0);
         *count += 1;
         if *count == 1 {
@@ -759,17 +777,43 @@ impl<'a> PackageGraph<'a> {
             .filter(|d| !targets.stems.contains_key(d.as_path()))
             .filter_map(|d| targets.names.get(d.as_path()).copied())
             .collect();
+        let link = if p.kind == TargetKind::Interface {
+            "INTERFACE"
+        } else {
+            "PUBLIC"
+        };
         if !deps.is_empty() {
-            let link = if p.kind == TargetKind::Interface {
-                "INTERFACE"
-            } else {
-                "PUBLIC"
-            };
             out.push_str(&format!(
                 "target_link_libraries({} {} {})\n",
                 p.target,
                 link,
                 deps.join(" ")
+            ));
+        }
+        // ADR 0007: passed on to dependents, as cmod does. The names were
+        // checked when the manifest loaded: no quoting is needed.
+        if !p.system_libs.is_empty() {
+            out.push_str(&format!(
+                "target_link_libraries({} {} {})\n",
+                p.target,
+                link,
+                p.system_libs
+                    .iter()
+                    .map(|name| cmake_system_lib(name))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        if !p.frameworks.is_empty() {
+            out.push_str(&format!(
+                "if(APPLE)\n  target_link_libraries({} {} {})\nendif()\n",
+                p.target,
+                link,
+                p.frameworks
+                    .iter()
+                    .map(|f| format!("\"$<LINK_LIBRARY:FRAMEWORK,{}>\"", f))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             ));
         }
         match targets.stems.get(p.dir.as_path()) {
@@ -1073,6 +1117,20 @@ fn cmake_path(path: &Path, root: &Path) -> String {
     } else {
         cmake_quote(&text)
     }
+}
+
+/// The `target_link_libraries` item for the system library `name` (ADR
+/// 0007): spelled out as the linker gets it from `cmod build`, `<name>.lib`
+/// for MSVC and `-l<name>` otherwise, because a bare name that is also a
+/// target's (a package named `z` and `system_libs = ["z"]`) links the
+/// target instead. A name that already ends in `.lib` is as it is for MSVC.
+fn cmake_system_lib(name: &str) -> String {
+    let msvc = if name.to_ascii_lowercase().ends_with(".lib") {
+        name.to_string()
+    } else {
+        format!("{}.lib", name)
+    };
+    format!("\"$<IF:$<BOOL:${{MSVC}}>,{},-l{}>\"", msvc, name)
 }
 
 /// `path` resolved, as the export compares and writes it: without
@@ -1559,6 +1617,95 @@ mod tests {
         );
         assert!(text.contains(&format!("    {}\n", dep_source)), "{text}");
         assert!(text.contains("    src/main.cpp\n"), "{text}");
+    }
+
+    /// ADR 0007: a package's system libraries and frameworks are linked
+    /// `PUBLIC` (`INTERFACE` for a header-only one), the frameworks on
+    /// Apple platforms only.
+    #[test]
+    fn test_system_libs_and_frameworks_are_linked_publicly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = tmp.path().join("app");
+        let hdr = tmp.path().join("hdr");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(hdr.join("include")).unwrap();
+        std::fs::write(
+            app.join("cmod.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"binary\"\nsystem_libs = [\"m\", \"dl\"]\n\
+             frameworks = [\"CoreFoundation\", \"Security\"]\n\n\
+             [dependencies]\nhdr = { path = \"../hdr\" }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        std::fs::write(
+            hdr.join("cmod.toml"),
+            "[package]\nname = \"hdr\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n\
+             system_libs = [\"pthread\", \"hdr\"]\n",
+        )
+        .unwrap();
+
+        let text = export(&app).unwrap();
+        // `hdr` is also the package's own target: spelled out, the system
+        // library cannot be taken for it.
+        assert!(
+            text.contains(
+                "target_link_libraries(hdr INTERFACE \"$<IF:$<BOOL:${MSVC}>,pthread.lib,-lpthread>\" \
+                 \"$<IF:$<BOOL:${MSVC}>,hdr.lib,-lhdr>\")\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "target_link_libraries(app PUBLIC \"$<IF:$<BOOL:${MSVC}>,m.lib,-lm>\" \
+                 \"$<IF:$<BOOL:${MSVC}>,dl.lib,-ldl>\")\n"
+            ),
+            "{text}"
+        );
+        // A target is never named like a library's link item: a
+        // dependency directory `hdr.lib` without a manifest is the target
+        // `hdr_lib`, so `hdr.lib` under MSVC still names the system library.
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let app2 = tmp2.path().join("app");
+        std::fs::create_dir_all(app2.join("src")).unwrap();
+        std::fs::create_dir_all(tmp2.path().join("hdr.lib/include")).unwrap();
+        std::fs::write(
+            app2.join("cmod.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"binary\"\nsystem_libs = [\"hdr\"]\n\n\
+             [dependencies]\nhdrlib = { path = \"../hdr.lib\" }\n",
+        )
+        .unwrap();
+        std::fs::write(app2.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        let text2 = export(&app2).unwrap();
+        assert!(
+            text2.contains("add_library(hdr_lib INTERFACE)\n"),
+            "{text2}"
+        );
+        assert!(!text2.contains("add_library(hdr.lib"), "{text2}");
+        assert!(
+            text2.contains("target_link_libraries(app PUBLIC hdr_lib)\n"),
+            "{text2}"
+        );
+        assert!(
+            text2.contains(
+                "target_link_libraries(app PUBLIC \"$<IF:$<BOOL:${MSVC}>,hdr.lib,-lhdr>\")\n"
+            ),
+            "{text2}"
+        );
+        assert_eq!(
+            cmake_system_lib("Bcrypt.LIB"),
+            "\"$<IF:$<BOOL:${MSVC}>,Bcrypt.LIB,-lBcrypt.LIB>\""
+        );
+        assert!(
+            text.contains(
+                "if(APPLE)\n  target_link_libraries(app PUBLIC \
+                 \"$<LINK_LIBRARY:FRAMEWORK,CoreFoundation>\" \
+                 \"$<LINK_LIBRARY:FRAMEWORK,Security>\")\nendif()\n"
+            ),
+            "{text}"
+        );
     }
 
     /// Every placeholder becomes a CMake path: `{root}` and inputs under

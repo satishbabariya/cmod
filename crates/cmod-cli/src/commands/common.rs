@@ -674,6 +674,9 @@ pub struct DepArtifacts {
     /// does not build them but needs their generated headers on disk
     /// (`cmod compile-commands`).
     pub generators: Vec<DepGenerator>,
+    /// The system libraries and frameworks the dependencies need linked
+    /// (ADR 0007), each once.
+    pub link: cmod_build::compiler::LinkLibs,
 }
 
 impl DepArtifacts {
@@ -693,6 +696,7 @@ impl DepArtifacts {
             }
         }
         self.generators.extend(other.generators.clone());
+        self.link.merge(&other.link);
     }
 }
 
@@ -777,6 +781,12 @@ impl PathDepBuilds {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+}
+
+/// The system libraries and frameworks a package's effective `[build]`
+/// names (ADR 0007).
+pub fn link_libs(build: &cmod_core::manifest::Build) -> cmod_build::compiler::LinkLibs {
+    cmod_build::compiler::LinkLibs::new(&build.system_libs, &build.frameworks)
 }
 
 /// The directory of a path dependency declared as `path` by the package in
@@ -1730,9 +1740,11 @@ fn collect_path_deps_of(
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
-        // Include directories, generated headers' first
+        // Include directories, generated headers' first, and what it needs
+        // linked (ADR 0007)
         result.merge(&DepArtifacts {
             include_dirs: exported_include_dirs(&dep_config, &dep_build),
+            link: link_libs(&dep_build),
             ..Default::default()
         });
         if !dep_config.manifest.generate.is_empty() {
@@ -1814,10 +1826,12 @@ pub fn collect_dep_artifacts(
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
-        // Collect include directories, generated headers' first
+        // Collect include directories, generated headers' first, and what
+        // it needs linked (ADR 0007)
         result
             .include_dirs
             .extend(exported_include_dirs(&dep_config, &dep_build));
+        result.link.merge(&link_libs(&dep_build));
         if !dep_config.manifest.generate.is_empty() {
             result.generators.push(DepGenerator {
                 root: dep_dir.clone(),

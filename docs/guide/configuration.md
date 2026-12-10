@@ -193,11 +193,51 @@ exclude = ["*_test.cc"]  # Glob patterns to exclude from source discovery
 include_dirs = ["include/", "third_party/"]  # Additional include directories
 extra_flags = ["-Wall", "-Wextra"]           # Extra compiler flags
 assembly = ["arch/*.S"]  # Assembly files to build (default: none)
+system_libs = ["m"]      # System libraries to link (default: none)
+frameworks = ["CoreFoundation"]  # Apple frameworks to link (default: none)
 ```
 
-`sources`, `exclude`, `include_dirs`, `extra_flags` and `assembly` can also
-depend on the platform, the profile, the compiler or a feature: see
+`sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`,
+`system_libs` and `frameworks` can also depend on the platform, the
+profile, the compiler or a feature: see
 [Conditional build settings](#conditional-build-settings).
+
+### System libraries and frameworks
+
+A library that calls into a system library names it, and cmod links it
+into every executable, shared library and test that uses the library,
+directly or through other packages (ADR 0007):
+
+```toml
+[build]
+frameworks = ["CoreFoundation"]     # -framework CoreFoundation, on Apple targets only
+
+[target.'cfg(target_os = "linux")'.build]
+system_libs = ["dl"]                # -ldl
+
+[target.'cfg(windows)'.build]
+system_libs = ["bcrypt"]            # bcrypt.lib with MSVC, -lbcrypt otherwise
+```
+
+- `system_libs` are found on the linker's own search path; they are not
+  cmod packages. Each is linked on every target its table applies to, so
+  put a platform's libraries in a `[target.'cfg(...)'.build]` block.
+- `frameworks` are linked only when building for an Apple platform and
+  ignored elsewhere, so they can go in plain `[build]`.
+- Each entry is a name, not a flag: it starts with a letter, a digit or
+  `_`, and holds only letters, digits and `_ . + -`. Anything else, such as
+  `-Wl,...` or a path, stops the manifest from loading.
+- They come after every object and archive on the link line, each once.
+  With GNU ld they join the archives' `--start-group`, so the order in which
+  packages name them does not matter.
+  A static library links nothing itself: it passes them on to whatever
+  links it, as a package with nothing to compile does.
+- Changing either list relinks; it never recompiles.
+- `cmod emit-cmake` writes them as `target_link_libraries(... PUBLIC ...)`,
+  each library spelled out (`-l<name>`, or `<name>.lib` with MSVC), the
+  frameworks inside `if(APPLE)`.
+- Older cmod versions ignore both keys in `[build]` and reject them in a
+  `[target.*.build]` block.
 
 ### Assembly sources
 

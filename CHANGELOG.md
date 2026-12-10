@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- A manifest that names `system_libs` or `frameworks` in a `[target.*.build]` block needs this version: earlier ones reject the block. In plain `[build]`, earlier versions ignore both keys, so a package can name a framework there without breaking anyone on an older cmod.
+
+### Added
+
+- **System libraries and frameworks** (ADR 0007). `[build] system_libs` and `[build] frameworks` name the system libraries and Apple frameworks that whatever uses a package must link. Both may also appear in `[target.*.build]` blocks.
+  - Every executable, shared library and `cmod test` binary links them for the package and everything it depends on, transitively, packages with nothing to compile included.
+  - Frameworks are linked on Apple targets only.
+  - Each entry must be a plain name, so a dependency cannot pass a linker option.
+  - Changing either list relinks without recompiling.
+  - `cmod emit-cmake` exports them with `target_link_libraries`.
+  - This is what lets a program on macOS link Abseil's time and synchronization code, which needs CoreFoundation.
+
 ### Fixed
 
 - On Windows, `cmod emit-cmake` could write a path outside the exported tree, such as a path dependency's source or a tool's directory, in the verbatim form `//?/C:/...`, which CMake cannot read. It now writes `C:/...` (#194).

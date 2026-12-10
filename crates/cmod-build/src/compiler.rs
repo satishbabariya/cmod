@@ -46,8 +46,16 @@ pub trait CompilerBackend: Send + Sync {
     /// [`CompilerBackend::unit_commands`] as they are.
     fn compile(&self, unit: &CompileUnit<'_>) -> Result<(), CmodError>;
 
-    /// Link object files into a final artifact.
-    fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError>;
+    /// Link object files into a final artifact. An executable or a shared
+    /// library also links `libs` after every input (ADR 0007); a static
+    /// library ignores them.
+    fn link(
+        &self,
+        objects: &[&Path],
+        output: &Path,
+        artifact: &Artifact,
+        libs: &LinkLibs,
+    ) -> Result<(), CmodError>;
 
     /// Which compiler family this backend drives.
     fn kind(&self) -> cmod_core::types::Compiler;
@@ -355,6 +363,74 @@ pub struct TestBinary<'a> {
     pub flags: &'a [String],
     /// Objects and archives linked into the test.
     pub objects: &'a [PathBuf],
+    /// System libraries and frameworks linked after them (ADR 0007).
+    pub libs: &'a LinkLibs,
+}
+
+/// The system libraries and Apple frameworks a link adds after its inputs
+/// (ADR 0007): a package's own `system_libs` and `frameworks`, then its
+/// dependencies', each name once, where it first appears. The names were
+/// checked when the manifests loaded
+/// ([`cmod_core::manifest::check_link_name`]), so none is an option.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkLibs {
+    pub system_libs: Vec<String>,
+    pub frameworks: Vec<String>,
+}
+
+impl LinkLibs {
+    /// The lists of a package's `[build]` (its effective build), each name
+    /// once.
+    pub fn new(system_libs: &[String], frameworks: &[String]) -> Self {
+        let mut libs = LinkLibs::default();
+        libs.merge(&LinkLibs {
+            system_libs: system_libs.to_vec(),
+            frameworks: frameworks.to_vec(),
+        });
+        libs
+    }
+
+    /// Add `other`'s names after these, skipping those already here.
+    pub fn merge(&mut self, other: &LinkLibs) {
+        for name in &other.system_libs {
+            if !self.system_libs.contains(name) {
+                self.system_libs.push(name.clone());
+            }
+        }
+        for name in &other.frameworks {
+            if !self.frameworks.contains(name) {
+                self.frameworks.push(name.clone());
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.system_libs.is_empty() && self.frameworks.is_empty()
+    }
+
+    /// link.exe's arguments: `<name>.lib` for each library (a name that
+    /// already ends in `.lib` as it is). Frameworks never apply.
+    pub fn msvc_args(&self) -> Vec<String> {
+        self.system_libs
+            .iter()
+            .map(|name| {
+                if name.to_ascii_lowercase().ends_with(".lib") {
+                    name.clone()
+                } else {
+                    format!("{}.lib", name)
+                }
+            })
+            .collect()
+    }
+}
+
+/// Whether `target` (the host when `None`) is an Apple platform, whose
+/// links take `-framework` (ADR 0007): its triple's vendor is `apple`.
+pub fn targets_apple(target: Option<&str>) -> bool {
+    match target {
+        Some(triple) => triple.split('-').nth(1) == Some("apple"),
+        None => cfg!(target_vendor = "apple"),
+    }
 }
 
 /// LTO mode for link-time optimization.
@@ -753,7 +829,9 @@ impl CompilerBackend for ClangBackend {
         cmd.arg("-o").arg(test.output).arg(test.source);
         cmd.args(link_inputs(
             test.objects,
+            test.libs,
             links_archives_in_order(self.target.as_deref()),
+            targets_apple(self.target.as_deref()),
         ));
         Ok(cmd)
     }
@@ -783,7 +861,13 @@ impl CompilerBackend for ClangBackend {
         )
     }
 
-    fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError> {
+    fn link(
+        &self,
+        objects: &[&Path],
+        output: &Path,
+        artifact: &Artifact,
+        libs: &LinkLibs,
+    ) -> Result<(), CmodError> {
         let mut cmd = Command::new(&self.clang_path);
         cmd.args(self.common_flags());
 
@@ -825,7 +909,9 @@ impl CompilerBackend for ClangBackend {
         cmd.arg("-o").arg(output);
         cmd.args(link_inputs(
             objects,
+            libs,
             links_archives_in_order(self.target.as_deref()),
+            targets_apple(self.target.as_deref()),
         ));
 
         let status = cmd.status().map_err(|e| CmodError::BuildFailed {
@@ -861,30 +947,59 @@ fn links_archives_in_order(target: Option<&str>) -> bool {
     }
 }
 
-/// The link inputs `objects`, in order, with their static archives wrapped
-/// in `-Wl,--start-group` ... `-Wl,--end-group` when `in_order` (see
-/// [`links_archives_in_order`]) and there are two or more. Dependency
-/// archives are collected dependencies first, so without the group GNU ld
-/// leaves a symbol undefined that only an earlier archive needs from a
-/// later one (#184).
-fn link_inputs<P: AsRef<Path>>(objects: &[P], in_order: bool) -> Vec<std::ffi::OsString> {
-    let is_archive = |p: &P| p.as_ref().extension().and_then(|e| e.to_str()) == Some("a");
-    let first = objects.iter().position(is_archive);
-    let last = objects.iter().rposition(is_archive);
+/// A GCC-style driver's link inputs: `objects` in order, then `-l<name>`
+/// for each of `libs`' system libraries, then, when `apple`,
+/// `-framework <name>` for each framework (ADR 0007).
+///
+/// When `in_order` (see [`links_archives_in_order`]) and there are two or
+/// more static archives and system libraries in all, they are wrapped in
+/// `-Wl,--start-group` ... `-Wl,--end-group`, from the first to the last.
+/// Dependency archives are collected dependencies first, so without the
+/// group GNU ld leaves a symbol undefined that only an earlier archive needs
+/// from a later one (#184); a system library that an archive or another
+/// system library needs is searched again the same way, whatever order the
+/// packages named them in.
+fn link_inputs<P: AsRef<Path>>(
+    objects: &[P],
+    libs: &LinkLibs,
+    in_order: bool,
+    apple: bool,
+) -> Vec<std::ffi::OsString> {
+    let items: Vec<(std::ffi::OsString, bool)> = objects
+        .iter()
+        .map(|p| {
+            let p = p.as_ref();
+            let archive = p.extension().and_then(|e| e.to_str()) == Some("a");
+            (p.as_os_str().to_owned(), archive)
+        })
+        .chain(
+            libs.system_libs
+                .iter()
+                .map(|name| (format!("-l{}", name).into(), true)),
+        )
+        .collect();
+    let first = items.iter().position(|(_, g)| *g);
+    let last = items.iter().rposition(|(_, g)| *g);
     let group = match (first, last) {
-        (Some(f), Some(l)) if in_order && objects.iter().filter(|p| is_archive(p)).count() > 1 => {
+        (Some(f), Some(l)) if in_order && items.iter().filter(|(_, g)| *g).count() > 1 => {
             Some((f, l))
         }
         _ => None,
     };
-    let mut args = Vec::with_capacity(objects.len() + 2);
-    for (i, obj) in objects.iter().enumerate() {
+    let mut args = Vec::with_capacity(items.len() + 2);
+    for (i, (item, _)) in items.into_iter().enumerate() {
         if group.is_some_and(|(f, _)| f == i) {
             args.push("-Wl,--start-group".into());
         }
-        args.push(obj.as_ref().as_os_str().to_owned());
+        args.push(item);
         if group.is_some_and(|(_, l)| l == i) {
             args.push("-Wl,--end-group".into());
+        }
+    }
+    if apple {
+        for name in &libs.frameworks {
+            args.push("-framework".into());
+            args.push(name.into());
         }
     }
     args
@@ -1149,7 +1264,13 @@ impl CompilerBackend for GccBackend {
         Ok(())
     }
 
-    fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError> {
+    fn link(
+        &self,
+        objects: &[&Path],
+        output: &Path,
+        artifact: &Artifact,
+        libs: &LinkLibs,
+    ) -> Result<(), CmodError> {
         match artifact {
             Artifact::StaticLib { .. } => {
                 let obj_only: Vec<&&Path> = objects
@@ -1184,7 +1305,9 @@ impl CompilerBackend for GccBackend {
                 cmd.arg("-o").arg(output);
                 cmd.args(link_inputs(
                     objects,
+                    libs,
                     links_archives_in_order(self.config.target.as_deref()),
+                    targets_apple(self.config.target.as_deref()),
                 ));
                 let status = cmd.status().map_err(|e| CmodError::BuildFailed {
                     reason: format!("linker failed: {}", e),
@@ -1256,7 +1379,9 @@ impl CompilerBackend for GccBackend {
             .arg(test.source)
             .args(link_inputs(
                 test.objects,
+                test.libs,
                 links_archives_in_order(self.config.target.as_deref()),
+                targets_apple(self.config.target.as_deref()),
             ));
         Ok(cmd)
     }
@@ -1484,6 +1609,7 @@ impl MsvcBackend {
         objects: &[&Path],
         output: &Path,
         artifact: &Artifact,
+        libs: &LinkLibs,
     ) -> Option<(&'static str, Vec<String>)> {
         let out = format!("/OUT:{}", output.display());
         let (tool, mut args, inputs): (_, _, Vec<&&Path>) = match artifact {
@@ -1514,6 +1640,9 @@ impl MsvcBackend {
             ),
         };
         args.extend(inputs.iter().map(|p| p.display().to_string()));
+        if tool == "link" {
+            args.extend(libs.msvc_args());
+        }
         Some((tool, args))
     }
 
@@ -1626,8 +1755,14 @@ impl CompilerBackend for MsvcBackend {
         Ok(())
     }
 
-    fn link(&self, objects: &[&Path], output: &Path, artifact: &Artifact) -> Result<(), CmodError> {
-        let Some((tool, args)) = self.link_args(objects, output, artifact) else {
+    fn link(
+        &self,
+        objects: &[&Path],
+        output: &Path,
+        artifact: &Artifact,
+        libs: &LinkLibs,
+    ) -> Result<(), CmodError> {
+        let Some((tool, args)) = self.link_args(objects, output, artifact, libs) else {
             return Ok(());
         };
         if tool == "lib" {
@@ -1824,7 +1959,7 @@ mod tests {
     fn link_inputs_groups_archives_for_gnu_ld() {
         let objects = ["obj/main.o", "deps/b/libb.a", "deps/a/liba.a"].map(Path::new);
         assert_eq!(
-            strs(&link_inputs(&objects, true)),
+            strs(&link_inputs(&objects, &LinkLibs::default(), true, false)),
             [
                 "obj/main.o",
                 "-Wl,--start-group",
@@ -1834,8 +1969,58 @@ mod tests {
             ]
         );
         assert_eq!(
-            strs(&link_inputs(&objects, false)),
+            strs(&link_inputs(&objects, &LinkLibs::default(), false, false)),
             ["obj/main.o", "deps/b/libb.a", "deps/a/liba.a"]
+        );
+    }
+
+    /// ADR 0007: for GNU ld, system libraries join the archives' group, so
+    /// one needed by an archive, or by another system library, is found
+    /// whatever order the packages named them in; with only objects before
+    /// them, two libraries form a group of their own, and one stays alone.
+    #[test]
+    fn link_inputs_groups_system_libraries_with_the_archives() {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let libs = LinkLibs::new(&strings(&["inner", "outer"]), &strings(&["CoreFoundation"]));
+        let objects = ["obj/main.o", "deps/a/liba.a"].map(Path::new);
+        assert_eq!(
+            strs(&link_inputs(&objects, &libs, true, false)),
+            [
+                "obj/main.o",
+                "-Wl,--start-group",
+                "deps/a/liba.a",
+                "-linner",
+                "-louter",
+                "-Wl,--end-group"
+            ]
+        );
+        let objects_only = ["obj/main.o"].map(Path::new);
+        assert_eq!(
+            strs(&link_inputs(&objects_only, &libs, true, false)),
+            [
+                "obj/main.o",
+                "-Wl,--start-group",
+                "-linner",
+                "-louter",
+                "-Wl,--end-group"
+            ]
+        );
+        let one = LinkLibs::new(&strings(&["m"]), &[]);
+        assert_eq!(
+            strs(&link_inputs(&objects_only, &one, true, false)),
+            ["obj/main.o", "-lm"]
+        );
+        // ld64 needs no group; frameworks come last, on Apple only.
+        assert_eq!(
+            strs(&link_inputs(&objects, &libs, false, true)),
+            [
+                "obj/main.o",
+                "deps/a/liba.a",
+                "-linner",
+                "-louter",
+                "-framework",
+                "CoreFoundation"
+            ]
         );
     }
 
@@ -1843,11 +2028,11 @@ mod tests {
     fn link_inputs_leaves_one_archive_alone() {
         let objects = ["obj/main.o", "libb.a", "obj/x.o"].map(Path::new);
         assert_eq!(
-            strs(&link_inputs(&objects, true)),
+            strs(&link_inputs(&objects, &LinkLibs::default(), true, false)),
             ["obj/main.o", "libb.a", "obj/x.o"]
         );
         let none: [&Path; 0] = [];
-        assert!(link_inputs(&none, true).is_empty());
+        assert!(link_inputs(&none, &LinkLibs::default(), true, false).is_empty());
     }
 
     #[test]
@@ -2038,6 +2223,44 @@ mod tests {
         assert!(flags.contains(&"/DFOO=1".to_string()));
     }
 
+    /// ADR 0007: each name once, where it first appears; `-l` for every
+    /// library and `-framework` only on Apple targets.
+    #[test]
+    fn test_link_libs_merge_and_link_inputs() {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut libs = LinkLibs::new(&strings(&["m", "dl", "m"]), &strings(&["Security"]));
+        libs.merge(&LinkLibs::new(
+            &strings(&["pthread", "dl"]),
+            &strings(&["CoreFoundation", "Security"]),
+        ));
+        assert_eq!(libs.system_libs, ["m", "dl", "pthread"]);
+        assert_eq!(libs.frameworks, ["Security", "CoreFoundation"]);
+        let none: [&Path; 0] = [];
+        assert_eq!(
+            strs(&link_inputs(&none, &libs, false, true)),
+            [
+                "-lm",
+                "-ldl",
+                "-lpthread",
+                "-framework",
+                "Security",
+                "-framework",
+                "CoreFoundation"
+            ]
+        );
+        assert_eq!(
+            strs(&link_inputs(&none, &libs, false, false)),
+            ["-lm", "-ldl", "-lpthread"]
+        );
+        assert!(LinkLibs::default().is_empty() && !libs.is_empty());
+
+        assert!(targets_apple(Some("aarch64-apple-darwin")));
+        assert!(targets_apple(Some("arm64-apple-ios17.0")));
+        assert!(!targets_apple(Some("x86_64-unknown-linux-gnu")));
+        assert!(!targets_apple(Some("x86_64-pc-windows-msvc")));
+        assert_eq!(targets_apple(None), cfg!(target_vendor = "apple"));
+    }
+
     #[test]
     fn test_msvc_test_binary_is_a_clear_error() {
         let b = MsvcBackend::from_config(&BackendConfig {
@@ -2051,6 +2274,7 @@ mod tests {
                 bmis: &[],
                 flags: &[],
                 objects: &[],
+                libs: &LinkLibs::default(),
             })
             .unwrap_err()
             .to_string();
@@ -2515,6 +2739,13 @@ mod tests {
             Path::new("other/dep.lib"),
         ];
         let exe = Path::new("build/debug/app");
+        // ADR 0007: system libraries after every input, as `<name>.lib`
+        // (one already named so as it is); frameworks never apply.
+        let libs = LinkLibs::new(
+            &["ws2_32".to_string(), "Bcrypt.LIB".to_string()],
+            &["CoreFoundation".to_string()],
+        );
+        let none = LinkLibs::default();
         let (tool, args) = backend
             .link_args(
                 &objects,
@@ -2522,6 +2753,7 @@ mod tests {
                 &Artifact::Executable {
                     path: exe.to_path_buf(),
                 },
+                &libs,
             )
             .unwrap();
         assert_eq!(tool, "link");
@@ -2533,6 +2765,8 @@ mod tests {
                 "obj/main.o",
                 "dep/build/debug/libdep.a",
                 "other/dep.lib",
+                "ws2_32.lib",
+                "Bcrypt.LIB",
             ]
         );
 
@@ -2544,6 +2778,7 @@ mod tests {
                 &Artifact::SharedLib {
                     path: dll.to_path_buf(),
                 },
+                &none,
             )
             .unwrap();
         assert_eq!(tool, "link");
@@ -2559,6 +2794,7 @@ mod tests {
             ]
         );
 
+        // A static library links nothing: lib.exe gets no libraries.
         let lib = Path::new("build/debug/libapp.a");
         let (tool, args) = backend
             .link_args(
@@ -2567,6 +2803,7 @@ mod tests {
                 &Artifact::StaticLib {
                     path: lib.to_path_buf(),
                 },
+                &libs,
             )
             .unwrap();
         assert_eq!(tool, "lib");
@@ -2579,6 +2816,7 @@ mod tests {
                 &Artifact::StaticLib {
                     path: lib.to_path_buf(),
                 },
+                &none,
             )
             .is_none());
     }

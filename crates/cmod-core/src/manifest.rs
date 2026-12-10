@@ -521,6 +521,30 @@ fn written_twice(output: &str, first: &Writer, second: &Writer) -> String {
     )
 }
 
+/// Why `name` cannot be a `system_libs` or `frameworks` entry (ADR 0007,
+/// section 2): it must start with an ASCII letter, digit or `_`, hold only
+/// ASCII letters, digits and `_ . + -`, and be at most 128 characters, so
+/// it can only become a library or framework name, never a linker option
+/// or a path.
+pub fn check_link_name(name: &str) -> Result<(), &'static str> {
+    let Some(first) = name.chars().next() else {
+        return Err("is empty");
+    };
+    if name.len() > 128 {
+        return Err("is longer than 128 characters");
+    }
+    if !(first.is_ascii_alphanumeric() || first == '_') {
+        return Err("must start with a letter, a digit or `_`");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
+    {
+        return Err("may hold only ASCII letters, digits and `_ . + -`");
+    }
+    Ok(())
+}
+
 /// A configure value as it is written in TOML, for messages.
 fn toml_repr(value: &ConfigValue) -> String {
     match value {
@@ -554,6 +578,12 @@ pub struct TargetBuild {
     /// Assembly file patterns to add (ADR 0005).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assembly: Vec<String>,
+    /// System libraries to add (ADR 0007).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_libs: Vec<String>,
+    /// Apple frameworks to add (ADR 0007).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frameworks: Vec<String>,
     /// Keys a target build block may not set. Loading fails when this is
     /// not empty.
     #[serde(flatten)]
@@ -567,6 +597,8 @@ pub const TARGET_BUILD_KEYS: &[&str] = &[
     "include_dirs",
     "extra_flags",
     "assembly",
+    "system_libs",
+    "frameworks",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -726,6 +758,15 @@ pub struct Build {
     /// directory and against its name. Assembly is never discovered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assembly: Vec<String>,
+    /// System libraries the linker finds on its own path, linked into
+    /// every executable, shared library and test that uses this package
+    /// (ADR 0007): `-l<name>`, or `<name>.lib` with MSVC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_libs: Vec<String>,
+    /// Apple frameworks linked like [`Build::system_libs`], on Apple
+    /// targets only (ADR 0007): `-framework <name>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frameworks: Vec<String>,
     /// Distributed build configuration.
     #[serde(default)]
     pub distributed: Option<DistributedBuildConfig>,
@@ -1108,8 +1149,9 @@ impl Manifest {
 
     /// The checks loading runs, every problem reported at once: the
     /// dependency names ([`crate::types::check_dependency_name`]), the
-    /// `[target.*]` keys ([`Manifest::check_target_keys`]) and the
-    /// generated headers ([`Manifest::check_generate`]).
+    /// `[target.*]` keys ([`Manifest::check_target_keys`]), the
+    /// generated headers ([`Manifest::check_generate`]) and the names of
+    /// system libraries and frameworks ([`Manifest::check_link_names`]).
     pub fn check(&self) -> Result<(), String> {
         let mut errors: Vec<String> = Vec::new();
         // A dependency's name names its checkout directory.
@@ -1130,11 +1172,39 @@ impl Manifest {
         }
         errors.extend(self.check_build_dependencies());
         errors.extend(self.check_generate());
+        errors.extend(self.check_link_names());
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors.join("\n"))
         }
+    }
+
+    /// Every `system_libs` and `frameworks` entry that is not a plain name
+    /// (ADR 0007, section 2), in `[build]` and in each `[target.*.build]`
+    /// block: a fetched package may name a library for its consumers'
+    /// links, never pass the linker an option.
+    pub fn check_link_names(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut check = |at: &str, key: &str, names: &[String]| {
+            for name in names {
+                if let Err(why) = check_link_name(name) {
+                    errors.push(format!("{}: `{}` entry {:?} {}", at, key, name, why));
+                }
+            }
+        };
+        if let Some(build) = &self.build {
+            check("[build]", "system_libs", &build.system_libs);
+            check("[build]", "frameworks", &build.frameworks);
+        }
+        for (key, spec) in &self.target {
+            if let Some(block) = &spec.build {
+                let at = format!("[target.'{}'.build]", key);
+                check(&at, "system_libs", &block.system_libs);
+                check(&at, "frameworks", &block.frameworks);
+            }
+        }
+        errors
     }
 
     /// The `[[generate]]` templates (ADR 0003), in manifest order.
@@ -1710,8 +1780,9 @@ impl Manifest {
     }
 
     /// The `[build]` settings for a build in `ctx`: the base `[build]` table
-    /// with the `sources`, `exclude`, `include_dirs`, `extra_flags` and
-    /// `assembly` of every matching `[target.*.build]` block appended to it.
+    /// with the `sources`, `exclude`, `include_dirs`, `extra_flags`,
+    /// `assembly`, `system_libs` and `frameworks` of every matching
+    /// `[target.*.build]` block appended to it.
     ///
     /// Blocks are applied in the order of their key strings, so the result
     /// does not depend on how the file is laid out. When `[build]` names no
@@ -1743,6 +1814,8 @@ impl Manifest {
                 .extend(block.include_dirs.iter().cloned());
             build.extra_flags.extend(block.extra_flags.iter().cloned());
             build.assembly.extend(block.assembly.iter().cloned());
+            build.system_libs.extend(block.system_libs.iter().cloned());
+            build.frameworks.extend(block.frameworks.iter().cloned());
         }
         inactive.retain(|dir| !build.sources.contains(dir));
         build.inactive_sources = inactive;
@@ -4706,5 +4779,80 @@ mkinc = { git = "https://example.com/mkinc" }"#,
         assert_eq!(expand_placeholders("{gen}", value).unwrap_err(), "no gen");
         assert!(expand_placeholders("{root", value).is_err());
         assert!(expand_placeholders("a}b", value).is_err());
+    }
+
+    // --- system libraries and frameworks (ADR 0007) ---
+
+    /// Matching target blocks add to `[build]`'s lists; others do not.
+    #[test]
+    fn test_target_blocks_add_system_libs_and_frameworks() {
+        let manifest = Manifest::from_str(
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n\
+             [build]\nsystem_libs = [\"m\"]\nframeworks = [\"CoreFoundation\"]\n\n\
+             [target.'cfg(target_os = \"linux\")'.build]\nsystem_libs = [\"dl\"]\n\n\
+             [target.'cfg(target_os = \"macos\")'.build]\nframeworks = [\"Security\"]\n",
+        )
+        .unwrap();
+        let linux = manifest
+            .effective_build(&ctx(
+                "x86_64-unknown-linux-gnu",
+                crate::types::Profile::Debug,
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(linux.system_libs, ["m", "dl"]);
+        assert_eq!(linux.frameworks, ["CoreFoundation"]);
+        let mac = manifest
+            .effective_build(&ctx(
+                "aarch64-apple-darwin",
+                crate::types::Profile::Debug,
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(mac.system_libs, ["m"]);
+        assert_eq!(mac.frameworks, ["CoreFoundation", "Security"]);
+    }
+
+    /// A name that could be a linker option or a path stops the manifest
+    /// from loading, naming the table, the key and the entry.
+    #[test]
+    fn test_system_libs_and_frameworks_must_be_plain_names() {
+        for ok in ["m", "ws2_32", "stdc++", "Bcrypt.lib", "c++abi", "_x", "9p"] {
+            assert!(check_link_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-Wl,-rpath,/tmp",
+            "-framework",
+            " m",
+            "m ",
+            "a b",
+            "../evil",
+            "/usr/lib/libz.a",
+            "C:\\x.lib",
+            ":libfoo.a",
+            "/ENTRY:main",
+            "x=y",
+            "\u{e9}",
+        ] {
+            assert!(check_link_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_link_name(&"a".repeat(129)).is_err());
+
+        let err = Manifest::from_str(
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n\
+             [build]\nsystem_libs = [\"-Wl,--wrap=malloc\"]\n\n\
+             [target.'cfg(unix)'.build]\nframeworks = [\"../Evil\"]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("[build]: `system_libs` entry \"-Wl,--wrap=malloc\" must start with"),
+            "{err}"
+        );
+        assert!(
+            err.contains("[target.'cfg(unix)'.build]: `frameworks` entry \"../Evil\""),
+            "{err}"
+        );
     }
 }

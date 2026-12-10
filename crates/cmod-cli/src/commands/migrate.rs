@@ -290,6 +290,8 @@ fn build_manifest(info: &CmakeInfo, name: &str, layout: &Layout) -> Manifest {
         sources: layout.sources.clone(),
         exclude: layout.exclude.clone(),
         assembly: Vec::new(),
+        system_libs: Vec::new(),
+        frameworks: Vec::new(),
         distributed: None,
         inactive_sources: Vec::new(),
     });

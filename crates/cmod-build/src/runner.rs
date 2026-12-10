@@ -197,6 +197,10 @@ pub struct BuildRunner {
     extra_pcm_paths: HashMap<String, PathBuf>,
     /// Extra object files to link (e.g., from workspace dependencies).
     extra_obj_paths: Vec<PathBuf>,
+    /// System libraries and frameworks an executable or shared library
+    /// links after its inputs: the package's and its dependencies'
+    /// (ADR 0007).
+    link_libs: crate::compiler::LinkLibs,
     /// Memoized `clang --version` result (populated lazily).
     compiler_version_cache: std::sync::OnceLock<String>,
     /// Directories containing precompiled BMI packages to check before compiling.
@@ -257,6 +261,7 @@ impl BuildRunner {
             max_jobs: 0,
             extra_pcm_paths: HashMap::new(),
             extra_obj_paths: Vec::new(),
+            link_libs: Default::default(),
             compiler_version_cache: std::sync::OnceLock::new(),
             bmi_dirs: Vec::new(),
             shell: None,
@@ -333,6 +338,12 @@ impl BuildRunner {
     /// Add extra object files to link (e.g., from workspace dependencies).
     pub fn with_extra_obj_paths(mut self, objs: Vec<PathBuf>) -> Self {
         self.extra_obj_paths = objs;
+        self
+    }
+
+    /// The system libraries and frameworks to link (ADR 0007).
+    pub fn with_link_libs(mut self, libs: crate::compiler::LinkLibs) -> Self {
+        self.link_libs = libs;
         self
     }
 
@@ -1456,7 +1467,8 @@ impl BuildRunner {
                     },
                 };
 
-                self.backend.link(&obj_refs, output, &artifact)?;
+                self.backend
+                    .link(&obj_refs, output, &artifact, &self.link_libs)?;
 
                 self.emit("Linked", output.display());
                 Ok((
@@ -1469,8 +1481,9 @@ impl BuildRunner {
 
     /// Hash of everything a link of `plan` reads: the objects (by the
     /// output hashes `state` recorded for the nodes that wrote them), the
-    /// dependency objects and archives linked in, the configuration and the
-    /// output path. `None` when an object's hash is unknown.
+    /// dependency objects and archives linked in, the system libraries and
+    /// frameworks, the configuration and the output path. `None` when an
+    /// object's hash is unknown.
     fn link_key(&self, plan: &BuildPlan, state: &BuildState, flags_hash: &str) -> Option<String> {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -1500,6 +1513,11 @@ impl BuildRunner {
             for obj in &self.extra_obj_paths {
                 hasher.update(obj.to_string_lossy().as_bytes());
                 hasher.update(self.hash_input(obj)?.as_bytes());
+            }
+            // Only when there are some, so a package without them keeps
+            // the key an earlier cmod recorded (ADR 0007).
+            if !self.link_libs.is_empty() {
+                hasher.update(format!("libs={:?}", self.link_libs).as_bytes());
             }
         }
         Some(format!("{:x}", hasher.finalize()))
