@@ -275,7 +275,9 @@ impl BuildPlan {
                 .unwrap_or_else(|| "output".to_string());
 
             let link_output = match build_type {
-                BuildType::Binary => build_dir.join(sanitize_name(&output_name)),
+                BuildType::Binary => {
+                    build_dir.join(binary_file_name(&sanitize_name(&output_name), target))
+                }
                 BuildType::StaticLib => {
                     build_dir.join(format!("lib{}.a", sanitize_name(&output_name)))
                 }
@@ -535,6 +537,17 @@ pub struct CompileCommand {
 }
 
 /// Determine the shared library file extension from a target triple.
+/// The file name of a program called `name` built for `target`: with
+/// `.exe` on Windows, where Explorer, `cmd` and PowerShell run a program
+/// only by that extension, as CMake and Cargo name them.
+pub fn binary_file_name(name: &str, target: &str) -> String {
+    if target.contains("windows") {
+        format!("{}.exe", name)
+    } else {
+        name.to_string()
+    }
+}
+
 fn shared_lib_extension(target: &str) -> &'static str {
     if target.contains("apple") || target.contains("darwin") {
         "dylib"
@@ -655,6 +668,63 @@ mod tests {
             "pcm",
         )
         .unwrap()
+    }
+
+    /// A program built for Windows is `<name>.exe`, elsewhere `<name>`;
+    /// libraries keep their names.
+    #[test]
+    fn test_binary_is_exe_on_windows_targets() {
+        let mut graph = ModuleGraph::new();
+        graph.add_node(ModuleNode {
+            id: "u0".to_string(),
+            name: "main".to_string(),
+            kind: ModuleUnitKind::LegacyUnit,
+            source: PathBuf::from("src/main.cpp"),
+            package: "app".to_string(),
+            imports: vec![],
+            partition_of: None,
+        });
+        let link_output = |target: &str, build_type| {
+            let plan = BuildPlan::from_graph(
+                &graph,
+                Path::new("build"),
+                target,
+                Profile::Debug,
+                build_type,
+                Some("my.app"),
+                "pcm",
+            )
+            .unwrap();
+            let link = plan
+                .nodes
+                .iter()
+                .find(|n| n.kind == NodeKind::Link)
+                .unwrap();
+            link.outputs[0].clone()
+        };
+        let win = "x86_64-pc-windows-msvc";
+        assert_eq!(
+            link_output(win, BuildType::Binary),
+            Path::new("build").join("my_app.exe")
+        );
+        assert_eq!(
+            link_output("aarch64-pc-windows-msvc", BuildType::Binary),
+            Path::new("build").join("my_app.exe")
+        );
+        assert_eq!(
+            link_output("x86_64-unknown-linux-gnu", BuildType::Binary),
+            Path::new("build").join("my_app")
+        );
+        assert_eq!(
+            link_output("arm64-apple-darwin", BuildType::Binary),
+            Path::new("build").join("my_app")
+        );
+        assert_eq!(
+            link_output(win, BuildType::StaticLib),
+            Path::new("build").join("libmy_app.a")
+        );
+        assert_eq!(binary_file_name("t", win), "t.exe");
+        assert_eq!(binary_file_name("t", "x86_64-unknown-linux-gnu"), "t");
     }
 
     /// #176: the object of a source since removed is pruned. The sources
