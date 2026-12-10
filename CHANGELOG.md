@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.13] - 2026-12-10
+
+LLVM's `llvm-tblgen` now builds with MSVC on Windows, from the cmod-ecosystem port. All 14 of its outputs match those of the tool CMake builds from upstream with MSVC, and a project can use it as a host build dependency there too. Getting there fixed two Windows gaps in cmod: programs are now named `<name>.exe`, and MSVC release builds define `NDEBUG`. The README now shows how to install cmod on Windows.
+
+### Added
+
+- **Installing on Windows** is documented in the README: PowerShell steps that download a release zip and put `cmod.exe` on the user `Path`. `install.sh` now points Windows users there. The llvm-tblgen port's CI runs these exact steps.
+
 ### Fixed
 
 - **MSVC release builds define `NDEBUG`**, as Clang and GCC builds do, so `assert` is off in them. The MSVC backend also honours `[build] optimization` now: `size` is `/O1`, `release` and `speed` are `/O2`, and `debug` is `/Od`. Before, it used the profile alone and never defined `NDEBUG`.
