@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **MSVC release builds define `NDEBUG`**, as Clang and GCC builds do, so `assert` is off in them. The MSVC backend also honours `[build] optimization` now: `size` is `/O1`, `release` and `speed` are `/O2`, and `debug` is `/Od`. Before, it used the profile alone and never defined `NDEBUG`.
+- **Programs built for Windows are named `<name>.exe`**, as CMake and Cargo name them, and test binaries too. Before, a binary was written without an extension: Git Bash could run it, but Explorer, `cmd` and PowerShell could not. `cmod run` and code generator tools find either name, so a build directory from an earlier version keeps working.
 
 ## [0.1.0-alpha.12] - 2026-12-10
 

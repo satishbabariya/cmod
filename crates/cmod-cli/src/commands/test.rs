@@ -512,8 +512,9 @@ fn compile_tests(
     let compiler_version = backend.version();
     let mut jobs = Vec::new();
     let names = test_names(&config.root, test_sources);
+    let target = super::build::build_triple(config);
     for (test_source, (test_name, binary_name)) in test_sources.iter().zip(names) {
-        let test_binary = build_dir.join(binary_name);
+        let test_binary = build_dir.join(cmod_build::plan::binary_file_name(&binary_name, &target));
         let test = TestBinary {
             source: test_source,
             output: &test_binary,
