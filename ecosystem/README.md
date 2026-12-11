@@ -34,8 +34,18 @@ ECOSYSTEM_PORTS_DIR=~/src/ports scripts/ecosystem-check.sh target/debug/cmod abs
 
 It needs git, network access to github.com, and a Clang that builds C++20
 modules (`CXX`, and `SCAN_DEPS` for `clang-scan-deps`).
-`ECOSYSTEM_COMPILER=gcc` switches the programs to GCC.
+`ECOSYSTEM_COMPILER=gcc` switches the programs to GCC, and
+`ECOSYSTEM_COMPILER=msvc` to MSVC: run it from Git Bash inside a Visual
+Studio developer environment, where `cl`, `link` and `lib` are on `PATH`.
+The `Ecosystem` workflow runs every program on Linux (Clang 18), macOS
+(LLVM Clang) and Windows (MSVC).
 
 Abseil and protobuf link on macOS only with cmod 0.1.0-alpha.12 or later:
 Abseil names CoreFoundation with `[build] frameworks` (ADR 0007), which
 earlier versions ignore.
+
+With MSVC, the programs need cmod 0.1.0-alpha.15 or later. fmt and spdlog
+pass `/utf-8` and spdlog's definitions to their users with `public_flags`
+and `public_defines` (ADR 0008), Abseil's archive is made through a
+response file, and Catch2's `main()` comes from a library, which links as
+a console program.

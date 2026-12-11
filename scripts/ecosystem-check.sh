@@ -56,6 +56,7 @@ check() { # check <consumer>: fails on the first problem
   out=$(./build/debug/consumer 2>&1 | tr -d '\r')
   echo "$out"
   while IFS= read -r line; do
+    line=${line%$'\r'} # Git for Windows may check expected.txt out with CRLF
     if ! printf '%s\n' "$out" | grep -qxF -- "$line"; then
       echo "::error::$name: the output lacks the line: $line"
       return 1

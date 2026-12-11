@@ -114,8 +114,9 @@ Releases follow a branch + changelog pattern (maintainers only):
    - `scripts/ecosystem-check.sh target/release/cmod`: every
      [cmod-ecosystem](https://github.com/cmod-ecosystem) port added to a new
      project, with a program that must print what `ecosystem/*/expected.txt`
-     says (see `ecosystem/README.md`). The `Ecosystem` workflow runs the same
-     check on Linux and macOS.
+     says (see `ecosystem/README.md`). Run the `Ecosystem` workflow on the
+     release branch too: it runs the same check on Linux, macOS and Windows
+     (MSVC), with cmod built from the branch.
    - Windows, and the other platforms again: run the `check` workflow of
      [cmod-ecosystem/llvm-tblgen](https://github.com/cmod-ecosystem/llvm-tblgen)
      with `cmod_ref` set to the commit to be tagged. It builds cmod from that
@@ -126,8 +127,9 @@ Releases follow a branch + changelog pattern (maintainers only):
 4. Tag `vX.Y.Z` on `main` — the tag triggers the `Release` workflow, which
    builds and publishes multi-platform binaries. Then install the published
    binary with `install.sh` and run the first two checks again. Run the
-   llvm-tblgen `check` workflow again with `cmod_version` set to the tag: on
-   Windows it installs cmod with the README's PowerShell steps.
+   `Ecosystem` workflow and the llvm-tblgen `check` workflow again with
+   `cmod_version` set to the tag: on Windows both install cmod with the
+   README's PowerShell steps.
 
 ## RFCs
 
