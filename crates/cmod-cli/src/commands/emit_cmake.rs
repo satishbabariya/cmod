@@ -92,6 +92,9 @@ struct Package {
     /// (ADR 0007).
     system_libs: Vec<String>,
     frameworks: Vec<String>,
+    /// Definitions and flags it and its dependents compile with (ADR 0008).
+    public_defines: Vec<String>,
+    public_flags: Vec<String>,
     /// Directories of the packages it depends on.
     deps: Vec<PathBuf>,
     /// Its `[[generate]]` headers, for CMake's `configure_file`.
@@ -478,6 +481,8 @@ impl<'a> PackageGraph<'a> {
                 extra_flags: Vec::new(),
                 system_libs: Vec::new(),
                 frameworks: Vec::new(),
+                public_defines: Vec::new(),
+                public_flags: Vec::new(),
                 deps,
                 generated: Vec::new(),
                 steps,
@@ -543,6 +548,8 @@ impl<'a> PackageGraph<'a> {
             extra_flags: build.extra_flags.clone(),
             system_libs: link.system_libs,
             frameworks: link.frameworks,
+            public_defines: build.public_defines.clone(),
+            public_flags: build.public_flags.clone(),
             deps,
             generated: generated_headers(config, &cfg)?,
             steps,
@@ -814,6 +821,34 @@ impl<'a> PackageGraph<'a> {
                     .map(|f| format!("\"$<LINK_LIBRARY:FRAMEWORK,{}>\"", f))
                     .collect::<Vec<_>>()
                     .join(" ")
+            ));
+        }
+        // ADR 0008: passed on to dependents, as cmod does. A flag goes only
+        // to the compilers cmod gives it.
+        if !p.public_defines.is_empty() {
+            out.push_str(&format!(
+                "target_compile_definitions({} {} {})\n",
+                p.target,
+                link,
+                p.public_defines
+                    .iter()
+                    .map(|d| cmake_quote(d))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        let flags: Vec<String> = p
+            .public_flags
+            .iter()
+            .filter_map(|f| cmod_core::manifest::public_flag(f))
+            .map(cmake_public_flag)
+            .collect();
+        if !flags.is_empty() {
+            out.push_str(&format!(
+                "target_compile_options({} {} {})\n",
+                p.target,
+                link,
+                flags.join(" ")
             ));
         }
         match targets.stems.get(p.dir.as_path()) {
@@ -1094,6 +1129,26 @@ impl Languages {
 /// `flag` for C and C++ units only, as one quoted CMake argument:
 /// `"$<$<COMPILE_LANGUAGE:C,CXX>:flag>"`, with what would end the
 /// argument or the generator expression escaped.
+/// A `public_flags` entry (ADR 0008) for CMake: as it is when every
+/// compiler gets it, else inside `$<CXX_COMPILER_ID:...>` for those that do.
+fn cmake_public_flag(flag: &cmod_core::manifest::PublicFlag) -> String {
+    use cmod_core::types::Compiler;
+    let ids: Vec<&str> = flag
+        .compilers
+        .iter()
+        .map(|c| match c {
+            Compiler::Clang => "Clang,AppleClang",
+            Compiler::Gcc => "GNU",
+            Compiler::Msvc => "MSVC",
+        })
+        .collect();
+    if flag.compilers.len() == 3 {
+        cmake_quote(flag.flag)
+    } else {
+        format!("\"$<$<CXX_COMPILER_ID:{}>:{}>\"", ids.join(","), flag.flag)
+    }
+}
+
 fn c_and_cxx_only(flag: &str) -> String {
     let text = flag
         .replace('\\', "\\\\")
@@ -1622,6 +1677,48 @@ mod tests {
     /// ADR 0007: a package's system libraries and frameworks are linked
     /// `PUBLIC` (`INTERFACE` for a header-only one), the frameworks on
     /// Apple platforms only.
+    #[test]
+    fn test_public_defines_and_flags_are_passed_on() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = tmp.path().join("app");
+        let hdr = tmp.path().join("hdr");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(hdr.join("include")).unwrap();
+        std::fs::write(
+            app.join("cmod.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"binary\"\npublic_defines = [\"APP=1\"]\n\n\
+             [dependencies]\nhdr = { path = \"../hdr\" }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        std::fs::write(
+            hdr.join("cmod.toml"),
+            "[package]\nname = \"hdr\"\nversion = \"0.1.0\"\n\n\
+             [build]\ntype = \"static-lib\"\ninclude_dirs = [\"include\"]\n\
+             public_defines = [\"HDR_ON\", \"HDR_NAME=\\\"x\\\"\"]\npublic_flags = [\"/utf-8\"]\n",
+        )
+        .unwrap();
+
+        let text = export(&app).unwrap();
+        assert!(
+            text.contains(
+                "target_compile_definitions(hdr INTERFACE HDR_ON \"HDR_NAME=\\\"x\\\"\")\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "target_compile_options(hdr INTERFACE \"$<$<CXX_COMPILER_ID:MSVC>:/utf-8>\")\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("target_compile_definitions(app PUBLIC APP=1)\n"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn test_system_libs_and_frameworks_are_linked_publicly() {
         let tmp = tempfile::TempDir::new().unwrap();

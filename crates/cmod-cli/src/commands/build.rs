@@ -832,6 +832,8 @@ pub(crate) fn build_module(
             .extra_flags
             .push(format!("-I{}", inc_dir.display()));
     }
+    // And the defines and flags they pass on (ADR 0008)
+    super::common::add_flags(&mut backend_cfg.extra_flags, &dep_artifacts.compile_flags);
     note_masm_flags(&backend_cfg, &compiler_kind, &assembly, shell);
     let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
     super::common::check_assembler(&config.root, &config.manifest, backend.as_ref(), &assembly)?;
@@ -1071,6 +1073,8 @@ fn build_path_dependencies(
         // What it needs linked into its consumers' links (ADR 0007), even
         // with nothing to compile
         own.link = super::common::link_libs(&dep_pkg.build);
+        // And the defines and flags it passes to them (ADR 0008)
+        own.compile_flags = super::common::public_flags(&dep_config, &dep_pkg.build);
 
         // Load the path dep's own lockfile so its git dependencies get built.
         // A host tool links its git packages itself (`build_module`).
@@ -1293,6 +1297,11 @@ fn build_vendored_dependencies(
         artifacts
             .link
             .merge(&super::common::link_libs(&dep_pkg.build));
+        // And the defines and flags it passes to them (ADR 0008)
+        super::common::add_flags(
+            &mut artifacts.compile_flags,
+            &super::common::public_flags(&dep_config, &dep_pkg.build),
+        );
 
         // Generated headers, before anything scans the sources (a package
         // without sources can still generate headers its consumers use).
@@ -1376,6 +1385,8 @@ fn build_vendored_dependencies(
                     .push(format!("-I{}", inc_dir.display()));
             }
         }
+        // And the defines and flags they pass on, its own included (ADR 0008)
+        super::common::add_flags(&mut backend_cfg.extra_flags, &artifacts.compile_flags);
         let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
         super::common::check_assembler(
             &dep_config.root,
@@ -1523,8 +1534,9 @@ pub(crate) struct MemberBuild {
 /// `[build]`; the member's own `[target.*.build]` blocks are evaluated in
 /// that context with the member's features
 /// ([`super::common::PackageCfg::member_cfg`]: its defaults and what the
-/// members depending on it ask for). `git_include_dirs` are the git
-/// dependencies' include directories; `upstream_include_dirs` the include
+/// members depending on it ask for). `git` are the git dependencies'
+/// artifacts, whose include directories and public flags (ADR 0008) its
+/// compiles get; `upstream_include_dirs` the include
 /// directories of the members already set up
 /// ([`MemberBuild::include_dirs`]).
 ///
@@ -1537,7 +1549,7 @@ pub(crate) fn member_build(
     root: &super::common::PackageCfg,
     ws: &WorkspaceManager,
     member: &cmod_workspace::workspace::WorkspaceMember,
-    git_include_dirs: &[std::path::PathBuf],
+    git: &super::common::DepArtifacts,
     upstream_include_dirs: &std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     shell: &Shell,
     gen: &Generation<'_>,
@@ -1609,7 +1621,7 @@ pub(crate) fn member_build(
         }
     }
 
-    for inc_dir in git_include_dirs {
+    for inc_dir in &git.include_dirs {
         backend_cfg
             .extra_flags
             .push(format!("-I{}", inc_dir.display()));
@@ -1623,6 +1635,20 @@ pub(crate) fn member_build(
             }
         }
     }
+
+    // Public defines and flags (ADR 0008): its own, then those of the
+    // members it depends on, then the git dependencies'.
+    let mut public = build.public_compile_flags(&compiler_kind);
+    for dep_name in &transitive_deps {
+        if let Some(dep) = ws.members.iter().find(|m| &m.name == dep_name) {
+            let dep_build = dep
+                .manifest
+                .effective_build(&root.member_cfg(&dep.path, &dep.manifest))?;
+            super::common::add_flags(&mut public, &dep_build.public_compile_flags(&compiler_kind));
+        }
+    }
+    super::common::add_flags(&mut public, &git.compile_flags);
+    super::common::add_flags(&mut backend_cfg.extra_flags, &public);
 
     let mut include_dirs: Vec<std::path::PathBuf> = member_gen.into_iter().collect();
     if member_include.is_dir() {
@@ -1790,7 +1816,7 @@ fn build_workspace(
             &root,
             &ws,
             member,
-            &git_dep_artifacts.include_dirs,
+            &git_dep_artifacts,
             &member_include_dirs,
             shell,
             &gen,
@@ -2509,6 +2535,11 @@ pub(crate) fn setup_compiler(
         backend_cfg.extra_flags.push(format!("-I{}", abs.display()));
     }
     backend_cfg.extra_flags.extend(build.extra_flags.clone());
+    // Its public defines and flags apply to its own compiles too (ADR 0008)
+    super::common::add_flags(
+        &mut backend_cfg.extra_flags,
+        &build.public_compile_flags(&compiler_kind),
+    );
 
     // Auto-detect include/ directory (convention)
     let include_dir = config.root.join("include");

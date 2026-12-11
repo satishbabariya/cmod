@@ -195,12 +195,45 @@ extra_flags = ["-Wall", "-Wextra"]           # Extra compiler flags
 assembly = ["arch/*.S"]  # Assembly files to build (default: none)
 system_libs = ["m"]      # System libraries to link (default: none)
 frameworks = ["CoreFoundation"]  # Apple frameworks to link (default: none)
+public_defines = ["MYLIB_SHARED"]  # Defines for it and what uses it (default: none)
+public_flags = ["/utf-8"]          # Flags for it and what uses it (default: none)
 ```
 
 `sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`,
-`system_libs` and `frameworks` can also depend on the platform, the
-profile, the compiler or a feature: see
+`system_libs`, `frameworks`, `public_defines` and `public_flags` can also
+depend on the platform, the profile, the compiler or a feature: see
 [Conditional build settings](#conditional-build-settings).
+
+### Defines and flags for the code that uses a package
+
+`extra_flags` are a package's own. When the code that uses a library
+needs a definition too, because the library's headers test it, the
+library names it in `public_defines`; cmod adds it to the library's own
+compiles and to every compile of a package that uses it, directly or
+through other packages (ADR 0008), as CMake's `PUBLIC` does:
+
+```toml
+[build]
+# spdlog built as a library over an external fmt: its users' compiles must
+# agree, or they build spdlog header-only over its bundled fmt.
+public_defines = ["SPDLOG_COMPILED_LIB", "SPDLOG_FMT_EXTERNAL"]
+# fmt's headers require it with MSVC; Clang and GCC get nothing.
+public_flags = ["/utf-8"]
+```
+
+- `public_defines` entries are `NAME` or `NAME=VALUE`, passed as `-D`.
+  `NAME` is an identifier; `VALUE` has no spaces. Anything else stops the
+  manifest from loading.
+- `public_flags` accepts only flags cmod knows to be safe in every compile
+  of every package that uses the library, each passed only to the
+  compilers that need it. Today that is `/utf-8`, for MSVC. A flag that
+  could add code to those compiles, such as `-include` or `/FI`, is never
+  accepted.
+- Changing either list recompiles the package and everything that uses it.
+- `cmod emit-cmake` writes them as `target_compile_definitions` and
+  `target_compile_options`, `PUBLIC`.
+- Older cmod versions ignore both keys in `[build]` and reject them in a
+  `[target.*.build]` block.
 
 ### System libraries and frameworks
 

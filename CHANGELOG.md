@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A package can pass defines and flags to the code that uses it** (ADR 0008), as CMake's `PUBLIC` compile definitions and options do. `[build] public_defines = ["NAME", "NAME=VALUE"]` reach the package's own compiles and every compile of a package that uses it, directly or through other packages: path, git and workspace dependencies, module interfaces, `cmod test` binaries, host tools and `compile_commands.json`. `public_flags` accepts flags from a fixed list, each passed only to the compilers that need it; today that is `/utf-8`, for MSVC, which fmt's headers require. A flag that could add code to another package's compiles, such as `-include` or `/FI`, is never accepted. Before, `extra_flags` reached only the package's own compiles, so the spdlog port's consumers built spdlog header-only over its bundled fmt instead of calling the compiled library.
+
 ### Fixed
 
 - **MSVC programs are linked as console programs** (`/SUBSYSTEM:CONSOLE`), as CMake links them. `link.exe` infers the subsystem only from a `main()` in the objects it is given, so a program whose `main()` comes from a library, such as Catch2's, failed with `LNK1561: entry point must be defined`. As with CMake's default, a GUI program whose entry point is `WinMain` with no `main()` now fails to link: cmod has no setting for the Windows subsystem yet (CMake's `WIN32`).

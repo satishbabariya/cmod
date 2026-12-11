@@ -444,11 +444,14 @@ fn compile_tests(
     // The package's system libraries and frameworks, then its
     // dependencies' (ADR 0007)
     let mut link = super::common::link_libs(&pkg.build);
+    // And its public defines and flags, then theirs (ADR 0008)
+    let mut public = super::common::public_flags(config, &pkg.build);
 
     // Path dependencies
     let path_dep_artifacts =
         super::common::collect_path_dep_artifacts(config, pkg, backend.bmi_extension())?;
     link.merge(&path_dep_artifacts.link);
+    super::common::add_flags(&mut public, &path_dep_artifacts.compile_flags);
     for (mod_name, pcm_path) in &path_dep_artifacts.pcms {
         bmis.push((mod_name.clone(), pcm_path.clone()));
     }
@@ -464,6 +467,7 @@ fn compile_tests(
         let dep_artifacts =
             super::common::collect_dep_artifacts(config, pkg, &lockfile, backend.bmi_extension())?;
         link.merge(&dep_artifacts.link);
+        super::common::add_flags(&mut public, &dep_artifacts.compile_flags);
 
         for (mod_name, pcm_path) in &dep_artifacts.pcms {
             bmis.push((mod_name.clone(), pcm_path.clone()));
@@ -499,6 +503,7 @@ fn compile_tests(
 
     let flags: Vec<String> = dep_include_flags
         .into_iter()
+        .chain(public)
         .chain(framework_flags)
         .chain(extra_flags)
         .chain(sanitizer_flags)
