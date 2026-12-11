@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **MSVC programs are linked as console programs** (`/SUBSYSTEM:CONSOLE`), as CMake links them. `link.exe` infers the subsystem only from a `main()` in the objects it is given, so a program whose `main()` comes from a library, such as Catch2's, failed with `LNK1561: entry point must be defined`. As with CMake's default, a GUI program whose entry point is `WinMain` with no `main()` now fails to link: cmod has no setting for the Windows subsystem yet (CMake's `WIN32`).
+- **A failed `cl` shows its command-line errors.** `cl` prints compile errors to stdout but errors in its options, such as a GCC flag it does not know, to stderr. cmod showed only stdout, so such a failure printed no reason at all. It now shows both, for `link` and `lib` too.
+
 ## [0.1.0-alpha.14] - 2026-12-10
 
 A project on Windows can now use a git dependency with many sources, such as llvm-tblgen as a host build dependency, from a directory as deep as `C:\Users\<name>\source\repos\<project>`: object names no longer grow with the project's path. The release gate now includes a Windows check.
