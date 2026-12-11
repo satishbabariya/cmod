@@ -5876,6 +5876,8 @@ fn test_e2e_compile_commands_ml64_entry_is_what_the_build_ran() {
     let tool = |banner: &str| {
         format!(
             "#!/bin/sh\nif [ $# -eq 0 ]; then echo '{banner}' >&2; exit 0; fi\n\
+             case \"$1\" in @*) f=${{1#@}}; set --; while IFS= read -r a; do \
+             a=${{a#\\\"}}; set -- \"$@\" \"${{a%\\\"}}\"; done < \"$f\";; esac\n\
              {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{log}'.$$\n\
              for a; do case \"$a\" in /Fo*) : > \"${{a#/Fo}}\";; /OUT:*) : > \"${{a#/OUT:}}\";; esac; done\n",
             log = log.display()
@@ -6102,7 +6104,8 @@ fn test_e2e_gcc_compiles_c_units_as_c() {
 /// #175: an MSVC binary links the archive of its static-lib path
 /// dependency, as a DLL would; the dependency's lib.exe call archives only
 /// its own objects. The toolchain is a set of scripts that log their
-/// arguments and write their outputs, so this runs on any Unix host.
+/// arguments (read from the `@file` that lib and link get) and write their
+/// outputs, so this runs on any Unix host.
 #[cfg(unix)]
 #[test]
 fn test_e2e_msvc_binary_links_static_lib_dependency() {
@@ -6113,6 +6116,8 @@ fn test_e2e_msvc_binary_links_static_lib_dependency() {
     let tool = |banner: &str| {
         format!(
             "#!/bin/sh\nif [ $# -eq 0 ]; then echo '{banner}' >&2; exit 0; fi\n\
+             case \"$1\" in @*) f=${{1#@}}; set --; while IFS= read -r a; do \
+             a=${{a#\\\"}}; set -- \"$@\" \"${{a%\\\"}}\"; done < \"$f\";; esac\n\
              {{ printf '%s\\n' \"$0\" \"$@\"; echo ---; }} >> '{log}'.$$\n\
              for a; do case \"$a\" in /Fo*) : > \"${{a#/Fo}}\";; /OUT:*) : > \"${{a#/OUT:}}\";; esac; done\n",
             log = log.display()

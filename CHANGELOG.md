@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **MSVC programs are linked as console programs** (`/SUBSYSTEM:CONSOLE`), as CMake links them. `link.exe` infers the subsystem only from a `main()` in the objects it is given, so a program whose `main()` comes from a library, such as Catch2's, failed with `LNK1561: entry point must be defined`. As with CMake's default, a GUI program whose entry point is `WinMain` with no `main()` now fails to link: cmod has no setting for the Windows subsystem yet (CMake's `WIN32`).
+- **MSVC builds of large libraries link.** `lib` and `link` now get their arguments in a response file (`@<output>.rsp`), as CMake runs them. A command line on Windows holds at most 32,767 characters, so archiving Abseil's 157 objects from a project in a user's temporary directory failed with `The filename or extension is too long. (os error 206)`.
 - **A failed `cl` shows its command-line errors.** `cl` prints compile errors to stdout but errors in its options, such as a GCC flag it does not know, to stderr. cmod showed only stdout, so such a failure printed no reason at all. It now shows both, for `link` and `lib` too.
 
 ## [0.1.0-alpha.14] - 2026-12-10
