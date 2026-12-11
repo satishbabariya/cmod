@@ -4756,7 +4756,9 @@ fn test_real_consent_a_refused_update_runs_no_new_step() {
 
 /// ADR 0008: `b`'s `public_defines` reach `a`'s compile and, through `a`,
 /// the root's, git packages all; `b` compiles with them too. A package
-/// that does not see them fails with `#error`.
+/// that does not see them fails with `#error`. `z`, which the root also
+/// uses but which does not use `b`, is built after `b` and must not get
+/// them.
 #[test]
 fn test_real_git_public_defines_reach_every_package_that_uses_them() {
     if !has_llvm_clang() {
@@ -4795,6 +4797,19 @@ fn test_real_git_public_defines_reach_every_package_that_uses_them() {
         &[git_dep("b", &b)],
     );
     tag_v1(&a);
+    let z = tmp.path().join("z");
+    write_package(
+        &z,
+        "z",
+        "static-lib",
+        &[(
+            "z.cpp",
+            "#ifdef B_ON\n#error \"b's definitions reached a package that does not use b\"\n\
+             #endif\nint z_f() { return 0; }\n",
+        )],
+        &[],
+    );
+    tag_v1(&z);
     let root = tmp.path().join("root");
     write_package(
         &root,
@@ -4803,15 +4818,22 @@ fn test_real_git_public_defines_reach_every_package_that_uses_them() {
         &[(
             "main.cpp",
             &format!(
-                "{check}#include <cstdio>\nint a_f();\n\
-                 int main() {{ std::printf(\"%d\\n\", a_f() + B_ANSWER - 1); }}\n"
+                "{check}#include <cstdio>\nint a_f();\nint z_f();\n\
+                 int main() {{ std::printf(\"%d\\n\", a_f() + z_f() + B_ANSWER - 1); }}\n"
             ),
         )],
-        &[git_dep("a", &a)],
+        &[git_dep("a", &a), git_dep("z", &z)],
     );
 
-    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted"]);
+    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted", "-v"]);
     assert!(output.status.success(), "{}", stderr(&output));
+    // The check means something only if `z` was built after `b`.
+    let log = format!("{}{}", stdout(&output), stderr(&output));
+    let built = |name: &str| log.find(&format!("deps/{name}/"));
+    assert!(
+        matches!((built("b"), built("z")), (Some(b), Some(z)) if b < z),
+        "{log}"
+    );
     let run = Command::new(root.join("build/debug/root"))
         .output()
         .unwrap();

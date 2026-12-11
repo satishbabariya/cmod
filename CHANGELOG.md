@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A git dependency's public defines and flags reach only the packages that use it** (ADR 0008). Each git dependency was compiled with those of every git package built before it, so whether a package got another's definitions depended on the build order, and adding an unrelated dependency could recompile one. The root still gets all of them: it uses every package.
+
 ## [0.1.0-alpha.15] - 2026-12-11
 
 Every cmod-ecosystem port now builds with MSVC on Windows, and the ecosystem check runs there on every change: all 11 of its programs build from a new project and run, and a second build does nothing. A package can now pass defines, and a short list of flags, to the code that uses it (ADR 0008). The fmt and spdlog ports use it: fmt's users get `/utf-8` with MSVC, and spdlog's users now call its compiled library on every platform instead of building spdlog header-only. MSVC builds also link programs whose `main()` is in a library, archive libraries of a few hundred objects, and say why `cl` rejected its options.
