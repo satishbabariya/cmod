@@ -1320,6 +1320,56 @@ fn test_e2e_workspace_glob_members_link_through_path_dependencies() {
     assert!(run.success());
 }
 
+/// ADR 0008: a workspace member's `public_defines` reach its own compile
+/// and those of the members that use it, and `compile_commands.json` shows
+/// them; `b` imports `a`'s module with them defined, as `a` was built.
+#[test]
+fn test_e2e_workspace_public_defines_reach_the_members_that_use_them() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+    let manifest = root.join("crates/a/cmod.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{text}public_defines = [\"A_ON\", \"A_ANSWER=42\"]\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/a/src/lib.cppm"),
+        "module;\n#ifndef A_ON\n#error \"A_ON did not reach a\"\n#endif\n\
+         export module local.a;\nexport int answer() { return A_ANSWER; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/b/src/main.cpp"),
+        "#ifndef A_ON\n#error \"A_ON did not reach b\"\n#endif\n\
+         import local.a;\nint main() { return answer() == A_ANSWER ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_llvm(root, &["build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let run = Command::new(root.join("build/debug/b/b"))
+        .status()
+        .expect("failed to run built binary");
+    assert!(run.success());
+
+    let cc = run_cmod_with_llvm(root, &["compile-commands"]);
+    assert!(cc.status.success(), "{}", stderr(&cc));
+    let db = fs::read_to_string(root.join("compile_commands.json")).unwrap();
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&db).unwrap();
+    let main = entries
+        .iter()
+        .find(|e| e["file"].as_str().unwrap_or("").ends_with("main.cpp"))
+        .unwrap_or_else(|| panic!("{db}"));
+    assert!(main.to_string().contains("-DA_ON"), "{main}");
+}
+
 /// Removing a member a glob matches excludes it: dropping a `members` entry
 /// would not.
 #[test]

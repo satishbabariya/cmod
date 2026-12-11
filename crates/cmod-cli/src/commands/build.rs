@@ -1225,6 +1225,11 @@ fn build_vendored_dependencies(
     dry_run: &Option<Arc<DryRunReport>>,
 ) -> Result<super::common::DepArtifacts, CmodError> {
     let mut artifacts = super::common::DepArtifacts::default();
+    // Each package's public defines and flags with those of the packages it
+    // depends on, transitively (ADR 0008). Packages come dependencies first,
+    // so a package's dependencies are here before it is.
+    let mut public_of: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
 
     // Find (or fetch, with `find`) a dependency on disk. A dry run only
     // looks: a missing or stale checkout is reported, never cloned or
@@ -1297,11 +1302,17 @@ fn build_vendored_dependencies(
         artifacts
             .link
             .merge(&super::common::link_libs(&dep_pkg.build));
-        // And the defines and flags it passes to them (ADR 0008)
-        super::common::add_flags(
-            &mut artifacts.compile_flags,
-            &super::common::public_flags(&dep_config, &dep_pkg.build),
-        );
+        // And the defines and flags it passes to them (ADR 0008): its own,
+        // then those of the packages it uses. Its own compile gets these,
+        // not those of other packages that happen to be built before it.
+        let mut public = super::common::public_flags(&dep_config, &dep_pkg.build);
+        for dep in &pkg.deps {
+            if let Some(flags) = public_of.get(dep) {
+                super::common::add_flags(&mut public, flags);
+            }
+        }
+        super::common::add_flags(&mut artifacts.compile_flags, &public);
+        public_of.insert(pkg.name.clone(), public.clone());
 
         // Generated headers, before anything scans the sources (a package
         // without sources can still generate headers its consumers use).
@@ -1385,8 +1396,9 @@ fn build_vendored_dependencies(
                     .push(format!("-I{}", inc_dir.display()));
             }
         }
-        // And the defines and flags they pass on, its own included (ADR 0008)
-        super::common::add_flags(&mut backend_cfg.extra_flags, &artifacts.compile_flags);
+        // And the defines and flags of the packages it uses, its own
+        // included (ADR 0008)
+        super::common::add_flags(&mut backend_cfg.extra_flags, &public);
         let backend = cmod_build::compiler::make_backend(compiler_kind, &backend_cfg)?;
         super::common::check_assembler(
             &dep_config.root,
