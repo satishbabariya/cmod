@@ -46,9 +46,18 @@ jobs:
             os: ubuntu-24.04
           - name: macOS arm64, LLVM Clang
             os: macos-latest
+          - name: Windows x86-64, MSVC
+            os: windows-latest
+            compiler: msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      ECOSYSTEM_COMPILER: ${{ matrix.compiler || 'clang' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install the compiler
+        if: runner.os != 'Windows'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update -q && sudo apt-get install -y -q clang-18 clang-tools-18
@@ -68,21 +77,49 @@ jobs:
           shared-key: stable
           save-if: false
       - name: Build cmod
-        if: inputs.cmod_version == ''
+        if: inputs.cmod_version == '' && runner.os != 'Windows'
         run: |
           cargo build -p cmod-cli
           echo "CMOD=$GITHUB_WORKSPACE/target/debug/cmod" >> "$GITHUB_ENV"
+      # In PowerShell, as ci.yml builds it: Git Bash's perl cannot configure
+      # the vendored OpenSSL. And before the Visual Studio environment, where
+      # Git's `link` can shadow link.exe.
+      - name: Build cmod (Windows)
+        if: inputs.cmod_version == '' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build -p cmod-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Forward slashes, for the bash steps.
+          Add-Content -Path $env:GITHUB_ENV -Value ("CMOD=" + ($env:GITHUB_WORKSPACE -replace '\\', '/') + "/target/debug/cmod.exe")
       - name: Install the cmod release
-        if: inputs.cmod_version != ''
+        if: inputs.cmod_version != '' && runner.os != 'Windows'
         env:
           CMOD_VERSION: ${{ inputs.cmod_version }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           sh ./install.sh --version "$CMOD_VERSION"
           echo "CMOD=$HOME/.cmod/bin/cmod" >> "$GITHUB_ENV"
+      # The steps README.md gives for Windows, as a user runs them.
+      - name: Install the cmod release as README.md says (Windows)
+        if: inputs.cmod_version != '' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CMOD_VERSION: ${{ inputs.cmod_version }}
+        run: |
+          $v = "$env:CMOD_VERSION"
+          $zip = "cmod-$v-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest "https://github.com/satishbabariya/cmod/releases/download/$v/$zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$HOME\.cmod\bin" -Force
+          Remove-Item $zip
+          Add-Content -Path $env:GITHUB_ENV -Value ("CMOD=" + ($HOME -replace '\\', '/') + "/.cmod/bin/cmod.exe")
+      - name: Enter the Visual Studio environment
+        if: matrix.compiler == 'msvc'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       - name: Use the ports
         env:
           ECOSYSTEM_BRANCH: ${{ inputs.ports_branch }}
         run: |
-          "$CMOD" --version && "$CXX" --version | head -1
+          "$CMOD" --version
+          if [ "$ECOSYSTEM_COMPILER" = msvc ]; then (cl 2>&1 | head -1) || true; else "$CXX" --version | head -1; fi
           ./scripts/ecosystem-check.sh "$CMOD"
