@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A git dependency's public defines and flags reach only the packages that use it** (ADR 0008). Each git dependency was compiled with those of every git package built before it, so whether a package got another's definitions depended on the build order, and adding an unrelated dependency could recompile one. The root still gets all of them: it uses every package.
+- **A git dependency is compiled with the public defines and flags of only the git packages it depends on** (ADR 0008), from the lock's dependency edges. Each was compiled with those of every git package built before it, so whether a package got another's definitions depended on the build order, and adding an unrelated dependency could recompile one. The root and workspace members still get those of every git package in the build.
 
 ## [0.1.0-alpha.15] - 2026-12-11
 
