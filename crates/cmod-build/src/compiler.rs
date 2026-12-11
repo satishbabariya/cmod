@@ -1703,6 +1703,51 @@ impl MsvcBackend {
     }
 }
 
+/// `args` as a response file for `lib` or `link` (`@file`): one argument a
+/// line, quoted as the Microsoft C runtime splits a command line when it
+/// holds a space, a tab or a quote, or is empty. ASCII text stays as it is;
+/// anything else is written as UTF-16LE with a byte-order mark, the
+/// encoding the tools read for a Unicode response file.
+fn msvc_response_file(args: &[String]) -> Vec<u8> {
+    let text: String = args
+        .iter()
+        .map(|arg| format!("{}\n", msvc_quote(arg)))
+        .collect();
+    if text.is_ascii() {
+        return text.into_bytes();
+    }
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
+}
+
+/// `arg` quoted for the Microsoft C runtime's command-line splitting: as it
+/// is when it needs no quotes, else in quotes, with each quote escaped and
+/// the backslashes before a quote doubled.
+fn msvc_quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if c == '"' {
+            out.push_str(&"\\".repeat(2 * backslashes + 1));
+        } else {
+            out.push_str(&"\\".repeat(backslashes));
+        }
+        out.push(c);
+        backslashes = 0;
+    }
+    out.push_str(&"\\".repeat(2 * backslashes));
+    out.push('"');
+    out
+}
+
 /// What an MSVC tool printed: stdout, then stderr, each trimmed.
 fn msvc_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
     [stdout, stderr]
@@ -1784,13 +1829,20 @@ impl CompilerBackend for MsvcBackend {
             let _ = std::fs::remove_file(output);
         }
         let tool_path = self.sibling_tool(tool);
-        let out =
-            Command::new(&tool_path)
-                .args(&args)
-                .output()
-                .map_err(|e| CmodError::BuildFailed {
-                    reason: format!("failed to run {}: {}", tool_path.display(), e),
-                })?;
+        // Through a response file, as CMake runs them: a command line on
+        // Windows holds at most 32,767 characters, which a library of a few
+        // hundred objects under a deep directory passes (os error 206).
+        let rsp = PathBuf::from(format!("{}.rsp", output.display()));
+        if let Some(parent) = rsp.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&rsp, msvc_response_file(&args))?;
+        let out = Command::new(&tool_path)
+            .arg(format!("@{}", rsp.display()))
+            .output()
+            .map_err(|e| CmodError::BuildFailed {
+                reason: format!("failed to run {}: {}", tool_path.display(), e),
+            })?;
         if !out.status.success() {
             return Err(CmodError::BuildFailed {
                 reason: format!(
@@ -2872,6 +2924,35 @@ mod tests {
                 &none,
             )
             .is_none());
+    }
+
+    /// lib and link get their arguments in a response file, quoted as the
+    /// C runtime splits them; non-ASCII text is UTF-16LE with a BOM.
+    #[test]
+    fn test_msvc_response_file_quotes_as_the_c_runtime_splits() {
+        assert_eq!(msvc_quote("/OUT:C:\\b\\libx.a"), "/OUT:C:\\b\\libx.a");
+        assert_eq!(
+            msvc_quote("C:\\Program Files\\x.lib"),
+            "\"C:\\Program Files\\x.lib\""
+        );
+        // Backslashes before the closing quote are doubled...
+        assert_eq!(msvc_quote("C:\\a b\\"), "\"C:\\a b\\\\\"");
+        // ...and before an escaped quote; elsewhere they stay single.
+        assert_eq!(msvc_quote("a\\\"b"), "\"a\\\\\\\"b\"");
+        assert_eq!(msvc_quote(""), "\"\"");
+
+        let ascii = msvc_response_file(&["/nologo".to_string(), "C:\\a b\\x.obj".to_string()]);
+        assert_eq!(ascii, b"/nologo\n\"C:\\a b\\x.obj\"\n");
+        let unicode = msvc_response_file(&["C:\\Users\\Jos\u{e9}\\x.obj".to_string()]);
+        assert_eq!(&unicode[..2], &[0xFF, 0xFE]);
+        let text: Vec<u16> = unicode[2..]
+            .chunks(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(
+            String::from_utf16(&text).unwrap(),
+            "C:\\Users\\Jos\u{e9}\\x.obj\n"
+        );
     }
 
     /// A failed cl's message carries its command-line errors, which it
