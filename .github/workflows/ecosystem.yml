@@ -29,6 +29,9 @@ on:
       ports_branch:
         description: "The ports' branch (default: cmod-support)"
         required: false
+      consumers:
+        description: "Only these consumers, space-separated (default: all of them)"
+        required: false
 
 permissions:
   contents: read
@@ -119,7 +122,9 @@ jobs:
       - name: Use the ports
         env:
           ECOSYSTEM_BRANCH: ${{ inputs.ports_branch }}
+          CONSUMERS: ${{ inputs.consumers }}
         run: |
           "$CMOD" --version
           if [ "$ECOSYSTEM_COMPILER" = msvc ]; then (cl 2>&1 | head -1) || true; else "$CXX" --version | head -1; fi
-          ./scripts/ecosystem-check.sh "$CMOD"
+          # shellcheck disable=SC2086 # one word per consumer
+          ./scripts/ecosystem-check.sh "$CMOD" $CONSUMERS
