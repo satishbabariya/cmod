@@ -4753,3 +4753,67 @@ fn test_real_consent_a_refused_update_runs_no_new_step() {
     assert!(!outside.exists());
     assert_eq!(run_app(&app), "mul=2");
 }
+
+/// ADR 0008: `b`'s `public_defines` reach `a`'s compile and, through `a`,
+/// the root's, git packages all; `b` compiles with them too. A package
+/// that does not see them fails with `#error`.
+#[test]
+fn test_real_git_public_defines_reach_every_package_that_uses_them() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let check = "#ifndef B_ON\n#error \"B_ON did not reach this compile\"\n#endif\n";
+    let b = tmp.path().join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[(
+            "b.cpp",
+            &format!("{check}int b_f() {{ return B_ANSWER - 38; }}\n"),
+        )],
+        &[],
+    );
+    let manifest = fs::read_to_string(b.join("cmod.toml")).unwrap();
+    fs::write(
+        b.join("cmod.toml"),
+        format!("{manifest}public_defines = [\"B_ON\", \"B_ANSWER=40\"]\n"),
+    )
+    .unwrap();
+    tag_v1(&b);
+    let a = tmp.path().join("a");
+    write_package(
+        &a,
+        "a",
+        "static-lib",
+        &[(
+            "a.cpp",
+            &format!("{check}int b_f();\nint a_f() {{ return b_f() + 1; }}\n"),
+        )],
+        &[git_dep("b", &b)],
+    );
+    tag_v1(&a);
+    let root = tmp.path().join("root");
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[(
+            "main.cpp",
+            &format!(
+                "{check}#include <cstdio>\nint a_f();\n\
+                 int main() {{ std::printf(\"%d\\n\", a_f() + B_ANSWER - 1); }}\n"
+            ),
+        )],
+        &[git_dep("a", &a)],
+    );
+
+    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let run = Command::new(root.join("build/debug/root"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+}

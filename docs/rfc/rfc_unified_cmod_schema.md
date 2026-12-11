@@ -74,6 +74,8 @@ exclude = ["*_test.cc", "test/**"]  # Glob patterns to exclude from source disco
 assembly = ["arch/*.S"]             # Assembly files to build (ADR 0005); never discovered
 system_libs = ["m"]                 # System libraries linked into what uses this package (ADR 0007)
 frameworks = ["CoreFoundation"]     # Apple frameworks, linked on Apple targets only (ADR 0007)
+public_defines = ["MYLIB_SHARED"]   # Defines for this package and every package that uses it (ADR 0008)
+public_flags = ["/utf-8"]           # Flags from a fixed list, for it and its users (ADR 0008)
 
 # === Target-Specific Dependencies (ADR 0003) ===
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -338,6 +340,8 @@ name when the key matches:
 | `assembly` | `[build] assembly` (ADR 0005; see "Assembly sources") |
 | `system_libs` | `[build] system_libs` (ADR 0007; see "System Libraries and Frameworks") |
 | `frameworks` | `[build] frameworks` (ADR 0007) |
+| `public_defines` | `[build] public_defines` (ADR 0008; see "Public Defines and Flags") |
+| `public_flags` | `[build] public_flags` (ADR 0008) |
 
 Any other key (`type`, `optimization`, `lto`, `parallel`, `incremental`,
 `distributed`) is an error when the manifest is loaded, naming the block:
@@ -413,6 +417,40 @@ only another platform's files define gets a warning, since building for the
 host would not find it; a file only another platform builds may import any
 platform's modules. The LSP keeps the default context: it describes the
 build the editor's host would run.
+
+## Public Defines and Flags: `public_defines`, `public_flags`
+
+A package names the preprocessor definitions and compiler flags that its
+own compiles and those of every package using it need, as CMake's
+`PUBLIC` compile definitions and options do (ADR 0008):
+
+- **Who gets them.** The package's own compiles, and every compile of a
+  package that depends on it, transitively (path, git and workspace
+  dependencies, packages with nothing to compile, module interfaces as well
+  as implementation units, `cmod test` binaries and host builds of build
+  tools), each once, after the compile's own `extra_flags`. They are in
+  `compile_commands.json`.
+- **`public_defines`** entries are `NAME` or `NAME=VALUE`, passed as
+  `-DNAME[=VALUE]`, which Clang, GCC and `cl` accept. `NAME` starts with an
+  ASCII letter or `_` and holds only ASCII letters, digits and `_` (at most
+  128 characters); `VALUE` holds printable ASCII other than spaces (at most
+  256). Anything else stops the manifest from loading, naming the table,
+  the key and the entry.
+- **`public_flags`** entries come from a fixed list; anything else stops the
+  manifest from loading. A flag reaching every compile of every user could
+  otherwise add code to them (`/FI`, `-include`, `-fplugin=`). Each flag
+  goes only to the compilers the list names:
+
+  | Flag | MSVC | Clang, GCC |
+  |---|---|---|
+  | `/utf-8` | `/utf-8` | nothing (they read and write UTF-8 already) |
+
+- **Rebuilds.** They are compile flags: changing them recompiles the
+  package and everything that uses it. Links do not change.
+- **`cmod emit-cmake`** writes `target_compile_definitions(<target> PUBLIC
+  ...)` and `target_compile_options(<target> PUBLIC ...)` (`INTERFACE` for
+  a package with nothing to compile); a flag for some compilers only is
+  wrapped in `$<$<CXX_COMPILER_ID:...>:...>`.
 
 ## System Libraries and Frameworks: `system_libs`, `frameworks`
 
@@ -805,8 +843,9 @@ target), with `HOST_CXX` or not (ADR 0006, Open question 10).
 4. **Compatibility constraints must be satisfiable**: Toolchain requirements must be compatible
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
-7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`, `system_libs` and `frameworks`**: any other key is an error when the manifest is loaded, naming the block.
+7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`, `system_libs`, `frameworks`, `public_defines` and `public_flags`**: any other key is an error when the manifest is loaded, naming the block.
 13. **`system_libs` and `frameworks` entries are names** (ADR 0007): in `[build]` and every `[target.*.build]` block, an entry that is empty, longer than 128 characters, starts with anything but an ASCII letter, digit or `_`, or holds anything but ASCII letters, digits and `_ . + -` is an error when the manifest is loaded, naming the table, the key and the entry.
+14. **`public_defines` entries are macro definitions and `public_flags` entries come from cmod's list** (ADR 0008): in `[build]` and every `[target.*.build]` block, a define that is not `NAME` or `NAME=VALUE` (see "Public Defines and Flags"), and a flag that is not in the list, is an error when the manifest is loaded, naming the table, the key and the entry.
 10. **`assembly` patterns name assembly files**: every pattern, in `[build]` or any `[target.*.build]` block, must match a file in the source directories of every context, and only `.S`, `.s` or `.asm` files; the files a build assembles must suit its compiler (`.asm` for MSVC, `.S` and `.s` for Clang and GCC). Checked on every build, naming the package, the manifest and the pattern or file.
 11. **`[security] build_tools` entries name one repository each**: in the root manifest, each entry must parse as a repository URL and have no `*`; otherwise the manifest fails to load, naming the entry. A dependency's `[security]` is not read.
 8. **Configure values are booleans, integers or strings**: any other value in `[configure]` or a `[target.*.configure]` block is an error when the manifest is loaded, naming the variable and the table.

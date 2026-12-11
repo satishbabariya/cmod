@@ -521,6 +521,68 @@ fn written_twice(output: &str, first: &Writer, second: &Writer) -> String {
     )
 }
 
+/// A flag a package may pass to the compiles of the packages that use it
+/// (ADR 0008, section 3), and the compilers that get it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicFlag {
+    /// The flag, as a manifest writes it and the compiler receives it.
+    pub flag: &'static str,
+    /// The compilers it is passed to; the others get nothing.
+    pub compilers: &'static [Compiler],
+}
+
+/// The flags `public_flags` accepts (ADR 0008, section 3). Anything that
+/// could add code to a consumer's compile (`/FI`, `-include`, `-fplugin=`)
+/// must never be here.
+pub const PUBLIC_FLAGS: &[PublicFlag] = &[
+    // Sources and the execution character set are UTF-8. Clang and GCC
+    // read and write UTF-8 already.
+    PublicFlag {
+        flag: "/utf-8",
+        compilers: &[Compiler::Msvc],
+    },
+];
+
+/// The [`PUBLIC_FLAGS`] entry for `flag`, if there is one.
+pub fn public_flag(flag: &str) -> Option<&'static PublicFlag> {
+    PUBLIC_FLAGS.iter().find(|f| f.flag == flag)
+}
+
+/// Why `define` cannot be a `public_defines` entry (ADR 0008, section 2).
+/// It must be `NAME` or `NAME=VALUE`: `NAME` an identifier of ASCII
+/// letters, digits and `_` that does not start with a digit, at most 128
+/// characters; `VALUE` printable ASCII without spaces, at most 256. So
+/// `-D<entry>` can only define a macro.
+pub fn check_public_define(define: &str) -> Result<(), &'static str> {
+    let (name, value) = match define.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (define, None),
+    };
+    let Some(first) = name.chars().next() else {
+        return Err("has no macro name");
+    };
+    if name.len() > 128 {
+        return Err("has a name longer than 128 characters");
+    }
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err("must start with a letter or `_`");
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("has a name that holds a character other than ASCII letters, digits and `_`");
+    }
+    if let Some(value) = value {
+        if value.len() > 256 {
+            return Err("has a value longer than 256 characters");
+        }
+        if !value.chars().all(|c| c.is_ascii_graphic()) {
+            return Err(
+                "has a value that holds a space or a character that is not printable ASCII",
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Why `name` cannot be a `system_libs` or `frameworks` entry (ADR 0007,
 /// section 2): it must start with an ASCII letter, digit or `_`, hold only
 /// ASCII letters, digits and `_ . + -`, and be at most 128 characters, so
@@ -584,6 +646,12 @@ pub struct TargetBuild {
     /// Apple frameworks to add (ADR 0007).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frameworks: Vec<String>,
+    /// Public defines to add (ADR 0008).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_defines: Vec<String>,
+    /// Public flags to add (ADR 0008).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_flags: Vec<String>,
     /// Keys a target build block may not set. Loading fails when this is
     /// not empty.
     #[serde(flatten)]
@@ -599,6 +667,8 @@ pub const TARGET_BUILD_KEYS: &[&str] = &[
     "assembly",
     "system_libs",
     "frameworks",
+    "public_defines",
+    "public_flags",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,6 +837,15 @@ pub struct Build {
     /// targets only (ADR 0007): `-framework <name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frameworks: Vec<String>,
+    /// Preprocessor definitions, `NAME` or `NAME=VALUE`, for this
+    /// package's compiles and those of every package that uses it
+    /// (ADR 0008).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_defines: Vec<String>,
+    /// Compiler flags from [`PUBLIC_FLAGS`], for this package's compiles
+    /// and those of every package that uses it (ADR 0008).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_flags: Vec<String>,
     /// Distributed build configuration.
     #[serde(default)]
     pub distributed: Option<DistributedBuildConfig>,
@@ -778,6 +857,26 @@ pub struct Build {
 }
 
 impl Build {
+    /// The compile flags `public_defines` and `public_flags` give a
+    /// compile with `compiler` (ADR 0008): `-D<entry>` for each define,
+    /// then each flag the compiler gets, each once, in manifest order.
+    /// Entries were checked when the manifest loaded.
+    pub fn public_compile_flags(&self, compiler: &Compiler) -> Vec<String> {
+        let mut flags: Vec<String> = Vec::new();
+        let defines = self.public_defines.iter().map(|d| format!("-D{}", d));
+        let options = self
+            .public_flags
+            .iter()
+            .filter(|f| public_flag(f).is_some_and(|p| p.compilers.contains(compiler)))
+            .cloned();
+        for flag in defines.chain(options) {
+            if !flags.contains(&flag) {
+                flags.push(flag);
+            }
+        }
+        flags
+    }
+
     /// The source directories under `root`: `sources`, or `src` when there
     /// are none.
     pub fn source_dirs(&self, root: &Path) -> Vec<PathBuf> {
@@ -1173,6 +1272,7 @@ impl Manifest {
         errors.extend(self.check_build_dependencies());
         errors.extend(self.check_generate());
         errors.extend(self.check_link_names());
+        errors.extend(self.check_public_settings());
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1202,6 +1302,50 @@ impl Manifest {
                 let at = format!("[target.'{}'.build]", key);
                 check(&at, "system_libs", &block.system_libs);
                 check(&at, "frameworks", &block.frameworks);
+            }
+        }
+        errors
+    }
+
+    /// Every `public_defines` entry that is not `NAME` or `NAME=VALUE`, and
+    /// every `public_flags` entry not in [`PUBLIC_FLAGS`] (ADR 0008), in
+    /// `[build]` and in each `[target.*.build]` block: a fetched package
+    /// may define macros for its consumers' compiles, never pass them an
+    /// arbitrary option.
+    pub fn check_public_settings(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut check = |at: &str, defines: &[String], flags: &[String]| {
+            for define in defines {
+                if let Err(why) = check_public_define(define) {
+                    errors.push(format!(
+                        "{}: `public_defines` entry {:?} {}",
+                        at, define, why
+                    ));
+                }
+            }
+            for flag in flags {
+                if public_flag(flag).is_none() {
+                    errors.push(format!(
+                        "{}: `public_flags` entry {:?} is not one cmod passes to a \
+                         package's users; it accepts {}",
+                        at,
+                        flag,
+                        PUBLIC_FLAGS
+                            .iter()
+                            .map(|f| format!("`{}`", f.flag))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+        };
+        if let Some(build) = &self.build {
+            check("[build]", &build.public_defines, &build.public_flags);
+        }
+        for (key, spec) in &self.target {
+            if let Some(block) = &spec.build {
+                let at = format!("[target.'{}'.build]", key);
+                check(&at, &block.public_defines, &block.public_flags);
             }
         }
         errors
@@ -1781,8 +1925,9 @@ impl Manifest {
 
     /// The `[build]` settings for a build in `ctx`: the base `[build]` table
     /// with the `sources`, `exclude`, `include_dirs`, `extra_flags`,
-    /// `assembly`, `system_libs` and `frameworks` of every matching
-    /// `[target.*.build]` block appended to it.
+    /// `assembly`, `system_libs`, `frameworks`, `public_defines` and
+    /// `public_flags` of every matching `[target.*.build]` block appended
+    /// to it.
     ///
     /// Blocks are applied in the order of their key strings, so the result
     /// does not depend on how the file is laid out. When `[build]` names no
@@ -1816,6 +1961,12 @@ impl Manifest {
             build.assembly.extend(block.assembly.iter().cloned());
             build.system_libs.extend(block.system_libs.iter().cloned());
             build.frameworks.extend(block.frameworks.iter().cloned());
+            build
+                .public_defines
+                .extend(block.public_defines.iter().cloned());
+            build
+                .public_flags
+                .extend(block.public_flags.iter().cloned());
         }
         inactive.retain(|dir| !build.sources.contains(dir));
         build.inactive_sources = inactive;
@@ -4852,6 +5003,125 @@ mkinc = { git = "https://example.com/mkinc" }"#,
         );
         assert!(
             err.contains("[target.'cfg(unix)'.build]: `frameworks` entry \"../Evil\""),
+            "{err}"
+        );
+    }
+
+    // --- defines and flags a package passes on (ADR 0008) ---
+
+    /// Target blocks append to `[build]`'s lists, and each compiler gets
+    /// `-D` for every define and only the flags cmod gives it.
+    #[test]
+    fn test_public_defines_and_flags_fold_and_become_compile_flags() {
+        use crate::types::Compiler;
+        let manifest = Manifest::from_str(
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n\
+             [build]\npublic_defines = [\"A\", \"B=1\"]\npublic_flags = [\"/utf-8\"]\n\n\
+             [target.'cfg(target_os = \"linux\")'.build]\npublic_defines = [\"ON_LINUX\", \"A\"]\n",
+        )
+        .unwrap();
+        let linux = manifest
+            .effective_build(&ctx(
+                "x86_64-unknown-linux-gnu",
+                crate::types::Profile::Debug,
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(linux.public_defines, ["A", "B=1", "ON_LINUX", "A"]);
+        assert_eq!(linux.public_flags, ["/utf-8"]);
+        // A repeat is passed once; /utf-8 only to MSVC.
+        assert_eq!(
+            linux.public_compile_flags(&Compiler::Clang),
+            ["-DA", "-DB=1", "-DON_LINUX"]
+        );
+        assert_eq!(
+            linux.public_compile_flags(&Compiler::Gcc),
+            ["-DA", "-DB=1", "-DON_LINUX"]
+        );
+        assert_eq!(
+            linux.public_compile_flags(&Compiler::Msvc),
+            ["-DA", "-DB=1", "-DON_LINUX", "/utf-8"]
+        );
+        let mac = manifest
+            .effective_build(&ctx(
+                "aarch64-apple-darwin",
+                crate::types::Profile::Debug,
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(mac.public_compile_flags(&Compiler::Clang), ["-DA", "-DB=1"]);
+        // Nothing to pass on: no flags.
+        assert!(Build::default()
+            .public_compile_flags(&Compiler::Msvc)
+            .is_empty());
+    }
+
+    /// A define that could be an option, and a flag cmod does not know,
+    /// stop the manifest from loading, naming the table, key and entry.
+    #[test]
+    fn test_public_defines_are_macros_and_public_flags_come_from_the_list() {
+        for ok in [
+            "A",
+            "_A",
+            "SPDLOG_FMT_EXTERNAL",
+            "X=1",
+            "X=",
+            "X=\"s\"",
+            "X=a=b",
+            "X=-1",
+            "X=(1<<2)",
+        ] {
+            assert!(check_public_define(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "=1",
+            "1X",
+            "-include",
+            "X Y",
+            "X=a b",
+            "X=\t",
+            "X-Y",
+            "/FIevil.h",
+            "X=\u{e9}",
+        ] {
+            assert!(check_public_define(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_public_define(&"A".repeat(129)).is_err());
+        assert!(check_public_define(&format!("A={}", "1".repeat(257))).is_err());
+        assert!(public_flag("/utf-8").is_some());
+        for bad in [
+            "-include",
+            "/FIx.h",
+            "-fplugin=x.so",
+            "/UTF-8",
+            "-finput-charset=UTF-8",
+        ] {
+            assert!(public_flag(bad).is_none(), "{bad}");
+        }
+
+        let err = Manifest::from_str(
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n\
+             [build]\npublic_defines = [\"-include\"]\npublic_flags = [\"/FIevil.h\"]\n\n\
+             [target.'cfg(windows)'.build]\npublic_defines = [\"X=a b\"]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("[build]: `public_defines` entry \"-include\" must start with"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "[build]: `public_flags` entry \"/FIevil.h\" is not one cmod passes to a \
+                 package's users; it accepts `/utf-8`"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "[target.'cfg(windows)'.build]: `public_defines` entry \"X=a b\" has a value"
+            ),
             "{err}"
         );
     }

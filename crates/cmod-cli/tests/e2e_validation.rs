@@ -6433,6 +6433,55 @@ fn test_e2e_system_libs_reach_the_binary_through_its_dependencies() {
     assert!(log.contains("Linked") && !log.contains("Compiled"), "{log}");
 }
 
+/// ADR 0008: a library's `public_defines` reach the binary's compile
+/// through a path dependency with nothing to compile, and the library's
+/// own; `compile_commands.json` shows them. An unchanged list compiles
+/// nothing again; a changed value recompiles the library and the binary.
+#[test]
+fn test_e2e_public_defines_reach_the_packages_that_use_them() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let app = write_link_chain(
+        tmp.path(),
+        "public_defines = [\"LEAF_ON\", \"LEAF_ANSWER=40\"]",
+        "LEAF_ANSWER - 38",
+        "",
+    );
+    fs::write(
+        app.join("src/main.cpp"),
+        "#include <cstdio>\n#include \"leaf.h\"\n\
+         #ifndef LEAF_ON\n#error \"LEAF_ON did not reach the binary\"\n#endif\n\
+         int main() { std::printf(\"%d\\n\", leaf_value() + LEAF_ANSWER); }\n",
+    )
+    .unwrap();
+    assert_eq!(build_and_run(&app, "app", &["build"]), "42");
+
+    let second = run_cmod_with_llvm(&app, &["build"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let log = format!("{}{}", stdout(&second), stderr(&second));
+    assert!(
+        !log.contains("Linked") && !log.contains("Compiled"),
+        "{log}"
+    );
+
+    let cc = run_cmod_with_llvm(&app, &["compile-commands"]);
+    assert!(cc.status.success(), "{}", stderr(&cc));
+    let db = fs::read_to_string(app.join("compile_commands.json")).unwrap();
+    assert!(
+        db.contains("-DLEAF_ON") && db.contains("-DLEAF_ANSWER=40"),
+        "{db}"
+    );
+
+    let leaf = tmp.path().join("leaf/cmod.toml");
+    let manifest = fs::read_to_string(&leaf).unwrap();
+    fs::write(&leaf, manifest.replace("LEAF_ANSWER=40", "LEAF_ANSWER=41")).unwrap();
+    // leaf_value() is 3 now, and main adds 41.
+    assert_eq!(build_and_run(&app, "app", &["build"]), "44");
+}
+
 /// ADR 0007: a framework a library names is linked into the binary on
 /// macOS (abseil's time zone code needs CoreFoundation).
 #[cfg(target_os = "macos")]

@@ -145,6 +145,8 @@ fn package_commands(
             .extra_flags
             .push(format!("-I{}", inc_dir.display()));
     }
+    // And the defines and flags they pass on (ADR 0008)
+    super::common::add_flags(&mut backend_cfg.extra_flags, &dep_artifacts.compile_flags);
     let backend = make_backend(compiler_kind, &backend_cfg)?;
     // As `cmod build` does: an assembly file this compiler cannot assemble
     // is reported with the package and its manifest.
@@ -291,7 +293,7 @@ fn workspace_commands(
             root,
             &ws,
             member,
-            &git_deps.include_dirs,
+            &git_deps,
             &member_include_dirs,
             shell,
             gen,

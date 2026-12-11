@@ -677,6 +677,9 @@ pub struct DepArtifacts {
     /// The system libraries and frameworks the dependencies need linked
     /// (ADR 0007), each once.
     pub link: cmod_build::compiler::LinkLibs,
+    /// The compile flags the dependencies' `public_defines` and
+    /// `public_flags` give the packages that use them (ADR 0008), each once.
+    pub compile_flags: Vec<String>,
 }
 
 impl DepArtifacts {
@@ -697,7 +700,24 @@ impl DepArtifacts {
         }
         self.generators.extend(other.generators.clone());
         self.link.merge(&other.link);
+        add_flags(&mut self.compile_flags, &other.compile_flags);
     }
+}
+
+/// Append each of `flags` not already in `to`.
+pub fn add_flags(to: &mut Vec<String>, flags: &[String]) {
+    for flag in flags {
+        if !to.contains(flag) {
+            to.push(flag.clone());
+        }
+    }
+}
+
+/// The compile flags a package's effective `[build]` passes to its own
+/// compiles and to those of the packages that use it (ADR 0008), for the
+/// compiler of the build.
+pub fn public_flags(config: &Config, build: &cmod_core::manifest::Build) -> Vec<String> {
+    build.public_compile_flags(&super::build::manifest_compiler(config))
 }
 
 /// The path dependencies a build has built, each with the artifacts a
@@ -1699,17 +1719,29 @@ pub fn collect_path_dep_artifacts(
 ) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
     let mut seen = BTreeSet::new();
-    collect_path_deps_of(config, &root.cfg, root, bmi_ext, &mut seen, &mut result)?;
+    // Every package builds with the root's compiler (ADR 0002)
+    let compiler = super::build::manifest_compiler(config);
+    collect_path_deps_of(
+        config,
+        &root.cfg,
+        root,
+        bmi_ext,
+        &compiler,
+        &mut seen,
+        &mut result,
+    )?;
     Ok(result)
 }
 
 /// [`collect_path_dep_artifacts`] for the path dependencies of the package
 /// `config`, evaluated in `cfg`, skipping the directories in `seen`.
+/// `compiler` is the root's.
 fn collect_path_deps_of(
     config: &Config,
     cfg: &CfgContext,
     root: &PackageCfg,
     bmi_ext: &str,
+    compiler: &cmod_core::types::Compiler,
     seen: &mut BTreeSet<PathBuf>,
     result: &mut DepArtifacts,
 ) -> Result<(), CmodError> {
@@ -1740,11 +1772,12 @@ fn collect_path_deps_of(
         );
         let dep_build = dep_config.manifest.effective_build(&dep_cfg)?;
 
-        // Include directories, generated headers' first, and what it needs
-        // linked (ADR 0007)
+        // Include directories, generated headers' first, what it needs
+        // linked (ADR 0007) and the defines and flags it passes on (ADR 0008)
         result.merge(&DepArtifacts {
             include_dirs: exported_include_dirs(&dep_config, &dep_build),
             link: link_libs(&dep_build),
+            compile_flags: dep_build.public_compile_flags(compiler),
             ..Default::default()
         });
         if !dep_config.manifest.generate.is_empty() {
@@ -1774,7 +1807,7 @@ fn collect_path_deps_of(
         });
 
         // Its own path dependencies, after it
-        collect_path_deps_of(&dep_config, &dep_cfg, root, bmi_ext, seen, result)?;
+        collect_path_deps_of(&dep_config, &dep_cfg, root, bmi_ext, compiler, seen, result)?;
     }
 
     Ok(())
@@ -1832,6 +1865,9 @@ pub fn collect_dep_artifacts(
             .include_dirs
             .extend(exported_include_dirs(&dep_config, &dep_build));
         result.link.merge(&link_libs(&dep_build));
+        // And the defines and flags it passes on (ADR 0008), for the root's
+        // compiler (ADR 0002)
+        add_flags(&mut result.compile_flags, &public_flags(config, &dep_build));
         if !dep_config.manifest.generate.is_empty() {
             result.generators.push(DepGenerator {
                 root: dep_dir.clone(),
