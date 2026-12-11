@@ -126,5 +126,12 @@ jobs:
         run: |
           "$CMOD" --version
           if [ "$ECOSYSTEM_COMPILER" = msvc ]; then (cl 2>&1 | head -1) || true; else "$CXX" --version | head -1; fi
+          # On Windows, the projects live under a directory whose name is not
+          # ASCII, as under a user folder like C:\Users\José: every path
+          # cmod hands cl, lib and link has an é in it.
+          if [ "$RUNNER_OS" = Windows ]; then
+            export TMPDIR="$RUNNER_TEMP/ecosystem-José"
+            mkdir -p "$TMPDIR"
+          fi
           # shellcheck disable=SC2086 # one word per consumer
           ./scripts/ecosystem-check.sh "$CMOD" $CONSUMERS
