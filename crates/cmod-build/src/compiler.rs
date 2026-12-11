@@ -1633,9 +1633,13 @@ impl MsvcBackend {
                 vec!["/nologo".to_string(), "/DLL".to_string(), out],
                 objects.iter().collect(),
             ),
+            // A console program, as CMake links one: link.exe infers the
+            // subsystem only from a main() in the objects it is given, so a
+            // program whose main() is in a library (Catch2's catch_main.cpp)
+            // fails with LNK1561 without it.
             _ => (
                 "link",
-                vec!["/nologo".to_string(), out],
+                vec!["/nologo".to_string(), "/SUBSYSTEM:CONSOLE".to_string(), out],
                 objects.iter().collect(),
             ),
         };
@@ -1659,8 +1663,9 @@ impl MsvcBackend {
             .unwrap_or_else(|| PathBuf::from(name))
     }
 
-    /// Run cl or ml64. Both print their diagnostics to stdout, which the
-    /// error carries.
+    /// Run cl or ml64. Both print their diagnostics to stdout, and errors
+    /// in the command line itself (an unknown option) to stderr: the error
+    /// carries both.
     fn run_msvc_tool(&self, command: &UnitCommand, what: &Path) -> Result<(), CmodError> {
         let tool = command
             .program
@@ -1690,12 +1695,22 @@ impl MsvcBackend {
                         "compile"
                     },
                     what.display(),
-                    String::from_utf8_lossy(&output.stdout)
+                    msvc_diagnostics(&output.stdout, &output.stderr),
                 ),
             });
         }
         Ok(())
     }
+}
+
+/// What an MSVC tool printed: stdout, then stderr, each trimmed.
+fn msvc_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
+    [stdout, stderr]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl CompilerBackend for MsvcBackend {
@@ -1779,11 +1794,10 @@ impl CompilerBackend for MsvcBackend {
         if !out.status.success() {
             return Err(CmodError::BuildFailed {
                 reason: format!(
-                    "{} failed to produce {}: {}{}",
+                    "{} failed to produce {}: {}",
                     tool_path.display(),
                     output.display(),
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr),
+                    msvc_diagnostics(&out.stdout, &out.stderr),
                 ),
             });
         }
@@ -2799,6 +2813,7 @@ mod tests {
             args,
             [
                 "/nologo",
+                "/SUBSYSTEM:CONSOLE",
                 "/OUT:build/debug/app",
                 "obj/main.o",
                 "dep/build/debug/libdep.a",
@@ -2857,6 +2872,24 @@ mod tests {
                 &none,
             )
             .is_none());
+    }
+
+    /// A failed cl's message carries its command-line errors, which it
+    /// prints to stderr, as well as its compile errors on stdout.
+    #[test]
+    fn test_msvc_diagnostics_carry_stdout_and_stderr() {
+        assert_eq!(
+            msvc_diagnostics(b"a.cc\r\na.cc(1): error C2065\r\n", b"\n"),
+            "a.cc\r\na.cc(1): error C2065"
+        );
+        assert_eq!(
+            msvc_diagnostics(
+                b"",
+                b"cl : Command line error D8021 : invalid numeric argument '/Wno-x'\r\n"
+            ),
+            "cl : Command line error D8021 : invalid numeric argument '/Wno-x'"
+        );
+        assert_eq!(msvc_diagnostics(b"out\n", b"err\n"), "out\nerr");
     }
 
     /// Each backend refuses the other's assembly.
