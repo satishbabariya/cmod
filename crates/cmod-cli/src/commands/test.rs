@@ -542,6 +542,8 @@ fn compile_tests(
     let mut jobs = Vec::new();
     let names = test_names(&config.root, test_sources);
     let target = super::build::build_triple(config);
+    // Every test names the same BMIs and objects: hash each once
+    let mut hashes = FileHashes::default();
     for (test_source, (test_name, binary_name)) in test_sources.iter().zip(names) {
         let test_binary = build_dir.join(cmod_build::plan::binary_file_name(&binary_name, &target));
         let test = TestBinary {
@@ -553,7 +555,7 @@ fn compile_tests(
             libs: &link,
         };
         let cmd = backend.test_binary_command(&test)?;
-        let key = test_binary_key(&cmd, &compiler_version, &test);
+        let key = test_binary_key(&cmd, &compiler_version, &test, &mut hashes);
         let fresh = key
             .as_ref()
             .is_some_and(|key| state.is_fresh(&test_binary, key));
@@ -722,6 +724,21 @@ fn test_names(root: &Path, test_sources: &[PathBuf]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The content hashes of files, each read once: every test binary of a
+/// package names the same BMIs and objects, which for a library of many
+/// modules are hundreds of megabytes.
+#[derive(Default)]
+struct FileHashes(HashMap<PathBuf, Option<String>>);
+
+impl FileHashes {
+    fn get(&mut self, file: &Path) -> Option<String> {
+        self.0
+            .entry(file.to_path_buf())
+            .or_insert_with(|| hash_file(file).ok())
+            .clone()
+    }
+}
+
 /// What a test binary is built from: the command line, the compiler's
 /// version, and the content of the source, BMIs and objects it names.
 /// Headers are checked separately (see [`CommandState::is_fresh`]). `None`
@@ -730,6 +747,7 @@ fn test_binary_key(
     cmd: &std::process::Command,
     compiler_version: &str,
     test: &TestBinary<'_>,
+    hashes: &mut FileHashes,
 ) -> Option<String> {
     let mut inputs = cmd.get_program().to_string_lossy().into_owned();
     for arg in cmd.get_args() {
@@ -743,7 +761,7 @@ fn test_binary_key(
         .chain(test.objects.iter().map(PathBuf::as_path));
     for file in files {
         inputs.push('\0');
-        inputs.push_str(&hash_file(file).ok()?);
+        inputs.push_str(&hashes.get(file)?);
     }
     Some(hash_bytes(inputs.as_bytes()))
 }
@@ -1758,6 +1776,21 @@ fn escape_xml(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A file every test binary names is read once per run: the second
+    /// lookup answers without the file.
+    #[test]
+    fn test_file_hashes_read_each_file_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bmi = tmp.path().join("big.pcm");
+        std::fs::write(&bmi, "module").unwrap();
+        let mut hashes = super::FileHashes::default();
+        let first = hashes.get(&bmi);
+        assert!(first.is_some());
+        std::fs::remove_file(&bmi).unwrap();
+        assert_eq!(hashes.get(&bmi), first);
+        assert!(hashes.get(&tmp.path().join("missing.pcm")).is_none());
+    }
+
     use super::*;
 
     /// Load a project whose `[toolchain]` uses `compiler` and pins the
