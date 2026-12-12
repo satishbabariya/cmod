@@ -26,6 +26,7 @@ pub mod run;
 pub mod sbom;
 pub mod search;
 pub mod status;
+pub mod std_module;
 pub mod test;
 pub mod tidy;
 pub mod toolchain;

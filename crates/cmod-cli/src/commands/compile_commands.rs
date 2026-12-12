@@ -155,6 +155,17 @@ fn package_commands(
     let scan = SourceScan::for_backend(backend.as_ref(), &build_dir, true);
     let graph = build_module_graph(&sources, &config.manifest.package.name, scan.as_ref())?;
     graph.validate()?;
+    // The standard library module, built as `cmod build` builds it, so that
+    // clangd finds the BMI the commands name (ADR 0009)
+    if let Some(std) = root.std.ensure(
+        &config.manifest.package.name,
+        graph.external_imports.values().flatten(),
+        &backend_cfg,
+        &backend.kind(),
+        shell,
+    )? {
+        dep_artifacts.pcms.extend(std.bmis);
+    }
 
     let plan = BuildPlan::from_graph_with_assembly(
         &graph,
@@ -316,6 +327,15 @@ fn workspace_commands(
         let scan = SourceScan::for_backend(backend.as_ref(), &mb.build_dir, true);
         let graph = build_module_graph(&mb.sources, &member.name, scan.as_ref())?;
         graph.validate()?;
+        if let Some(std) = root.std.ensure(
+            &member.name,
+            graph.external_imports.values().flatten(),
+            &mb.backend_cfg,
+            &backend.kind(),
+            shell,
+        )? {
+            pcms.extend(std.bmis);
+        }
         let plan = BuildPlan::from_graph_with_assembly(
             &graph,
             &mb.build_dir,

@@ -50,7 +50,9 @@ pub fn parse_make_depfile(content: &str) -> Vec<PathBuf> {
                 // Order-only prerequisites follow; they are not inputs.
                 break;
             }
-            if is_bmi(token) {
+            // A BMI, or the name GCC gives an imported module
+            // (`std.c++-module`), which is no file
+            if is_bmi(token) || token.ends_with(".c++-module") {
                 continue;
             }
             if seen.insert(token.clone()) {
@@ -145,6 +147,22 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GCC names each module a unit imports as a prerequisite
+    /// `<name>.c++-module`, which is no file: taken for a missing header,
+    /// it made every importer compile again on each build.
+    #[test]
+    fn test_gcc_module_names_are_not_headers() {
+        let content = "/b/obj/main.o: /src/main.cpp /b/obj/main.o.map \\\n                        /usr/include/stdc-predef.h /b/std/k/std.gcm\n                       /b/obj/main.o: std.c++-module local.greet.c++-module\n";
+        assert_eq!(
+            parse_make_depfile(content),
+            [
+                PathBuf::from("/src/main.cpp"),
+                PathBuf::from("/b/obj/main.o.map"),
+                PathBuf::from("/usr/include/stdc-predef.h"),
+            ]
+        );
+    }
 
     #[test]
     fn test_depfile_path() {

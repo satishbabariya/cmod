@@ -129,6 +129,17 @@ jobs:
         run: cargo test --test real_projects -- --nocapture
       - name: Run E2E validation tests
         run: cargo test --test e2e_validation -- --nocapture
+      # ADR 0009 with Clang: on macOS Homebrew's LLVM; on Linux Ubuntu's
+      # Clang 18 and libc++ 18, the first libc++ with a module manifest
+      # (LLVM 17 above has none).
+      - name: import std (Clang)
+        run: |
+          cargo build -p cmod-cli
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y clang-18 clang-tools-18 libc++-18-dev libc++abi-18-dev
+            export CXX=clang++-18 SCAN_DEPS=clang-scan-deps-18
+          fi
+          ./scripts/import-std-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" clang
       # ADR 0006, acceptance 1: calc's [[generate]] step runs its tool mkinc,
       # built for the host, and calc prints the table (LLVM 17 on Linux,
       # Homebrew LLVM on macOS arm64).
@@ -212,6 +223,15 @@ jobs:
 
       - name: Header edits rebuild (GCC)
         run: CXX=g++-14 ./scripts/header-rebuild-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" gcc
+
+      # ADR 0009: GCC ships the std module from GCC 15, which this image
+      # lacks; the official gcc:15 image runs the cmod built here.
+      - name: import std (GCC 15)
+        run: |
+          docker run --rm -e CXX=g++ \
+            -v "$GITHUB_WORKSPACE/target/debug/cmod:/cmod:ro" \
+            -v "$GITHUB_WORKSPACE/scripts:/s:ro" \
+            gcc:15 bash /s/import-std-smoke.sh /cmod gcc
 
       # ADR 0006, acceptance 1 with GCC 14: mkinc is built for the host
       # triple g++-14 -dumpmachine names, into build/host/<triple>-gcc.
@@ -339,6 +359,11 @@ jobs:
           $GITHUB_WORKSPACE/target/debug/cmod build
           test -z "$(find build/debug/obj -name '*extra_cpp*')"
           test -z "$(find build/debug/obj build/debug/pcm -mindepth 1 -type d)"
+
+      # ADR 0009: std.ixx from VCToolsInstallDir, built once and linked.
+      - name: import std (MSVC)
+        shell: bash
+        run: ./scripts/import-std-smoke.sh "$GITHUB_WORKSPACE/target/debug/cmod" msvc
 
       # Exercises /sourceDependencies, the only header source under MSVC.
       - name: Header edits rebuild (MSVC)

@@ -869,6 +869,28 @@ pub(crate) fn build_module(
 
     let build_type = pkg.build.build_type.unwrap_or_default();
 
+    // The standard library module, when it imports it (ADR 0009): once per
+    // build, then linked into the programs, never archived.
+    if dry_run.is_none() {
+        pkg.std.ensure(
+            &config.manifest.package.name,
+            graph.external_imports.values().flatten(),
+            &backend_cfg,
+            &backend.kind(),
+            shell,
+        )?;
+    }
+    if let Some(std) = pkg.std.current() {
+        dep_artifacts.pcms.extend(std.bmis);
+        if links_programs(build_type) {
+            for obj in std.objs {
+                if !dep_artifacts.objs.contains(&obj) {
+                    dep_artifacts.objs.push(obj);
+                }
+            }
+        }
+    }
+
     // Its own system libraries and frameworks, then its dependencies'
     // (ADR 0007)
     let mut package_link = super::common::link_libs(&pkg.build);
@@ -1414,6 +1436,22 @@ fn build_vendored_dependencies(
         let graph = build_module_graph(&sources, &dep_config.manifest.package.name, scan.as_ref())?;
         graph.validate()?;
 
+        // The build's standard library module, when it imports it (ADR
+        // 0009); the packages after it, and the root, get it too.
+        if dry_run.is_none() {
+            consumer.std.ensure(
+                &dep_config.manifest.package.name,
+                graph.external_imports.values().flatten(),
+                &backend_cfg,
+                &backend.kind(),
+                shell,
+            )?;
+        }
+        let std_now = consumer.std.current();
+        if let Some(std) = &std_now {
+            artifacts.pcms.extend(std.bmis.clone());
+        }
+
         // Set up cache
         let cache = ArtifactCache::new(dep_config.cache_dir());
         let build_type = dep_pkg.build.build_type.unwrap_or_default();
@@ -1427,12 +1465,16 @@ fn build_vendored_dependencies(
         // Build with accumulated PCMs from already-built dependencies.
         // Only pass .o files (not .a archives) as extra objects for intermediate
         // dep builds — static lib archives should not be nested inside each other.
-        let extra_objs: Vec<_> = artifacts
+        let mut extra_objs: Vec<_> = artifacts
             .objs
             .iter()
             .filter(|p| p.extension().and_then(|e| e.to_str()) != Some("a"))
             .cloned()
             .collect();
+        // A fetched program or shared library links the std module too
+        if let (Some(std), true) = (&std_now, links_programs(build_type)) {
+            extra_objs.extend(std.objs.iter().cloned());
+        }
         let mut runner = BuildRunner::new(backend, Some(cache))
             .with_jobs(jobs)
             .with_force(force)
@@ -1881,6 +1923,23 @@ fn build_workspace(
         let scan = SourceScan::for_backend(backend.as_ref(), &build_dir, dry_run.is_none());
         let graph = build_module_graph(&sources, &member.name, scan.as_ref())?;
         graph.validate()?;
+        // The build's standard library module (ADR 0009), and its objects
+        // in the members that link
+        if dry_run.is_none() {
+            root.std.ensure(
+                &member.name,
+                graph.external_imports.values().flatten(),
+                &backend_cfg,
+                &backend.kind(),
+                shell,
+            )?;
+        }
+        if let Some(std) = root.std.current() {
+            extra_pcms.extend(std.bmis);
+            if links_programs(build_type) {
+                extra_objs.extend(std.objs);
+            }
+        }
         let mut runner_instance = BuildRunner::new(backend, Some(cache))
             .with_jobs(jobs)
             .with_force(force)
@@ -2439,6 +2498,7 @@ fn dependency_package(
         features: consumer.features.clone(),
         host: consumer.host.clone(),
         path_deps: consumer.path_deps.clone(),
+        std: consumer.std.clone(),
         relink: None,
     })
 }
@@ -2479,6 +2539,16 @@ fn add_pic_flag(flags: &mut Vec<String>) {
     if !flags.iter().any(|f| f == "-fPIC" || f == "-fpic") {
         flags.push(PIC_FLAG.to_string());
     }
+}
+
+/// Whether a package of `build_type` links a program or a shared library,
+/// which gets the standard library module's objects (ADR 0009); a static
+/// library never archives them.
+fn links_programs(build_type: cmod_core::types::BuildType) -> bool {
+    matches!(
+        build_type,
+        cmod_core::types::BuildType::Binary | cmod_core::types::BuildType::SharedLib
+    )
 }
 
 /// Set up the compiler backend from config. `build` is the package's

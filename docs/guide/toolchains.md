@@ -46,6 +46,41 @@ stdlib = "libc++"      # LLVM's libc++ (common on macOS, recommended with Clang)
 
 The standard library choice affects ABI compatibility and cache keys.
 
+### `import std;`
+
+A package can import the standard library as a module (ADR 0009):
+
+```cpp
+import std;          // or import std.compat; for the C names as well
+
+int main() {
+    std::vector<std::string> names{"cmod"};
+    std::cout << names.front() << '\n';
+}
+```
+
+The toolchain ships the module as a source file. cmod finds it, compiles it
+once per build the first time a package imports it, gives its BMI to every
+compile that imports it and links its object into the programs. A build
+that never imports `std` does not compile it.
+
+| Compiler | Needs |
+|---|---|
+| LLVM Clang | libc++ with its module manifest (LLVM 18 or later). On macOS it is the default; on Linux set `stdlib = "libc++"` and install libc++ (Ubuntu: `libc++-18-dev libc++abi-18-dev`). Apple's `/usr/bin/clang++` ships no std module |
+| GCC | GCC 15 or later |
+| MSVC | A Visual Studio whose tools ship `modules\std.ixx` (checked with MSVC 14.52), run from a developer prompt |
+
+cmod looks for the toolchain's module manifest (`libc++.modules.json`,
+`libstdc++.modules.json`, or MSVC's `modules\modules.json`) where the
+compiler reports it and where LLVM, Homebrew and Visual Studio install it.
+Set `CMOD_STD_MODULE_MANIFEST` to its path if yours is elsewhere.
+
+The module is compiled with the root's `cxx_standard`, target, `stdlib` and
+profile, and none of a package's own flags. Every package that imports
+`std` must use the root's `cxx_standard`; one that does not is reported
+before anything compiles. Packages that do not import `std` keep their own
+standard.
+
 ## Compiler Detection
 
 cmod resolves which binaries to invoke in a fixed order — there is no

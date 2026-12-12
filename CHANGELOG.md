@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`import std;`** (ADR 0009). A package can import the standard library as a module, `std` or `std.compat`. cmod finds the module the toolchain ships, compiles it once per build when something imports it, gives its BMI to every compile that imports it, and links its object into the programs and test binaries. It works with LLVM Clang and libc++ (on Linux, set `[toolchain] stdlib = "libc++"`), GCC 15 and MSVC. A package that imports `std` with another `cxx_standard` than the root's is reported before anything compiles, and so are Apple Clang, a GCC before 15 and Clang with libstdc++, each with what to change. `CMOD_STD_MODULE_MANIFEST` names the toolchain's module manifest when cmod cannot find it.
+
 ### Fixed
 
+- **GCC builds that import a module do nothing the second time.** g++ lists each imported module in the dependency file as `<module>.c++-module`, which is no file; cmod took it for a missing header and compiled every importer again on each build.
 - **A git dependency is compiled with the public defines and flags of only the git packages it depends on** (ADR 0008), from the lock's dependency edges. Each was compiled with those of every git package built before it, so whether a package got another's definitions depended on the build order, and adding an unrelated dependency could recompile one. The root and workspace members still get those of every git package in the build.
 
 ## [0.1.0-alpha.15] - 2026-12-11
