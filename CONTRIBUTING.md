@@ -126,7 +126,10 @@ Releases follow a branch + changelog pattern (maintainers only):
      [cmod-ecosystem/llvm-tblgen](https://github.com/cmod-ecosystem/llvm-tblgen)
      with `cmod_ref` set to the commit to be tagged. It builds cmod from that
      commit on Windows (MSVC), Linux (Clang, GCC) and macOS, builds
-     llvm-tblgen with it and compares the outputs with CMake's. It then
+     llvm-tblgen with it and compares the outputs with CMake's. It builds
+     llvm-dis and FileCheck (LLVMCore, LLVMBitReader and five more
+     libraries), compares llvm-dis's output for upstream's `.bc` inputs with
+     CMake's, and runs upstream's Bitcode tests with them. It then
      builds two new projects that use llvm-tblgen as a host build
      dependency, one by path and one by git from a user-depth directory.
 4. Tag `vX.Y.Z` on `main` — the tag triggers the `Release` workflow, which
