@@ -127,9 +127,11 @@ Releases follow a branch + changelog pattern (maintainers only):
      with `cmod_ref` set to the commit to be tagged. It builds cmod from that
      commit on Windows (MSVC), Linux (Clang, GCC) and macOS, builds
      llvm-tblgen with it and compares the outputs with CMake's. It builds
-     llvm-dis and FileCheck (LLVMCore, LLVMBitReader and five more
-     libraries), compares llvm-dis's output for upstream's `.bc` inputs with
-     CMake's, and runs upstream's Bitcode tests with them. It then
+     llvm-dis, FileCheck, llvm-as, verify-uselistorder and opt (56 library
+     packages, with the AArch64 backend, whose tables the port's own
+     llvm-tblgen generates) and compares what llvm-dis, llvm-as and
+     `opt -O2` write for upstream's test inputs with what CMake's tools
+     write. It runs about 2,500 of upstream's tests with them. It then
      builds two new projects that use llvm-tblgen as a host build
      dependency, one by path and one by git from a user-depth directory.
 4. Tag `vX.Y.Z` on `main` — the tag triggers the `Release` workflow, which
