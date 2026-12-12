@@ -68,7 +68,7 @@ that never imports `std` does not compile it.
 |---|---|
 | LLVM Clang | libc++ with its module manifest (LLVM 18 or later). On macOS it is the default; on Linux set `stdlib = "libc++"` and install libc++ (Ubuntu: `libc++-18-dev libc++abi-18-dev`). Apple's `/usr/bin/clang++` ships no std module |
 | GCC | GCC 15 or later |
-| MSVC | A Visual Studio whose tools ship `modules\\std.ixx` (checked with MSVC 14.52), run from a developer prompt |
+| MSVC | A Visual Studio whose tools ship `modules\std.ixx` (checked with MSVC 14.52), run from a developer prompt |
 
 cmod looks for the toolchain's module manifest (`libc++.modules.json`,
 `libstdc++.modules.json`, or MSVC's `modules\modules.json`) where the
