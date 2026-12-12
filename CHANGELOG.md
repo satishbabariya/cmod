@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The standard library module's BMIs go only to packages with the build's language standard** (ADR 0009). Once a build had compiled the module, every later compile got its BMIs, a C++17 package among them, where MSVC is given `/reference std=...` built for C++20. Packages with another standard never get them now, whatever was built before them.
+
 ## [0.1.0-alpha.16] - 2026-12-12
 
 A package can now `import std;` (ADR 0009): cmod builds the standard library module the toolchain ships, once per build, with LLVM Clang and libc++, GCC 15 and MSVC. The ecosystem check gains its first library written as C++20 modules from the start, sebsjames/maths (49 modules that import each other), on Linux, macOS and Windows. Porting it found three cmod bugs, fixed here: MSVC builds lost an import followed by a comment, GCC rebuilt every unit that imports a module on each build, and `cmod test` hashed every BMI once per test.
