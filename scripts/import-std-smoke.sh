@@ -86,4 +86,19 @@ fi
 
 "$CMOD" compile-commands
 grep -q 'std' compile_commands.json || { echo "::error::compile_commands.json names no std BMI"; exit 1; }
+
+# A program that imports only local.greet, which imports std: MSVC and GCC
+# must still be told where std's BMI is, and the program links its object.
+mkdir -p "$dir/app2/src"
+sed 's/name = "app"/name = "app2"/' "$dir/app/cmod.toml" > "$dir/app2/cmod.toml"
+cat > "$dir/app2/src/main.cpp" <<'CPP'
+#include <cstdio>
+import local.greet;
+int main() { std::puts(greet("through greet").c_str()); }
+CPP
+cd "$dir/app2"
+"$CMOD" build
+out=$(./build/debug/app2 | tr -d '\r')
+echo "$out"
+[ "$out" = "hello through greet" ] || { echo "::error::unexpected output: $out"; exit 1; }
 echo "import std smoke passed ($COMPILER)"

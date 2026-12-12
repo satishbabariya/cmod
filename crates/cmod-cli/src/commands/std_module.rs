@@ -19,6 +19,8 @@ pub struct BuiltStd {
     pub objs: Vec<PathBuf>,
     /// The language standard they were compiled with.
     pub cxx_standard: String,
+    /// Their toolchain and settings ([`std_key`]): their directory's name.
+    pub key: String,
 }
 
 /// One build's standard library modules, shared by every package in it
@@ -54,20 +56,28 @@ impl StdModuleBuilds {
         }
     }
 
-    /// What this build has compiled so far, else what the last build in
-    /// this directory compiled (`cmod test` links the program it built).
-    pub fn built(&self) -> Option<BuiltStd> {
-        if let Some(built) = self.built.lock().unwrap().clone() {
-            return Some(built);
-        }
+    /// What this build has compiled so far. Every compile after it gets
+    /// its BMIs, as MSVC and GCC need them to read a module that imports
+    /// `std` even where the unit does not import it itself, and every
+    /// program after it links its objects.
+    pub fn current(&self) -> Option<BuiltStd> {
+        self.built.lock().unwrap().clone()
+    }
+
+    /// What the last build in this directory compiled, when it was
+    /// compiled for the toolchain and settings of `cfg` and its files are
+    /// still there: `cmod test` links the code that build compiled.
+    pub fn persisted(&self, cfg: &BackendConfig, compiler: &Compiler) -> Option<BuiltStd> {
         let text = std::fs::read_to_string(self.dir.join(LAST_BUILT)).ok()?;
         let built = parse_last_built(&text)?;
-        built
-            .bmis
-            .values()
-            .chain(&built.objs)
-            .all(|p| p.exists())
-            .then_some(built)
+        let base = std_config(cfg);
+        let probe = make_backend(compiler.clone(), &base).ok()?;
+        let target = cfg.target.clone().unwrap_or_default();
+        let (manifest, _) = find_std_modules(compiler, probe.compiler_path(), &target).ok()?;
+        (built.key == std_key(probe.as_ref(), &manifest)
+            && built.cxx_standard == self.cxx_standard
+            && built.bmis.values().chain(&built.objs).all(|p| p.exists()))
+        .then_some(built)
     }
 
     /// The modules of [`STD_MODULES`] among `imports`, the imports of a
@@ -119,7 +129,7 @@ const LAST_BUILT: &str = "last-built";
 /// `built` as lines of tab-separated fields: the standard, then each BMI
 /// and each object.
 fn last_built_text(built: &BuiltStd) -> String {
-    let mut text = format!("standard\t{}\n", built.cxx_standard);
+    let mut text = format!("standard\t{}\nkey\t{}\n", built.cxx_standard, built.key);
     let mut bmis: Vec<_> = built.bmis.iter().collect();
     bmis.sort();
     for (name, path) in bmis {
@@ -137,6 +147,7 @@ fn parse_last_built(text: &str) -> Option<BuiltStd> {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
             ["standard", s] => built.cxx_standard = s.to_string(),
+            ["key", k] => built.key = k.to_string(),
             ["bmi", name, path] => {
                 built.bmis.insert(name.to_string(), PathBuf::from(path));
             }
@@ -265,6 +276,7 @@ fn compile_std(
 
     let mut built = BuiltStd {
         cxx_standard: cfg.cxx_standard.clone(),
+        key: key.clone(),
         ..Default::default()
     };
     for name in STD_MODULES.iter().filter(|m| wanted.contains(*m)) {
@@ -355,8 +367,8 @@ fn stamp_text(backend: &dyn CompilerBackend, source: &Path, obj: &Path) -> Optio
 mod tests {
     use super::*;
 
-    /// What a build compiled is read back by a later command, and only
-    /// while its files exist.
+    /// What a build compiled is written down for a later command, its key
+    /// included, which `persisted` checks against the toolchain.
     #[test]
     fn test_last_built_is_read_back() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -368,14 +380,13 @@ mod tests {
             bmis: HashMap::from([("std".to_string(), bmi.clone())]),
             objs: vec![obj.clone()],
             cxx_standard: "20".to_string(),
+            key: "0123abcd".to_string(),
         };
-        std::fs::write(dir.join(LAST_BUILT), last_built_text(&built)).unwrap();
+        let text = last_built_text(&built);
+        assert_eq!(parse_last_built(&text), Some(built));
+        // In memory, a new build has compiled nothing yet.
         let builds = StdModuleBuilds::new(dir.clone(), "20".to_string());
-        assert!(builds.built().is_none(), "its files do not exist yet");
-        std::fs::create_dir_all(dir.join("a b")).unwrap();
-        std::fs::write(&bmi, "").unwrap();
-        std::fs::write(&obj, "").unwrap();
-        assert_eq!(builds.built(), Some(built));
+        assert!(builds.current().is_none());
     }
 
     #[test]
@@ -404,7 +415,7 @@ mod tests {
             )
             .unwrap();
         assert!(got.is_none());
-        assert!(builds.built().is_none());
+        assert!(builds.current().is_none());
         assert!(!tmp.path().join("std").exists());
     }
 
@@ -418,6 +429,7 @@ mod tests {
             bmis: HashMap::from([("std".to_string(), PathBuf::from("std.pcm"))]),
             objs: vec![PathBuf::from("std.o")],
             cxx_standard: "20".to_string(),
+            key: "k".to_string(),
         });
         let cfg = BackendConfig {
             cxx_standard: "23".to_string(),

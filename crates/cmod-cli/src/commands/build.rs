@@ -872,21 +872,17 @@ pub(crate) fn build_module(
     // The standard library module, when it imports it (ADR 0009): once per
     // build, then linked into the programs, never archived.
     if dry_run.is_none() {
-        if let Some(std) = pkg.std.ensure(
+        pkg.std.ensure(
             &config.manifest.package.name,
             graph.external_imports.values().flatten(),
             &backend_cfg,
             &backend.kind(),
             shell,
-        )? {
-            dep_artifacts.pcms.extend(std.bmis);
-        }
+        )?;
     }
-    if matches!(
-        build_type,
-        cmod_core::types::BuildType::Binary | cmod_core::types::BuildType::SharedLib
-    ) {
-        if let Some(std) = pkg.std.built() {
+    if let Some(std) = pkg.std.current() {
+        dep_artifacts.pcms.extend(std.bmis);
+        if links_programs(build_type) {
             for obj in std.objs {
                 if !dep_artifacts.objs.contains(&obj) {
                     dep_artifacts.objs.push(obj);
@@ -1443,15 +1439,17 @@ fn build_vendored_dependencies(
         // The build's standard library module, when it imports it (ADR
         // 0009); the packages after it, and the root, get it too.
         if dry_run.is_none() {
-            if let Some(std) = consumer.std.ensure(
+            consumer.std.ensure(
                 &dep_config.manifest.package.name,
                 graph.external_imports.values().flatten(),
                 &backend_cfg,
                 &backend.kind(),
                 shell,
-            )? {
-                artifacts.pcms.extend(std.bmis);
-            }
+            )?;
+        }
+        let std_now = consumer.std.current();
+        if let Some(std) = &std_now {
+            artifacts.pcms.extend(std.bmis.clone());
         }
 
         // Set up cache
@@ -1467,12 +1465,16 @@ fn build_vendored_dependencies(
         // Build with accumulated PCMs from already-built dependencies.
         // Only pass .o files (not .a archives) as extra objects for intermediate
         // dep builds — static lib archives should not be nested inside each other.
-        let extra_objs: Vec<_> = artifacts
+        let mut extra_objs: Vec<_> = artifacts
             .objs
             .iter()
             .filter(|p| p.extension().and_then(|e| e.to_str()) != Some("a"))
             .cloned()
             .collect();
+        // A fetched program or shared library links the std module too
+        if let (Some(std), true) = (&std_now, links_programs(build_type)) {
+            extra_objs.extend(std.objs.iter().cloned());
+        }
         let mut runner = BuildRunner::new(backend, Some(cache))
             .with_jobs(jobs)
             .with_force(force)
@@ -1924,21 +1926,17 @@ fn build_workspace(
         // The build's standard library module (ADR 0009), and its objects
         // in the members that link
         if dry_run.is_none() {
-            if let Some(std) = root.std.ensure(
+            root.std.ensure(
                 &member.name,
                 graph.external_imports.values().flatten(),
                 &backend_cfg,
                 &backend.kind(),
                 shell,
-            )? {
-                extra_pcms.extend(std.bmis);
-            }
+            )?;
         }
-        if matches!(
-            build_type,
-            cmod_core::types::BuildType::Binary | cmod_core::types::BuildType::SharedLib
-        ) {
-            if let Some(std) = root.std.built() {
+        if let Some(std) = root.std.current() {
+            extra_pcms.extend(std.bmis);
+            if links_programs(build_type) {
                 extra_objs.extend(std.objs);
             }
         }
@@ -2541,6 +2539,16 @@ fn add_pic_flag(flags: &mut Vec<String>) {
     if !flags.iter().any(|f| f == "-fPIC" || f == "-fpic") {
         flags.push(PIC_FLAG.to_string());
     }
+}
+
+/// Whether a package of `build_type` links a program or a shared library,
+/// which gets the standard library module's objects (ADR 0009); a static
+/// library never archives them.
+fn links_programs(build_type: cmod_core::types::BuildType) -> bool {
+    matches!(
+        build_type,
+        cmod_core::types::BuildType::Binary | cmod_core::types::BuildType::SharedLib
+    )
 }
 
 /// Set up the compiler backend from config. `build` is the package's

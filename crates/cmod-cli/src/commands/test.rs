@@ -448,7 +448,11 @@ fn compile_tests(
         &std_compiler,
         shell,
     )?;
-    if let Some(std) = pkg.std.built() {
+    if let Some(std) = pkg
+        .std
+        .current()
+        .or_else(|| pkg.std.persisted(&std_cfg, &std_compiler))
+    {
         bmis.extend(std.bmis);
         obj_files.extend(std.objs);
     }
