@@ -143,6 +143,28 @@ impl StdModuleBuilds {
     }
 }
 
+/// Fit `pcms`, the BMIs a package's compiles get, to the package's
+/// language standard: the standard library modules stay only for a
+/// package with the build's standard, the only one that may import them
+/// (ADR 0009, section 3). Others never get them, whatever came before them
+/// in the build.
+pub fn fit_to_standard(
+    pcms: &mut HashMap<String, PathBuf>,
+    built: Option<&BuiltStd>,
+    cxx_standard: &str,
+) {
+    match built {
+        Some(std) if std.cxx_standard == cxx_standard => {
+            pcms.extend(std.bmis.iter().map(|(n, p)| (n.clone(), p.clone())));
+        }
+        _ => {
+            for name in STD_MODULES {
+                pcms.remove(*name);
+            }
+        }
+    }
+}
+
 /// Where a build records the modules it compiled, for a later command.
 const LAST_BUILT: &str = "last-built";
 
@@ -453,6 +475,25 @@ mod tests {
         // In memory, a new build has compiled nothing yet.
         let builds = StdModuleBuilds::new(dir.clone(), "20".to_string());
         assert!(builds.current().is_none());
+    }
+
+    /// The std BMIs reach packages with the build's standard and no
+    /// other, even when an earlier package put them in the map.
+    #[test]
+    fn test_fit_to_standard() {
+        let built = BuiltStd {
+            bmis: HashMap::from([("std".to_string(), PathBuf::from("std.pcm"))]),
+            objs: vec![PathBuf::from("std.o")],
+            cxx_standard: "20".to_string(),
+            key: "k".to_string(),
+        };
+        let mut pcms = HashMap::from([("fmt".to_string(), PathBuf::from("fmt.pcm"))]);
+        fit_to_standard(&mut pcms, Some(&built), "20");
+        assert_eq!(pcms.len(), 2);
+        fit_to_standard(&mut pcms, Some(&built), "17");
+        assert_eq!(pcms.keys().collect::<Vec<_>>(), ["fmt"]);
+        fit_to_standard(&mut pcms, None, "20");
+        assert_eq!(pcms.len(), 1);
     }
 
     #[test]

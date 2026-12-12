@@ -46,7 +46,8 @@ earlier versions ignore.
 
 The spdlog program needs cmod 0.1.0-alpha.15 or later on every platform: it
 fails unless spdlog's definitions reach it, so that it calls the compiled
-library. With MSVC, all the programs need 0.1.0-alpha.15 or later. fmt and spdlog
+library. With MSVC, all the programs need 0.1.0-alpha.15 or later, and the
+maths program 0.1.0-alpha.16 or later (an import followed by a comment). fmt and spdlog
 pass `/utf-8` and spdlog's definitions to their users with `public_flags`
 and `public_defines` (ADR 0008), Abseil's archive is made through a
 response file, and Catch2's `main()` comes from a library, which links as

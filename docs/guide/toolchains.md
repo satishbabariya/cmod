@@ -78,7 +78,7 @@ Set `CMOD_STD_MODULE_MANIFEST` to its path if yours is elsewhere.
 The module is compiled with the root's `cxx_standard`, target, `stdlib` and
 profile, and none of a package's own flags. Every package that imports
 `std` must use the root's `cxx_standard`; one that does not is reported
-before anything compiles. Packages that do not import `std` keep their own
+when the build reaches it. Packages that do not import `std` keep their own
 standard.
 
 ## Compiler Detection

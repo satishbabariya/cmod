@@ -880,8 +880,15 @@ pub(crate) fn build_module(
             shell,
         )?;
     }
-    if let Some(std) = pkg.std.current() {
-        dep_artifacts.pcms.extend(std.bmis);
+    // Its compiles get std's BMIs when it has the build's standard; a
+    // program links std's objects whenever the build compiled them
+    let std_now = pkg.std.current();
+    super::std_module::fit_to_standard(
+        &mut dep_artifacts.pcms,
+        std_now.as_ref(),
+        &backend_cfg.cxx_standard,
+    );
+    if let Some(std) = std_now {
         if links_programs(build_type) {
             for obj in std.objs {
                 if !dep_artifacts.objs.contains(&obj) {
@@ -1451,6 +1458,14 @@ fn build_vendored_dependencies(
         if let Some(std) = &std_now {
             artifacts.pcms.extend(std.bmis.clone());
         }
+        // This package's compiles get std's BMIs only with the build's
+        // standard, whatever was built before it
+        let mut dep_pcms = artifacts.pcms.clone();
+        super::std_module::fit_to_standard(
+            &mut dep_pcms,
+            std_now.as_ref(),
+            &backend_cfg.cxx_standard,
+        );
 
         // Set up cache
         let cache = ArtifactCache::new(dep_config.cache_dir());
@@ -1479,7 +1494,7 @@ fn build_vendored_dependencies(
             .with_jobs(jobs)
             .with_force(force)
             .with_no_cache(no_cache)
-            .with_extra_pcm_paths(artifacts.pcms.clone())
+            .with_extra_pcm_paths(dep_pcms)
             .with_extra_obj_paths(extra_objs)
             .with_link_libs(artifacts.link.clone())
             .with_assembly(assembly)
@@ -1934,11 +1949,14 @@ fn build_workspace(
                 shell,
             )?;
         }
-        if let Some(std) = root.std.current() {
-            extra_pcms.extend(std.bmis);
-            if links_programs(build_type) {
-                extra_objs.extend(std.objs);
-            }
+        let std_now = root.std.current();
+        super::std_module::fit_to_standard(
+            &mut extra_pcms,
+            std_now.as_ref(),
+            &backend_cfg.cxx_standard,
+        );
+        if let (Some(std), true) = (std_now, links_programs(build_type)) {
+            extra_objs.extend(std.objs);
         }
         let mut runner_instance = BuildRunner::new(backend, Some(cache))
             .with_jobs(jobs)

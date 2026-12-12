@@ -85,14 +85,21 @@ It is compiled with the backend's own flags for the profile (optimization,
 `NDEBUG`, `/EHsc`) and nothing from any package's `extra_flags`,
 `include_dirs` or public settings (ADR 0008), plus what the module itself
 needs: Clang `-Wno-reserved-module-identifier`, and the manifest's include
-directories. Every compile that imports it is given its BMI, as a
-dependency's is: `-fmodule-file=std=...`, GCC's module mapper,
-`/reference std=...`.
+directories. Once the build has compiled it, every compile of a package
+with the build's language standard is given its BMI, as a dependency's is
+(`-fmodule-file=std=...`, GCC's module mapper, `/reference std=...`),
+whether or not the unit imports `std` itself: MSVC and GCC need it to read
+a module that imports `std` even where the unit does not. A package with
+another standard never gets it, whatever was built before it. Which
+packages of the build's standard get it depends on the build order (those
+built before the first import do not), so a build whose dependencies start
+importing `std` recompiles the packages after them.
 
 The language standard is the root's `cxx_standard`. A package that imports
-`std` with another standard is an error naming it, before anything
-compiles: Clang refuses the mismatch, and one program cannot link two
-copies of the module's initializer.
+`std` with another standard is an error naming it, when the build reaches
+that package (dependencies built before it may already be compiled): Clang
+refuses the mismatch, and one program cannot link two copies of the
+module's initializer.
 
 A rebuilt toolchain or a changed setting gives another key, so the module
 is rebuilt; an unchanged one compiles nothing (the source and the headers
