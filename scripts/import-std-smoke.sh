@@ -110,4 +110,27 @@ cd "$dir/app2"
 out=$(./build/debug/app2 | tr -d '\r')
 echo "$out"
 [ "$out" = "hello through greet" ] || { echo "::error::unexpected output: $out"; exit 1; }
+# A C++17 package built after the std module: it does not import std, and
+# its compile must not be disturbed by it (app3 depends on greet, which
+# imports std, and then on legacy, which is C++17).
+mkdir -p "$dir/legacy/src" "$dir/app3/src"
+sed -e 's/name = "greet"/name = "legacy"/' -e 's/cxx_standard = "20"/cxx_standard = "17"/' \
+  -e '/^\[module\]/,/^root/d' "$dir/greet/cmod.toml" > "$dir/legacy/cmod.toml"
+cat > "$dir/legacy/src/legacy.cpp" <<'CPP'
+#include <string>
+int legacy_size() { return static_cast<int>(std::string("c++17").size()); }
+CPP
+sed -e 's/name = "app"/name = "app3"/' "$dir/app/cmod.toml" > "$dir/app3/cmod.toml"
+printf 'legacy = { path = "../legacy" }\n' >> "$dir/app3/cmod.toml"
+cat > "$dir/app3/src/main.cpp" <<'CPP'
+#include <cstdio>
+import local.greet;
+int legacy_size();
+int main() { std::printf("%s %d\n", greet("and c++17").c_str(), legacy_size()); }
+CPP
+cd "$dir/app3"
+"$CMOD" build
+out=$(./build/debug/app3 | tr -d '\r')
+echo "$out"
+[ "$out" = "hello and c++17 5" ] || { echo "::error::unexpected output: $out"; exit 1; }
 echo "import std smoke passed ($COMPILER)"
