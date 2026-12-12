@@ -930,6 +930,9 @@ impl HostBuilds {
             .unwrap_or_else(|| config.manifest.activated_features(&[], true));
         let cfg = ctx.cfg.with_features(features);
         let build = super::common::package_build(&config.manifest, &cfg, shell)?;
+        let std = Arc::new(super::std_module::StdModuleBuilds::for_root(
+            &config, &build,
+        ));
         let pkg = PackageCfg {
             cfg,
             build,
@@ -937,7 +940,7 @@ impl HostBuilds {
             features: ctx.features.clone(),
             host: self.clone(),
             path_deps: Default::default(),
-            std: Arc::new(super::std_module::StdModuleBuilds::for_root(&config)),
+            std,
             relink: None,
         };
         Ok((config, pkg))

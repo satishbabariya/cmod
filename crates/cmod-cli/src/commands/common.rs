@@ -131,6 +131,7 @@ impl PackageCfg {
         }
         consent(host.check_host(config))?;
         let features = FeaturePlan::new(config, &cfg, &packages)?;
+        let std = Arc::new(super::std_module::StdModuleBuilds::for_root(config, &build));
         Ok(PackageCfg {
             cfg,
             build,
@@ -138,7 +139,7 @@ impl PackageCfg {
             features: Arc::new(features),
             host: Arc::new(host),
             path_deps: Default::default(),
-            std: Arc::new(super::std_module::StdModuleBuilds::for_root(config)),
+            std,
             relink: None,
         })
     }
@@ -2283,7 +2284,10 @@ mod tests {
             packages,
             features: Default::default(),
             path_deps: Default::default(),
-            std: Arc::new(super::super::std_module::StdModuleBuilds::for_root(config)),
+            std: Arc::new(super::super::std_module::StdModuleBuilds::for_root(
+                config,
+                &config.default_build().unwrap(),
+            )),
             relink: None,
         }
     }

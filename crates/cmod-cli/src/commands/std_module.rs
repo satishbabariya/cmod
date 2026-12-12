@@ -32,27 +32,45 @@ pub struct StdModuleBuilds {
     dir: PathBuf,
     /// The root's `cxx_standard`, which they are compiled with.
     cxx_standard: String,
+    /// The root's compiler settings and compiler, which they are compiled
+    /// with whichever package imports them first.
+    root: Option<(BackendConfig, Compiler)>,
     built: Mutex<Option<BuiltStd>>,
 }
 
 impl StdModuleBuilds {
-    /// For the build of the root `config`: its build directory and its
-    /// `cxx_standard`.
-    pub fn for_root(config: &cmod_core::config::Config) -> Self {
-        let cxx_standard = config
-            .manifest
-            .toolchain
-            .as_ref()
-            .and_then(|tc| tc.cxx_standard.clone())
-            .unwrap_or_else(|| "20".to_string());
-        StdModuleBuilds::new(config.build_dir().join("std"), cxx_standard)
+    /// For the build of the root `config`, whose folded `[build]` is
+    /// `build`: its build directory, and its compiler and settings.
+    pub fn for_root(
+        config: &cmod_core::config::Config,
+        build: &cmod_core::manifest::Build,
+    ) -> Self {
+        let (cfg, compiler, _) = super::build::setup_compiler(config, build, &[]);
+        let mut builds =
+            StdModuleBuilds::new(config.build_dir().join("std"), cfg.cxx_standard.clone());
+        builds.root = Some((cfg, compiler));
+        builds
     }
 
     pub fn new(dir: PathBuf, cxx_standard: String) -> Self {
         StdModuleBuilds {
             dir,
             cxx_standard,
+            root: None,
             built: Mutex::new(None),
+        }
+    }
+
+    /// The settings the modules are compiled with: the root's, or, for a
+    /// build made without them, the caller's.
+    fn settings<'a>(
+        &'a self,
+        cfg: &'a BackendConfig,
+        compiler: &'a Compiler,
+    ) -> (&'a BackendConfig, &'a Compiler) {
+        match &self.root {
+            Some((cfg, compiler)) => (cfg, compiler),
+            None => (cfg, compiler),
         }
     }
 
@@ -68,6 +86,7 @@ impl StdModuleBuilds {
     /// compiled for the toolchain and settings of `cfg` and its files are
     /// still there: `cmod test` links the code that build compiled.
     pub fn persisted(&self, cfg: &BackendConfig, compiler: &Compiler) -> Option<BuiltStd> {
+        let (cfg, compiler) = self.settings(cfg, compiler);
         let text = std::fs::read_to_string(self.dir.join(LAST_BUILT)).ok()?;
         let built = parse_last_built(&text)?;
         let base = std_config(cfg);
@@ -116,6 +135,7 @@ impl StdModuleBuilds {
                 return Ok(Some(have.clone()));
             }
         }
+        let (cfg, compiler) = self.settings(cfg, compiler);
         let fresh = compile_std(&self.dir, package, &wanted, cfg, compiler, shell)?;
         std::fs::write(self.dir.join(LAST_BUILT), last_built_text(&fresh))?;
         *built = Some(fresh.clone());
@@ -163,24 +183,63 @@ fn parse_last_built(text: &str) -> Option<BuiltStd> {
 /// files.
 pub fn std_imports(text: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_start();
-        let line = line
-            .strip_prefix("export")
-            .map(str::trim_start)
-            .unwrap_or(line);
-        let Some(rest) = line.strip_prefix("import") else {
-            continue;
-        };
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let name = rest.trim().trim_end_matches(';').trim();
-        if STD_MODULES.contains(&name) && !found.iter().any(|f| f == name) {
-            found.push(name.to_string());
+    for line in without_comments(text).lines() {
+        // Several declarations may share a line
+        for decl in line.split(';') {
+            let decl = decl.trim_start();
+            let decl = decl
+                .strip_prefix("export")
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+                .unwrap_or(decl);
+            let Some(rest) = decl.strip_prefix("import") else {
+                continue;
+            };
+            if !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let name = rest.trim();
+            if STD_MODULES.contains(&name) && !found.iter().any(|f| f == name) {
+                found.push(name.to_string());
+            }
         }
     }
     found
+}
+
+/// `text` with its `//` and `/* */` comments replaced by spaces, newlines
+/// kept. String literals are not told apart: an import is never in one.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('/')) => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                    }
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn standard_mismatch(package: &str, wants: &str, built: &str) -> CmodError {
@@ -227,7 +286,12 @@ fn unsupported(backend: &dyn CompilerBackend, cfg: &BackendConfig, target: &str)
         ));
     }
     if backend.kind() == Compiler::Clang {
-        if backend.version().contains("Apple") {
+        let banner = std::process::Command::new(backend.compiler_path())
+            .arg("--version")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if banner.contains("Apple clang") {
             return Some(
                 "Apple Clang ships no standard library module: use LLVM's Clang \
                  (CXX, and SCAN_DEPS for its clang-scan-deps)"
@@ -336,6 +400,8 @@ fn std_key(backend: &dyn CompilerBackend, manifest: &Path) -> String {
     hasher.update(backend.version());
     hasher.update(backend.compiler_path().display().to_string());
     hasher.update(manifest.display().to_string());
+    // Its contents too: the sources and include directories come from it
+    hasher.update(std::fs::read(manifest).unwrap_or_default());
     hasher
         .finalize()
         .iter()
@@ -391,10 +457,16 @@ mod tests {
 
     #[test]
     fn test_std_imports_in_text() {
-        let text = "#include <cstdio>\nimport std;\n  export import std.compat ;\nimport fmt;\n\
-                    import stdx;\nimportant();\n// import std; in a comment is found too\n";
+        let text = "#include <cstdio>\nimport std; // the standard library\n\
+                    export import std.compat ;\nimport fmt;\nimport stdx;\nimportant();\n";
         assert_eq!(std_imports(text), ["std", "std.compat"]);
         assert!(std_imports("import fmt;\n").is_empty());
+        // Commented out, it is no import
+        assert!(
+            std_imports("// import std;\n/* import std;\n import std.compat; */\nint x;\n")
+                .is_empty()
+        );
+        assert_eq!(std_imports("/* a */ import std; int main() {}\n"), ["std"]);
     }
 
     /// Only std and std.compat are built; a package importing neither

@@ -1408,6 +1408,10 @@ fn test_workspace(
                 if !opts.no_fail_fast {
                     return Err(e);
                 }
+                // Its tests did not run: count it as failed
+                let mut summary = TestSummary::new();
+                summary.failed = 1;
+                member_summaries.push((member.name.clone(), summary));
             }
         }
     }

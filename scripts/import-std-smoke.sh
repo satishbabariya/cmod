@@ -85,7 +85,16 @@ if grep -qE '^ *(Compiled|Linked) ' build2.log; then
 fi
 
 "$CMOD" compile-commands
-grep -q 'std' compile_commands.json || { echo "::error::compile_commands.json names no std BMI"; exit 1; }
+# Each compiler's own way of naming the std BMI (-std=c++20 alone matches
+# "std"): Clang -fmodule-file=std=..., MSVC /reference std=..., GCC a
+# module mapper with a line for std.
+case $COMPILER in
+  clang) grep -q -- '-fmodule-file=std=' compile_commands.json ;;
+  msvc) grep -q '"std=' compile_commands.json ;;
+  gcc)
+    mapper=$(grep -o -- '-fmodule-mapper=[^"]*' compile_commands.json | head -1 | cut -d= -f2-)
+    [ -n "$mapper" ] && grep -q '^std ' "$mapper" ;;
+esac || { echo "::error::compile_commands.json gives no std BMI"; cat compile_commands.json; exit 1; }
 
 # A program that imports only local.greet, which imports std: MSVC and GCC
 # must still be told where std's BMI is, and the program links its object.
