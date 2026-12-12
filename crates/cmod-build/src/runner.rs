@@ -2461,9 +2461,18 @@ pub fn extract_imports_from_content(content: &str) -> Vec<String> {
             .unwrap_or(trimmed);
 
         if let Some(after_import) = after_export.strip_prefix("import") {
-            // Skip module declarations that happen to start with "import"
-            // (shouldn't occur in valid C++20, but be safe)
-            let name = after_import.trim().trim_end_matches(';').trim();
+            // `import` itself, not a name that starts with it (`important()`)
+            if !after_import.starts_with(char::is_whitespace) {
+                continue;
+            }
+            // The name ends at the `;`, or at a comment on the same line:
+            // `export import sm.grid; // for gridfeatures` imports sm.grid
+            let end = [";", "//", "/*"]
+                .iter()
+                .filter_map(|stop| after_import.find(stop))
+                .min()
+                .unwrap_or(after_import.len());
+            let name = after_import[..end].trim();
             if !name.is_empty() {
                 imports.push(name.to_string());
             }
@@ -3389,6 +3398,26 @@ import :detail;
         let content = "import base\nimport utils;\n";
         let imports = extract_imports_from_content(content);
         assert_eq!(imports, vec!["base", "utils"]);
+    }
+
+    /// A comment after the declaration is not part of the name. Without
+    /// this, MSVC builds (which take imports from the source text) lost
+    /// the edge `export import sm.grid; // for gridfeatures` and failed with
+    /// C2230 "could not find module 'sm.grid'".
+    #[test]
+    fn test_extract_imports_trailing_comments() {
+        let content = "\
+export module sm.cartgrid;
+export import sm.grid; // for gridfeatures
+import sm.vec;/* why */
+import std ; // the library
+important();
+importer = 1;
+";
+        assert_eq!(
+            extract_imports_from_content(content),
+            vec!["sm.grid", "sm.vec", "std"]
+        );
     }
 
     #[test]
