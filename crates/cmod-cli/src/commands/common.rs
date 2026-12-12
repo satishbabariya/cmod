@@ -52,6 +52,9 @@ pub struct PackageCfg {
     /// The path dependencies this build has built so far, shared by every
     /// package of the build: each is built once per configuration.
     pub path_deps: Arc<PathDepBuilds>,
+    /// The build's standard library modules (ADR 0009): shared, like
+    /// `path_deps`, by every package of one build; a host build has its own.
+    pub std: Arc<super::std_module::StdModuleBuilds>,
     /// Why this package's link must run whatever its inputs: set for a
     /// host tool whose executable is not the one cmod linked (ADR 0006).
     pub relink: Option<cmod_build::incremental::RebuildReason>,
@@ -135,6 +138,7 @@ impl PackageCfg {
             features: Arc::new(features),
             host: Arc::new(host),
             path_deps: Default::default(),
+            std: Arc::new(super::std_module::StdModuleBuilds::for_root(config)),
             relink: None,
         })
     }
@@ -2279,6 +2283,7 @@ mod tests {
             packages,
             features: Default::default(),
             path_deps: Default::default(),
+            std: Arc::new(super::super::std_module::StdModuleBuilds::for_root(config)),
             relink: None,
         }
     }

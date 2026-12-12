@@ -433,6 +433,26 @@ fn compile_tests(
     let mut bmis = collect_bmis(config, &pkg.build, &pcm_dir, backend.bmi_extension());
     let mut obj_files = collect_obj_files(config, &pkg.build, &obj_dir);
 
+    // The standard library module, when a test imports it or the build
+    // compiled it (ADR 0009): its BMIs, and its objects, linked once
+    let test_imports: Vec<String> = test_sources
+        .iter()
+        .filter_map(|t| std::fs::read_to_string(t).ok())
+        .flat_map(|text| super::std_module::std_imports(&text))
+        .collect();
+    let (std_cfg, std_compiler, _) = super::build::setup_compiler(config, &pkg.build, &[]);
+    pkg.std.ensure(
+        &config.manifest.package.name,
+        &test_imports,
+        &std_cfg,
+        &std_compiler,
+        shell,
+    )?;
+    if let Some(std) = pkg.std.built() {
+        bmis.extend(std.bmis);
+        obj_files.extend(std.objs);
+    }
+
     // Collect dependency artifacts (PCMs, objects, include dirs), after
     // the package's own generated headers, which the build just wrote
     let mut dep_include_flags: Vec<String> =
@@ -1363,6 +1383,7 @@ fn test_workspace(
             features: root.features.clone(),
             host: root.host.clone(),
             path_deps: root.path_deps.clone(),
+            std: root.std.clone(),
             relink: None,
         };
 

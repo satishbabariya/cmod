@@ -7,3 +7,4 @@ pub mod host;
 pub mod incremental;
 pub mod plan;
 pub mod runner;
+pub mod stdmodule;

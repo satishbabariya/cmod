@@ -6555,3 +6555,217 @@ fn test_e2e_frameworks_reach_the_binary_on_macos() {
     );
     assert_eq!(build_and_run(&app, "app", &["build"]), "42");
 }
+
+/// `[toolchain]` for a package that imports `std` (ADR 0009): on Linux,
+/// Clang's std module is libc++'s.
+fn std_toolchain() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "[toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n"
+    } else {
+        "[toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\nstdlib = \"libc++\"\n"
+    }
+}
+
+/// Whether the toolchain has no std module for cmod to build, from a
+/// failed build's output: such a host skips the test.
+fn no_std_module(output: &std::process::Output) -> bool {
+    let err = stderr(output);
+    !output.status.success() && err.contains("found no standard library module manifest")
+}
+
+/// ADR 0009: a program and the library it uses both import `std`; the
+/// module is compiled once, linked once, and a second build does nothing.
+/// `compile_commands.json` names its BMI.
+#[test]
+fn test_e2e_import_std_builds_the_standard_library_module_once() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let lib = tmp.path().join("greet");
+    fs::create_dir_all(lib.join("src")).unwrap();
+    fs::write(
+        lib.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"greet\"\nversion = \"0.1.0\"\n\n{}\n\
+             [module]\nname = \"local.greet\"\nroot = \"src/greet.cppm\"\n\n\
+             [build]\ntype = \"static-lib\"\n",
+            std_toolchain()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        lib.join("src/greet.cppm"),
+        "export module local.greet;\nimport std;\n\
+         export std::string greet(std::string_view who) { return std::string(\"hello \") + std::string(who); }\n",
+    )
+    .unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{}\n\
+             [build]\ntype = \"binary\"\n\n[dependencies]\ngreet = {{ path = \"../greet\" }}\n",
+            std_toolchain()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.cpp"),
+        "import std;\nimport local.greet;\n\
+         int main() { std::vector<std::string> v{greet(\"std\")}; std::cout << v.front() << '\\n'; }\n",
+    )
+    .unwrap();
+
+    let first = run_cmod_with_llvm(&app, &["build"]);
+    if no_std_module(&first) {
+        eprintln!("Skipping: this toolchain has no std module");
+        return;
+    }
+    assert!(first.status.success(), "{}", stderr(&first));
+    let log = stderr(&first);
+    assert_eq!(
+        log.matches("Compiled standard library module `std`")
+            .count(),
+        1,
+        "{log}"
+    );
+    let run = Command::new(app.join("build/debug/app")).output().unwrap();
+    assert_eq!(stdout(&run).trim(), "hello std");
+
+    let second = run_cmod_with_llvm(&app, &["build"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let log = format!("{}{}", stdout(&second), stderr(&second));
+    assert!(
+        !log.contains("Compiled") && !log.contains("Linked"),
+        "{log}"
+    );
+
+    let cc = run_cmod_with_llvm(&app, &["compile-commands"]);
+    assert!(cc.status.success(), "{}", stderr(&cc));
+    let db = fs::read_to_string(app.join("compile_commands.json")).unwrap();
+    assert!(db.contains("-fmodule-file=std="), "{db}");
+}
+
+/// ADR 0009: a package that imports `std` with another standard than the
+/// build's is refused, naming it, before the mismatch reaches Clang.
+#[test]
+fn test_e2e_import_std_with_another_standard_is_refused() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let lib = tmp.path().join("newer");
+    fs::create_dir_all(lib.join("src")).unwrap();
+    fs::write(
+        lib.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"newer\"\nversion = \"0.1.0\"\n\n{}\n[build]\ntype = \"static-lib\"\n",
+            std_toolchain().replace("\"20\"", "\"23\"")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        lib.join("src/newer.cpp"),
+        "import std;\nint newer() { return static_cast<int>(std::string(\"x\").size()); }\n",
+    )
+    .unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{}\n\
+             [build]\ntype = \"binary\"\n\n[dependencies]\nnewer = {{ path = \"../newer\" }}\n",
+            std_toolchain()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.cpp"),
+        "import std;\nint newer();\nint main() { std::vector<int> v; return newer() - 1; }\n",
+    )
+    .unwrap();
+    let output = run_cmod_with_llvm(&app, &["build"]);
+    if no_std_module(&output) {
+        eprintln!("Skipping: this toolchain has no std module");
+        return;
+    }
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(
+        err.contains("imports `std` with cxx_standard = \"")
+            && err.contains("must use one standard"),
+        "{err}"
+    );
+}
+
+/// ADR 0009: with Clang on a non-Apple target, the std module is
+/// libc++'s, so a build without `stdlib = "libc++"` is told to set it.
+#[test]
+fn test_e2e_import_std_with_clang_needs_libcxx_off_apple() {
+    let tmp = TempDir::new().unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+         [toolchain]\ncompiler = \"clang\"\ncxx_standard = \"20\"\n\n[build]\ntype = \"binary\"\n",
+    )
+    .unwrap();
+    fs::write(app.join("src/main.cpp"), "import std;\nint main() {}\n").unwrap();
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let output = run_cmod_with_llvm(&app, &["--target", "x86_64-unknown-linux-gnu", "build"]);
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(
+        err.contains("app imports `std`") && err.contains("stdlib = \"libc++\""),
+        "{err}"
+    );
+}
+
+/// ADR 0009: a test file that imports `std` gets the module, and the
+/// test binary links it.
+#[test]
+fn test_e2e_cmod_test_imports_std() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{}\n[build]\ntype = \"static-lib\"\n",
+            std_toolchain()
+        ),
+    )
+    .unwrap();
+    fs::write(app.join("src/lib.cpp"), "int value() { return 3; }\n").unwrap();
+    fs::write(
+        app.join("tests/test_std.cpp"),
+        "import std;\nint value();\n\
+         int main() { std::vector<int> v(value()); return v.size() == 3 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    let output = run_cmod_with_llvm(&app, &["test"]);
+    if no_std_module(&output) {
+        eprintln!("Skipping: this toolchain has no std module");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+}

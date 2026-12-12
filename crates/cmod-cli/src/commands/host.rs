@@ -937,6 +937,7 @@ impl HostBuilds {
             features: ctx.features.clone(),
             host: self.clone(),
             path_deps: Default::default(),
+            std: Arc::new(super::std_module::StdModuleBuilds::for_root(&config)),
             relink: None,
         };
         Ok((config, pkg))

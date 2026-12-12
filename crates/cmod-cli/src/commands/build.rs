@@ -869,6 +869,32 @@ pub(crate) fn build_module(
 
     let build_type = pkg.build.build_type.unwrap_or_default();
 
+    // The standard library module, when it imports it (ADR 0009): once per
+    // build, then linked into the programs, never archived.
+    if dry_run.is_none() {
+        if let Some(std) = pkg.std.ensure(
+            &config.manifest.package.name,
+            graph.external_imports.values().flatten(),
+            &backend_cfg,
+            &backend.kind(),
+            shell,
+        )? {
+            dep_artifacts.pcms.extend(std.bmis);
+        }
+    }
+    if matches!(
+        build_type,
+        cmod_core::types::BuildType::Binary | cmod_core::types::BuildType::SharedLib
+    ) {
+        if let Some(std) = pkg.std.built() {
+            for obj in std.objs {
+                if !dep_artifacts.objs.contains(&obj) {
+                    dep_artifacts.objs.push(obj);
+                }
+            }
+        }
+    }
+
     // Its own system libraries and frameworks, then its dependencies'
     // (ADR 0007)
     let mut package_link = super::common::link_libs(&pkg.build);
@@ -1414,6 +1440,20 @@ fn build_vendored_dependencies(
         let graph = build_module_graph(&sources, &dep_config.manifest.package.name, scan.as_ref())?;
         graph.validate()?;
 
+        // The build's standard library module, when it imports it (ADR
+        // 0009); the packages after it, and the root, get it too.
+        if dry_run.is_none() {
+            if let Some(std) = consumer.std.ensure(
+                &dep_config.manifest.package.name,
+                graph.external_imports.values().flatten(),
+                &backend_cfg,
+                &backend.kind(),
+                shell,
+            )? {
+                artifacts.pcms.extend(std.bmis);
+            }
+        }
+
         // Set up cache
         let cache = ArtifactCache::new(dep_config.cache_dir());
         let build_type = dep_pkg.build.build_type.unwrap_or_default();
@@ -1881,6 +1921,27 @@ fn build_workspace(
         let scan = SourceScan::for_backend(backend.as_ref(), &build_dir, dry_run.is_none());
         let graph = build_module_graph(&sources, &member.name, scan.as_ref())?;
         graph.validate()?;
+        // The build's standard library module (ADR 0009), and its objects
+        // in the members that link
+        if dry_run.is_none() {
+            if let Some(std) = root.std.ensure(
+                &member.name,
+                graph.external_imports.values().flatten(),
+                &backend_cfg,
+                &backend.kind(),
+                shell,
+            )? {
+                extra_pcms.extend(std.bmis);
+            }
+        }
+        if matches!(
+            build_type,
+            cmod_core::types::BuildType::Binary | cmod_core::types::BuildType::SharedLib
+        ) {
+            if let Some(std) = root.std.built() {
+                extra_objs.extend(std.objs);
+            }
+        }
         let mut runner_instance = BuildRunner::new(backend, Some(cache))
             .with_jobs(jobs)
             .with_force(force)
@@ -2439,6 +2500,7 @@ fn dependency_package(
         features: consumer.features.clone(),
         host: consumer.host.clone(),
         path_deps: consumer.path_deps.clone(),
+        std: consumer.std.clone(),
         relink: None,
     })
 }
