@@ -2772,50 +2772,30 @@ fn extract_imports_from_source(path: &std::path::Path) -> Result<Vec<String>, Cm
                 .trim();
             // For `foo.bar:partition`, parent is `foo.bar`
             // For `foo.bar`, parent is `foo.bar`
-            Some(decl.split(':').next().unwrap_or(decl).to_string())
+            // `module;` opens the global module fragment: no name yet
+            (!decl.is_empty()).then(|| decl.split(':').next().unwrap_or(decl).to_string())
         } else {
             None
         }
     });
 
-    for line in content.lines() {
-        let trimmed = line.trim();
+    // The import declarations, read as runner::extract_imports_from_content
+    // reads them: a comment after the `;` is not part of the name.
+    for module_name in runner::extract_imports_from_content(&content) {
+        // Skip header unit imports (e.g., import <iostream>;)
+        if module_name.starts_with('<') || module_name.starts_with('"') {
+            continue;
+        }
 
-        // Match both `import X;` and `export import X;`
-        let import_part = if trimmed.starts_with("export import ") && trimmed.ends_with(';') {
-            Some(
-                trimmed
-                    .trim_start_matches("export import ")
-                    .trim_end_matches(';')
-                    .trim(),
-            )
-        } else if trimmed.starts_with("import ") && trimmed.ends_with(';') {
-            Some(
-                trimmed
-                    .trim_start_matches("import ")
-                    .trim_end_matches(';')
-                    .trim(),
-            )
-        } else {
-            None
-        };
-
-        if let Some(module_name) = import_part {
-            // Skip header unit imports (e.g., import <iostream>;)
-            if module_name.starts_with('<') || module_name.starts_with('"') {
-                continue;
-            }
-
-            // Qualify partition imports: `:vec3` → `parent_module:vec3`
-            if module_name.starts_with(':') {
-                if let Some(ref parent) = parent_module {
-                    imports.push(format!("{}{}", parent, module_name));
-                } else {
-                    imports.push(module_name.to_string());
-                }
+        // Qualify partition imports: `:vec3` → `parent_module:vec3`
+        if module_name.starts_with(':') {
+            if let Some(ref parent) = parent_module {
+                imports.push(format!("{}{}", parent, module_name));
             } else {
-                imports.push(module_name.to_string());
+                imports.push(module_name);
             }
+        } else {
+            imports.push(module_name);
         }
     }
 
@@ -3256,6 +3236,25 @@ mod tests {
         assert_eq!(
             key("src/unit.cpp", "int cxx_unit() { return 2; }\n"),
             "14ef45b3add7d71db46f753a3095fee8edfc95ea1e79331aeed0af48821f93f1"
+        );
+    }
+
+    /// An import followed by a comment is read; it was skipped, as the
+    /// line did not end with `;`, so MSVC builds of sebsjames/maths lost
+    /// `export import sm.grid; // for gridfeatures`.
+    #[test]
+    fn test_extract_imports_from_source_with_trailing_comment() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("cartgrid.cppm");
+        std::fs::write(
+            &file,
+            "module;\n#include <vector>\nexport module sm.cartgrid;\n\
+             export import sm.grid; // for gridfeatures\nimport :part; /* p */\n",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_imports_from_source(&file).unwrap(),
+            ["sm.grid", "sm.cartgrid:part"]
         );
     }
 
