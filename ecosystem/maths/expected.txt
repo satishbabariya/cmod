@@ -1,0 +1,2 @@
+maths: cross (-3,6,-3) dot 32
+maths: sum 6 max 3
