@@ -54,7 +54,7 @@ Supports Linux (x86_64, aarch64) and macOS (x86_64, Apple Silicon).
 Each release has a zip holding `cmod.exe` for x86_64 and ARM64. In PowerShell, with a tag from the [releases page](https://github.com/satishbabariya/cmod/releases):
 
 ```powershell
-$v = "v0.1.0-alpha.15"
+$v = "v0.1.0-alpha.16"
 $zip = "cmod-$v-x86_64-pc-windows-msvc.zip"   # or aarch64-pc-windows-msvc
 Invoke-WebRequest "https://github.com/satishbabariya/cmod/releases/download/$v/$zip" -OutFile $zip
 Expand-Archive $zip -DestinationPath "$HOME\.cmod\bin" -Force

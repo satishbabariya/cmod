@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.16] - 2026-12-12
+
+A package can now `import std;` (ADR 0009): cmod builds the standard library module the toolchain ships, once per build, with LLVM Clang and libc++, GCC 15 and MSVC. The ecosystem check gains its first library written as C++20 modules from the start, sebsjames/maths (49 modules that import each other), on Linux, macOS and Windows. Porting it found three cmod bugs, fixed here: MSVC builds lost an import followed by a comment, GCC rebuilt every unit that imports a module on each build, and `cmod test` hashed every BMI once per test.
+
 ### Added
 
 - **`import std;`** (ADR 0009). A package can import the standard library as a module, `std` or `std.compat`. cmod finds the module the toolchain ships, compiles it once per build when something imports it, gives its BMI to every compile that imports it, and links its object into the programs and test binaries. It works with LLVM Clang and libc++ (on Linux, set `[toolchain] stdlib = "libc++"`), GCC 15 and MSVC. A package that imports `std` with another `cxx_standard` than the root's is reported before anything compiles, and so are Apple Clang, a GCC before 15 and Clang with libstdc++, each with what to change. `CMOD_STD_MODULE_MANIFEST` names the toolchain's module manifest when cmod cannot find it.
