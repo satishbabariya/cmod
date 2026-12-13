@@ -11,8 +11,8 @@ root = "src/lib.cppm"
 
 [build]
 type = "binary"
-standard = "c++23"
 
 [toolchain]
 compiler = "clang"
+cxx_standard = "23"
 version = ">=17.0.0"
