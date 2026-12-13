@@ -1,6 +1,6 @@
 # ADR 0010: What cmod needs before its first beta
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-13
 - Issue: #242
 
