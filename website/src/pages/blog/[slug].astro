@@ -1,0 +1,138 @@
+---
+/**
+ * A release post: blog/<slug>.md as rendered from the repository, adapted by src/lib/releases.ts.
+ * Older and newer are by release, not by file order.
+ */
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Chev from '../../components/Chev.astro';
+import '../../styles/prose.css';
+import { REPO } from '../../lib/site';
+import { inline } from '../../lib/inline';
+import { adaptPostHtml, changelogHref, githubRelease, isoDate, postHref, shortTitle, sortedPosts, type Post } from '../../lib/releases';
+
+export async function getStaticPaths() {
+  const posts = await sortedPosts();
+  return posts.map((post, i) => ({
+    params: { slug: post.id },
+    props: { post, newer: posts[i - 1], older: posts[i + 1] },
+  }));
+}
+
+interface Props { post: Post; newer?: Post; older?: Post }
+const { post, newer, older } = Astro.props;
+const { title, version, summary } = post.data;
+const date = isoDate(post.data.date);
+const html = adaptPostHtml(post.rendered?.html ?? '');
+type Heading = { depth: number; slug: string; text: string };
+const headings = ((post.rendered?.metadata?.headings ?? []) as Heading[]).filter((h) => h.depth === 2);
+---
+
+<BaseLayout title={`${title.replace(/`/g, '')} — cmod blog`} description={summary.replace(/`/g, '')} path={postHref(post.id)} ogImage={`/og/blog/${post.id}.png`}>
+  <div class="post">
+    <aside class="post-side" aria-label="Release">
+      <div class="side-inner">
+        <a class="go back" href="/blog"><Chev /> All posts</a>
+        <ul class="side-links" role="list">
+          <li><a class="go" href={githubRelease(version)} rel="noopener">Release on GitHub <Chev /></a></li>
+          <li><a class="go" href={changelogHref(version)}>Changelog entry <Chev /></a></li>
+        </ul>
+        {headings.length > 1 && (
+          <>
+            <h2 class="toc-h">In this post</h2>
+            <ul role="list" class="toc-list">
+              {headings.map((h) => <li><a href={`#${h.slug}`}>{h.text}</a></li>)}
+            </ul>
+          </>
+        )}
+      </div>
+    </aside>
+
+    <article class="post-main">
+      <div data-pagefind-body>
+        <header class="post-head">
+          <p class="crumb" data-pagefind-ignore>
+            <a href="/blog">Blog</a><span aria-hidden="true"> › </span><span>Release notes</span>
+          </p>
+          <h1 class="h1 post-title" set:html={inline(title)} />
+          <p class="post-meta" data-pagefind-ignore>
+            <span class="stamp">v{version}</span>
+            <time class="annot" datetime={date}>{date}</time>
+            <a class="go" href={githubRelease(version)} rel="noopener">Release on GitHub <Chev /></a>
+          </p>
+        </header>
+        <div class="prose" set:html={html} />
+      </div>
+
+      <footer class="post-foot" data-pagefind-ignore>
+        <p class="annot src"><a href={`${REPO}/blob/main/blog/${post.id}.md`} rel="noopener">blog/{post.id}.md</a></p>
+        <nav class="pager" aria-label="Older and newer releases">
+          {older ? (
+            <a class="pg prev" href={postHref(older.id)} rel="prev"><span class="pg-k">Older · v{older.data.version}</span><span class="pg-t" set:html={inline(shortTitle(older))} /></a>
+          ) : <span />}
+          {newer && (
+            <a class="pg next" href={postHref(newer.id)} rel="next"><span class="pg-k">Newer · v{newer.data.version}</span><span class="pg-t"><span set:html={inline(shortTitle(newer))} /> <Chev /></span></a>
+          )}
+        </nav>
+      </footer>
+    </article>
+  </div>
+</BaseLayout>
+
+<style>
+  .post { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .post-side { display: none; }
+  .post-main { min-width: 0; padding: 0 var(--gutter) clamp(3rem, 2rem + 3vw, 5rem); }
+  .post-head { padding-block: clamp(2rem, 1.5rem + 2.5vw, 3.5rem) 1.75rem; max-width: 46rem; }
+  .crumb { margin: 0 0 0.75rem; font-size: var(--text-sm); color: var(--muted); }
+  .crumb a { color: var(--muted); }
+  .crumb a:hover { color: var(--ink); }
+  .post-title { max-width: 26ch; }
+  .post-title :global(code) { font-size: 0.85em; }
+  .post-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.875rem; margin: 1.25rem 0 0; }
+  .post-meta .go { min-height: 2rem; }
+
+  /* Wide screens: the release's facts and the post's sections in a column beside it. */
+  @media (min-width: 64rem) {
+    .post { grid-template-columns: 15rem minmax(0, 1fr); }
+    .post-side { display: block; border-inline-end: 1px solid var(--line); }
+    .side-inner {
+      position: sticky; top: 3.5rem; max-height: calc(100dvh - 3.5rem); overflow-y: auto;
+      padding: 1.75rem var(--gutter) 2.5rem; scrollbar-width: thin;
+    }
+    .post-main { padding-inline: 2.5rem; }
+    .post-meta .go { display: none; }
+  }
+  .back { min-height: 2rem; color: var(--muted); }
+  .back :global(.chev) { transform: rotate(180deg); }
+  .back:hover { color: var(--ink); }
+  .side-links { list-style: none; margin: 1.25rem 0 0; padding: 0; border-top: 1px solid var(--line); }
+  .side-links li { border-bottom: 1px solid var(--line); }
+  .side-links .go { min-height: 2.5rem; }
+  .toc-h { margin: 1.75rem 0 0.625rem; font-size: var(--text-sm); font-weight: 500; }
+  .toc-list { list-style: none; margin: 0; padding: 0; border-inline-start: 1px solid var(--line); }
+  .toc-list a {
+    display: block; padding: 0.25rem 0 0.25rem 0.875rem;
+    font-size: 0.8125rem; line-height: 1.4; color: var(--muted); text-decoration: none; transition: color 0.15s ease-out;
+  }
+  .toc-list a:hover { color: var(--ink); }
+
+  .post-foot { margin-top: 3.5rem; max-width: 46rem; border-top: 1px solid var(--line); padding-top: 0.75rem; }
+  .src { margin: 0; overflow-wrap: anywhere; }
+  .src a { color: var(--muted); }
+  .src a:hover { color: var(--ink); }
+  .pager { display: grid; grid-template-columns: 1fr 1fr; margin-top: 2rem; border: 1px solid var(--line); }
+  .pg { display: grid; gap: 0.25rem; align-content: start; padding: 1rem 1.125rem; text-decoration: none; min-width: 0; }
+  .pg:hover { background: var(--raise); }
+  .pg-k { font-size: var(--text-sm); color: var(--muted); }
+  .pg-t { display: inline-flex; align-items: center; gap: 0.5rem; font-weight: 500; overflow-wrap: anywhere; }
+  .pg-t :global(code) { font-size: 0.9em; }
+  .next { text-align: end; justify-items: end; border-inline-start: 1px solid var(--line); }
+  .next .pg-t { justify-content: flex-end; }
+  .next:hover :global(.chev) { transform: translateX(2px); }
+  .pg :global(.chev) { flex: none; transition: transform 0.2s var(--ease-out); }
+  @media (max-width: 29.99rem) {
+    .pager { grid-template-columns: minmax(0, 1fr); }
+    .next { border-inline-start: 0; border-top: 1px solid var(--line); }
+    .pager > span:empty { display: none; }
+  }
+</style>

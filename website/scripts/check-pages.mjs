@@ -21,7 +21,8 @@ for (const [label, opts, zoom] of [
   const ctx = await browser.newContext({ ...opts, reducedMotion: 'reduce' });
   const page = await ctx.newPage();
   for (const r of routes) {
-    await page.goto(base + r, { waitUntil: 'load' });
+    const res = await page.goto(base + r, { waitUntil: 'load' });
+    if (res?.status() !== 200) { failures++; console.error(`status ${res?.status()} ${r}`); continue; }
     if (zoom) await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
     const o = await overflow(page);
     if (o) { failures++; console.error(`overflow ${label} ${r}: ${o}`); }

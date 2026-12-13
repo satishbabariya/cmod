@@ -67,6 +67,8 @@ This adds to `cmod.toml`:
 "github.com/fmtlib/fmt" = "^10.2"
 ```
 
+`cmod add` then resolves and writes `cmod.lock`, so the dependency is ready to build. Without a version, it is added as `"*"`.
+
 ### By branch
 
 ```bash
@@ -78,6 +80,12 @@ Produces:
 ```toml
 [dependencies]
 "github.com/acme/utils" = { branch = "develop" }
+```
+
+The [cmod-ecosystem](https://github.com/cmod-ecosystem) ports of existing libraries (fmt, spdlog, nlohmann/json, Abseil, protobuf and others) are used this way:
+
+```bash
+cmod add github.com/cmod-ecosystem/fmt --branch cmod-support
 ```
 
 ### By exact revision
@@ -294,6 +302,12 @@ Disable a dependency's default features:
 [dependencies]
 "github.com/acme/lib" = { version = "^1.0", default_features = false, features = ["core"] }
 ```
+
+A feature of your own can turn on an optional dependency with `"dep:<name>"`, or a dependency's feature with `"<name>/<feature>"`; each feature listed in `default` or passed with `--features` is defined as `CMOD_FEATURE_<NAME>=1` in your compiles, but not the features it enables. See [`[features]`](configuration.md#features).
+
+## Dev and Build Dependencies
+
+`[dev-dependencies]` are meant for `cmod test`, but are not resolved or fetched yet (see [Dev-Dependencies](testing.md#dev-dependencies)). `[build-dependencies]` are tools, such as a code generator, that the package's `[[generate]]` steps run during the build (ADR 0006): they are locked with the rest of the graph, built for the machine cmod runs on, and never linked into your package. A fetched package that runs code at build time needs the root's consent in `[security] build_tools`. See [`[build-dependencies]`](configuration.md#build-dependencies) and [Code Generators](building.md#code-generators).
 
 ## Target-Specific Dependencies
 

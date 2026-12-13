@@ -7,6 +7,7 @@ import Chev from '../components/Chev.astro';
 import { codeTheme } from '../lib/code-theme.mjs';
 import { INSTALL, REPO, latestRelease } from '../lib/site';
 import { inline } from '../lib/inline';
+import { changelogHref, isoDate, postHref, sortedPosts } from '../lib/releases';
 import type { Figure } from '../lib/tokens';
 
 const theme = codeTheme();
@@ -15,6 +16,10 @@ const release = latestRelease();
 const sentences = release.summary.split(/(?<=\.)\s+(?=[A-Z`])/);
 const [lead, ...rest] = sentences;
 const more = rest.slice(0, 2).join(' ');
+// What's new: the latest release's post, if it has one, and the three most recent posts.
+const posts = await sortedPosts();
+const releasePost = posts.find((p) => p.data.version === release.version);
+const recent = posts.slice(0, 3);
 
 // Headlines and sub-headlines from docs/WEBSITE_CONTENT.md §1; the fourth is the README's feature line.
 const features: { title: string; body: string; href: string; link: string; figure: Figure }[] = [
@@ -123,7 +128,7 @@ const sections = [
   { id: 'how-it-works', label: 'How it works' },
   { id: 'compare', label: 'Compare' },
   { id: 'architecture', label: 'Architecture' },
-  { id: 'release', label: 'Latest release' },
+  { id: 'release', label: "What's new" },
 ];
 ---
 
@@ -144,7 +149,7 @@ const sections = [
         <pre data-language="bash"><code><span class="prompt">$ </span>{INSTALL}</code></pre>
         <p class="install-note">
           Linux and macOS. Windows binaries are on the <a class="u" href={`${REPO}/releases`} rel="noopener">releases page</a>.
-          Needs Git and a compiler that builds C++20 modules: Clang 17+ (the default), GCC 14+ or MSVC.
+          Needs Git and a compiler that builds C++20 modules: Clang 18+ (the default), GCC 14+ or MSVC.
         </p>
       </div>
       <p class="hero-actions">
@@ -266,12 +271,33 @@ const sections = [
 
       <section id="release" class="sec" aria-labelledby="h-release">
         <p class="rel-meta"><span class="stamp">v{release.version}</span> <time class="annot" datetime={release.date}>{release.date}</time></p>
-        <h2 id="h-release" class="head">Latest release. <span class="then" set:html={inline(lead ?? '')} /></h2>
+        <h2 id="h-release" class="head">What's new. <span class="then" set:html={inline(lead ?? '')} /></h2>
         {more && <p class="rel-more" set:html={inline(more)} />}
         <p class="rel-actions">
-          <a class="go" href={`${REPO}/blob/main/CHANGELOG.md#${release.anchor}`} rel="noopener">Read the changelog <Chev /></a>
+          {releasePost && <a class="btn" href={postHref(releasePost.id)}>Read the release notes <Chev /></a>}
+          <a class="go" href={changelogHref(release.version)}>Changelog entry <Chev /></a>
           <a class="go" href={`${REPO}/releases`} rel="noopener">All releases <Chev /></a>
         </p>
+        {recent.length > 0 && (
+          <div class="recent">
+            <h3 class="recent-h">Recent posts</h3>
+            <ul class="rows recent-list" role="list">
+              {recent.map((p) => (
+                <li>
+                  <a class="row recent-row" href={postHref(p.id)}>
+                    <span class="recent-meta"><span class="stamp">v{p.data.version}</span><time class="annot" datetime={isoDate(p.data.date)}>{isoDate(p.data.date)}</time></span>
+                    <span class="recent-text">
+                      <span class="c-main" set:html={inline(p.data.title)} />
+                      <span class="c-sub" set:html={inline(p.data.summary)} />
+                    </span>
+                    <Chev />
+                  </a>
+                </li>
+              ))}
+            </ul>
+            <a class="go" href="/blog">All posts <Chev /></a>
+          </div>
+        )}
       </section>
     </div>
   </div>
@@ -460,7 +486,22 @@ const sections = [
   .rel-meta { margin: 0 0 1.25rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
   .rel-more { margin: 1rem 0 0; max-width: var(--measure-wide); color: var(--muted); font-size: var(--text-ms); }
   .rel-more :global(code) { color: var(--ink); }
-  .rel-actions { display: flex; flex-wrap: wrap; gap: 0 1.75rem; margin: 1.25rem 0 0; }
+  .rel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.75rem; margin: 1.25rem 0 0; }
+  .recent { margin-top: 2.75rem; }
+  .recent-h { margin: 0 0 0.5rem; font-size: var(--text-md); letter-spacing: -0.015em; }
+  .recent-list { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin-bottom: 0.5rem; }
+  .recent-row { grid-template-columns: minmax(0, 1fr) auto; align-items: start; padding: 1rem 0; }
+  .recent-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+  .recent-text { display: grid; gap: 0.25rem; min-width: 0; grid-column: 1; }
+  .recent-text .c-main { overflow-wrap: anywhere; }
+  .recent-text .c-sub { max-width: var(--measure-wide); }
+  .recent-row :global(code) { color: var(--ink); overflow-wrap: anywhere; }
+  .recent-row :global(.chev) { grid-column: 2; grid-row: 1 / span 2; }
+  @media (min-width: 48rem) {
+    .recent-row { grid-template-columns: 12rem minmax(0, 1fr) auto; align-items: baseline; }
+    .recent-text { grid-column: 2; }
+    .recent-row :global(.chev) { grid-column: 3; grid-row: 1; }
+  }
 
   /* close */
   .close {

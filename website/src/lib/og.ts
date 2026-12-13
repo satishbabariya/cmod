@@ -17,8 +17,11 @@ export interface OgInput {
 
 const firstLine = (md: string, re: RegExp) => (re.exec(md)?.[1] ?? '').replace(/`/g, '').replace(/\*\*/g, '').trim();
 
-/** Every page's share card: the home page, the docs home and each guide page. */
-export function ogRoutes(): OgInput[] {
+/** What a release post's card needs: src/pages/og passes the blog collection in. */
+export interface OgPost { id: string; version: string; title: string; summary: string }
+
+/** Every page's share card: the home page, the docs home, each guide page, the blog, its posts and the changelog. */
+export function ogRoutes(posts: OgPost[] = []): OgInput[] {
   const dir = join(repoRoot(), 'docs/guide');
   const files = new Map(readdirSync(dir).filter((f) => f.endsWith('.md')).map((f) => [f.replace(/\.md$/, '').toLowerCase(), f]));
   const scenes: Figure[] = [
@@ -54,6 +57,28 @@ export function ogRoutes(): OgInput[] {
       label: 'DOCS',
     },
     ...docs,
+    {
+      route: 'blog',
+      figure: { scene: 'layers', plate: 'moss' },
+      title: 'cmod blog',
+      subtitle: 'One post per release: what changed, how to use it, and what to change when you upgrade.',
+      label: 'BLOG',
+    },
+    {
+      route: 'changelog',
+      figure: { scene: 'pipeline', plate: 'carbon' },
+      title: 'Changelog',
+      subtitle: 'Every cmod release, newest first.',
+      label: 'CHANGELOG',
+    },
+    ...posts.map((p, i): OgInput => ({
+      route: `blog/${p.id}`,
+      figure: scenes[i % scenes.length]!,
+      // Every title starts with "cmod <version>: "; the label carries the version.
+      title: p.title.replace(/^cmod \S+:\s*/, '').replace(/`/g, ''),
+      subtitle: p.summary.replace(/`/g, ''),
+      label: `RELEASE · ${p.version.toUpperCase()}`,
+    })),
   ];
 }
 

@@ -12,7 +12,7 @@ cmod uses a **Trust On First Use** (TOFU) model:
 
 ### Trust database
 
-The trust database is stored at `~/.config/cmod/trust.toml`. It tracks:
+The trust database is `cmod/trust.toml` in the user's configuration directory: `~/.config/cmod/trust.toml` on Linux, `~/Library/Application Support/cmod/trust.toml` on macOS, `%APPDATA%\cmod\trust.toml` on Windows. It tracks:
 - Git URLs of trusted dependencies
 - Content hashes of previously fetched sources
 - Signature verification status
@@ -49,7 +49,7 @@ This verifies:
 cmod verify --signatures
 ```
 
-Also checks Git commit signatures (GPG or SSH) on dependency repositories.
+Also checks the Git commit signatures (GPG or SSH) of the dependency checkouts at their locked commits. An invalid signature is an error; `--verbose` names each signer and each unsigned commit.
 
 ### Build-time verification
 
@@ -106,13 +106,17 @@ certificate_identity = "user@example.com"
 
 ### Signature policy
 
-Controls how cmod handles unsigned dependencies:
+`signature_policy` sets how strictly `cmod build` and `cmod verify` treat dependencies they cannot verify:
 
 | Policy | Behavior |
 |--------|----------|
-| `none` | No signature verification |
-| `warn` | Warn about unsigned dependencies (default) |
-| `require` | Fail if any dependency is unsigned |
+| `none` | No check (default) |
+| `warn` | `cmod build` warns about git packages in `cmod.lock` without a content hash. `cmod verify` also checks the commit signature of each dependency checked out in `build/deps/`, and warns when it is unsigned or signed by an untrusted key |
+| `require` | `cmod build` fails when a git package in `cmod.lock` has no content hash (exit code 3). `cmod verify` reports an error for each dependency checked out in `build/deps/` whose commit is unsigned or signed by an untrusted key |
+
+Any other value stops the manifest from loading. `cmod emit-cmake` applies the same policy as `cmod build`.
+
+`cmod build` checks content hashes only, never signatures: a hashed but unsigned dependency builds under `require`. An invalid signature is an error under both policies in `cmod verify`.
 
 ## Trusted Sources
 
@@ -214,12 +218,18 @@ Audit dependencies for security and quality issues:
 cmod audit
 ```
 
-This checks for:
-- Known vulnerabilities in dependencies
-- Dependency age and maintenance status
-- Unsigned or unverified sources
-- Fetched packages that run code at build time, and whether `[security]
-  build_tools` lists each (see [Build-time code](#build-time-code))
+It reads `cmod.toml` and `cmod.lock` and reports:
+
+| Finding | Level |
+|---|---|
+| A declared dependency (any target's, or a build-dependency) missing from `cmod.lock` | error |
+| A locked package without a pinned commit | warning |
+| A dependency that follows a `branch` with no `rev` or `tag` | warning |
+| A locked package the manifest does not declare (transitive, or left over) | info |
+| More than 50 declared dependencies | info |
+| Fetched packages that run code at build time, and whether `[security] build_tools` lists each (see [Build-time code](#build-time-code)) | warning |
+
+It does not consult a vulnerability database.
 
 ## Software Bill of Materials (SBOM)
 
@@ -230,11 +240,12 @@ cmod sbom                      # Print to stdout
 cmod sbom -o sbom.json         # Write to file
 ```
 
-The SBOM includes:
-- All direct and transitive dependencies
-- Exact versions and commit hashes
-- Source URLs
-- License information (when available)
+The SBOM is a CycloneDX 1.5 JSON document. It includes:
+- The package itself, and every package in `cmod.lock`, every target's included
+- Each package's locked version, a package URL (`pkg:cmod/<name>@<version>?vcs_url=...`) and its repository as a `vcs` reference
+- The SHA-256 content hash recorded in the lockfile
+- The dependency relationships (`dependencies`)
+- `"scope": "excluded"` for a package only build-dependencies reach
 
 ## Security Best Practices
 
@@ -243,7 +254,7 @@ The SBOM includes:
 3. **Use `--verify` in CI** — catches lockfile tampering
 4. **Enable `verify_checksums`** — verifies content on every fetch
 5. **Set `signature_policy = "warn"` or `"require"`** — track unsigned dependencies
-6. **Run `cmod audit` regularly** — check for known vulnerabilities
+6. **Run `cmod audit` regularly** — catch unlocked, branch-tracking and build-time dependencies
 7. **Generate SBOMs for releases** — `cmod sbom -o sbom.json`
 8. **Review `cmod.lock` diffs in PRs** — catch unexpected dependency changes
 9. **List build-time repositories one by one** — `[security] build_tools` is consent to run their code; use `--allow-build-tools` only after reviewing the changes it lists

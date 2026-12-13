@@ -20,13 +20,27 @@ All fields are optional. Defaults are sensible for most projects.
 
 ## Supported Compilers
 
-| Compiler | Value | Binary | Description |
-|----------|-------|--------|-------------|
-| Clang | `"clang"` | `clang++` | Default. LLVM/Clang — full C++20 module support |
-| GCC | `"gcc"` | `g++` | GNU Compiler Collection |
-| MSVC | `"msvc"` | `cl` | Microsoft Visual C++ |
+| Compiler | Value | Binary | Versions |
+|----------|-------|--------|----------|
+| Clang | `"clang"` | `clang++` | Default. LLVM Clang 18 or later (the oldest the release gates run). Apple's Xcode clang cannot build C++20 modules (see the [macOS note](#macos-note)) |
+| GCC | `"gcc"` | `g++` | GCC 14 or later; `import std;` needs GCC 15 |
+| MSVC | `"msvc"` | `cl` | Visual Studio 18 (MSVC 19.5x), run from a developer prompt |
 
-cmod defaults to Clang and uses `clang-scan-deps` for module dependency discovery (see [The Module Graph](modules.md#the-module-graph)); GCC 14+ scans with `g++` itself. If no scanner is available, cmod reads imports from the source text instead.
+cmod defaults to Clang and uses `clang-scan-deps` for module dependency discovery (see [The Module Graph](modules.md#the-module-graph)); GCC 14+ scans with `g++` itself. If no scanner is available, cmod reads imports from the source text instead; MSVC builds do so today.
+
+`CXX` names the compiler for every backend: with `compiler = "gcc"` cmod runs `CXX`, else the first `g++` on `PATH`; with `compiler = "msvc"`, `CXX`, else the first `cl` on `PATH`. Run MSVC builds from a Developer PowerShell or Developer Command Prompt for Visual Studio, where `cl`, `link`, `lib` and `ml64` are on `PATH`. Programs and test binaries built for Windows are named `<name>.exe`.
+
+## Supported Platforms
+
+These are the platforms and toolchains the release gates build and run on every release (ADR 0010, section 4):
+
+| | Linux x86-64 | macOS arm64 | Windows x86-64 |
+|---|---|---|---|
+| Clang | 18 or later (ecosystem gate on 18) | Homebrew LLVM, as the gate installs it | — |
+| GCC | 14 or later; `import std` needs 15 | — | — |
+| MSVC | — | — | Visual Studio 18 (19.5x) |
+
+The gates are `scripts/release-smoke.sh`, `scripts/import-std-smoke.sh`, the ecosystem check (a program built against each [cmod-ecosystem](https://github.com/cmod-ecosystem) port from a new project) and the llvm-tblgen port's `check` workflow (see `CONTRIBUTING.md`, Releases). Release binaries are also published for Linux arm64, Linux musl, macOS x86-64 and Windows arm64; no gate runs them yet.
 
 ## C++ Standard
 
@@ -35,6 +49,8 @@ cmod defaults to Clang and uses `clang-scan-deps` for module dependency discover
 cxx_standard = "20"    # C++20 (default)
 # cxx_standard = "23"  # C++23
 ```
+
+The value is passed to the compiler as `-std=c++<value>` (`/std:c++<value>` with MSVC). With Clang and GCC, a package's `.c` sources are compiled as C (`-std=c17 -x c`).
 
 ## Standard Library
 
@@ -98,8 +114,8 @@ The scanner is looked up beside the compiler so that it is the same LLVM: with o
 The environment variables take absolute precedence and accept full paths:
 
 ```bash
-CXX=/opt/homebrew/opt/llvm@18/bin/clang++ \
-SCAN_DEPS=/opt/homebrew/opt/llvm@18/bin/clang-scan-deps \
+CXX=/opt/homebrew/opt/llvm/bin/clang++ \
+SCAN_DEPS=/opt/homebrew/opt/llvm/bin/clang-scan-deps \
 cmod build
 ```
 
@@ -115,15 +131,17 @@ C++20 modules the way cmod drives them — builds fail with errors like
 of the two detection steps:
 
 ```bash
-brew install llvm@18
+brew install llvm
 
 # Option A: put it first on PATH (affects everything in the shell)
-export PATH="/opt/homebrew/opt/llvm@18/bin:$PATH"
+export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 
 # Option B: pin just cmod's binaries (per-project .envrc works well)
-export CXX=/opt/homebrew/opt/llvm@18/bin/clang++
-export SCAN_DEPS=/opt/homebrew/opt/llvm@18/bin/clang-scan-deps
+export CXX=/opt/homebrew/opt/llvm/bin/clang++
+export SCAN_DEPS=/opt/homebrew/opt/llvm/bin/clang-scan-deps
 ```
+
+A versioned formula such as `llvm@18` works the same way, under `/opt/homebrew/opt/llvm@18/bin`. `cmod toolchain check` warns when the compiler it finds is Apple's.
 
 ## Toolchain Commands
 
@@ -133,7 +151,18 @@ export SCAN_DEPS=/opt/homebrew/opt/llvm@18/bin/clang-scan-deps
 cmod toolchain show
 ```
 
-Displays the resolved toolchain configuration: compiler, version, C++ standard, stdlib, target triple, and sysroot.
+Displays the resolved toolchain configuration:
+
+```text
+   Toolchain active configuration
+    Compiler clang
+    Resolved /opt/homebrew/opt/llvm@23/bin/clang++ (23.1.0)
+    Standard C++20
+      Target arm64-apple-darwin
+        Host arm64-apple-darwin
+```
+
+It adds `Requires` (the `[toolchain] version` constraint), `Stdlib`, `Cross` and `Sysroot` lines when they apply.
 
 ### Validate toolchain
 

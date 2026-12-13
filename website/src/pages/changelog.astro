@@ -1,0 +1,125 @@
+---
+/**
+ * CHANGELOG.md from the repository root, rendered at build time (src/lib/releases.ts). Each release
+ * is a section whose id is its post's id (#v0-1-0-alpha-18); when the post exists, the entry links to it.
+ */
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Chev from '../components/Chev.astro';
+import '../styles/prose.css';
+import { REPO } from '../lib/site';
+import { changelog, githubRelease, postHref, sortedPosts } from '../lib/releases';
+
+const { intro, releases } = await changelog();
+const posts = new Map((await sortedPosts()).map((p) => [p.data.version, p]));
+---
+
+<BaseLayout
+  title="Changelog — cmod"
+  description="Every cmod release, newest first: what was added, changed and fixed, from CHANGELOG.md in the repository."
+  path="/changelog"
+  ogImage="/og/changelog.png"
+>
+  <section class="head-band pad" aria-labelledby="h-changelog">
+    <p class="annot kicker">CHANGELOG.md</p>
+    <h1 id="h-changelog" class="h1">Changelog. <span class="then">Every cmod release, newest first.</span></h1>
+    <div class="intro prose" set:html={intro} />
+    <p class="acts">
+      <a class="go" href="/blog">Release notes <Chev /></a>
+      <a class="go" href={`${REPO}/releases`} rel="noopener">Releases on GitHub <Chev /></a>
+      <a class="go" href={`${REPO}/blob/main/CHANGELOG.md`} rel="noopener">CHANGELOG.md <Chev /></a>
+    </p>
+  </section>
+
+  <div class="sheet band">
+    <nav class="index" aria-label="Releases">
+      <ul role="list">
+        {releases.map((r) => (
+          <li><a href={`#${r.id}`}>{r.version}</a></li>
+        ))}
+      </ul>
+    </nav>
+
+    <div class="entries">
+      {releases.map((r) => {
+        const post = posts.get(r.version);
+        return (
+          <section id={r.id} class="entry" aria-labelledby={`h-${r.id}`}>
+            <header class="entry-head">
+              <h2 id={`h-${r.id}`} class="entry-h"><a class="anchor" href={`#${r.id}`}>{r.version}</a></h2>
+              <time class="annot" datetime={r.date}>{r.date}</time>
+            </header>
+            <p class="entry-links">
+              {post && <a class="go" href={postHref(post.id)}>Release notes <Chev /></a>}
+              <a class="go" href={githubRelease(r.version)} rel="noopener">Release on GitHub <Chev /></a>
+            </p>
+            <div class="prose" set:html={r.html} />
+          </section>
+        );
+      })}
+    </div>
+  </div>
+</BaseLayout>
+
+<script>
+  // The release whose section has passed the line under the header is current in the index.
+  const links = [...document.querySelectorAll<HTMLAnchorElement>('.index a')];
+  const sections = links.map((a) => document.getElementById(a.hash.slice(1))).filter((el): el is HTMLElement => el !== null);
+  if (links.length) {
+    let ticking = false;
+    const update = () => {
+      ticking = false;
+      let current = sections[0];
+      for (const s of sections) {
+        if (s.getBoundingClientRect().top - 96 <= 0) current = s;
+        else break;
+      }
+      links.forEach((a) => {
+        if (current && a.hash === `#${current.id}`) a.setAttribute('aria-current', 'location');
+        else a.removeAttribute('aria-current');
+      });
+    };
+    addEventListener('scroll', () => { if (!ticking) { ticking = true; requestAnimationFrame(update); } }, { passive: true });
+    update();
+  }
+</script>
+
+<style>
+  .then { color: var(--muted); }
+  .head-band { padding-block: clamp(2.5rem, 1.5rem + 4vw, 4.5rem) clamp(1.5rem, 1rem + 2vw, 2.5rem); }
+  .kicker { margin: 0 0 1rem; }
+  .intro { margin-top: 1.25rem; }
+  .intro :global(p) { color: var(--muted); font-size: var(--text-ms); }
+  .intro :global(> p:first-child) { font-size: var(--text-ms); }
+  .acts { display: flex; flex-wrap: wrap; gap: 0 1.75rem; margin: 0.5rem 0 0; }
+
+  .sheet { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .index { display: none; }
+  .entries { min-width: 0; }
+  .entry { padding: clamp(2.25rem, 1.75rem + 2vw, 3.25rem) var(--gutter); scroll-margin-top: 3.5rem; min-width: 0; }
+  .entry + .entry { border-top: 1px solid var(--line); }
+  .entry-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1rem; }
+  .entry-h { margin: 0; font-size: var(--text-lg); font-weight: 500; line-height: 1.3; letter-spacing: -0.012em; }
+  .entry-h .anchor { color: inherit; text-decoration: none; }
+  .entry-h .anchor:hover { text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 0.22em; }
+  .entry-links { display: flex; flex-wrap: wrap; gap: 0 1.75rem; margin: 0.25rem 0 1rem; }
+  /* The entry's first paragraph says what the release does: it reads as the entry's lede. */
+  .entry .prose :global(> p:first-child) { font-size: var(--text-md); color: var(--ink-2); }
+  .entry .prose :global(h3) { margin-top: 1.75rem; }
+  .entry .prose :global(> :last-child) { margin-bottom: 0; }
+
+  @media (min-width: 64rem) {
+    .sheet { grid-template-columns: 13rem minmax(0, 1fr); }
+    .index { display: block; border-inline-end: 1px solid var(--line); }
+    .index ul {
+      position: sticky; top: 3.5rem; max-height: calc(100dvh - 3.5rem); overflow-y: auto; scrollbar-width: thin;
+      list-style: none; margin: 0; padding: 1.75rem 0 2.5rem;
+    }
+    .index a {
+      position: relative; display: block; padding: 0.3125rem var(--gutter); white-space: nowrap;
+      font-size: var(--text-sm); color: var(--muted); text-decoration: none; transition: color 0.15s ease-out;
+    }
+    .index a:hover, .index a[aria-current] { color: var(--ink); }
+    .index a[aria-current]::before { content: ''; position: absolute; inset-inline-start: -1px; top: 0; bottom: 0; width: 2px; background: var(--ink); }
+    .entry { padding-inline: 2.5rem; }
+  }
+</style>

@@ -17,8 +17,10 @@ These flags can be used with any command:
 | `--no-default-features` | | Disable default features |
 | `--no-cache` | | Skip build cache |
 | `--untrusted` | | Skip TOFU trust verification for dependencies |
+| `--help` | `-h` | Print help (`cmod <command> --help` for a command) |
+| `--version` | `-V` | Print the version (before a command only: `cmod --version`) |
 
-`--verbose` and `--quiet` are mutually exclusive.
+`--verbose` and `--quiet` are mutually exclusive. Global flags may come before or after the command (`cmod --offline build`, `cmod build --offline`), except `--version`, which `cmod build --version` rejects.
 
 ## Exit Codes
 
@@ -47,7 +49,7 @@ cmod init [--workspace] [--name <NAME>] [--vcs <git|none>]
 | `--name <NAME>` | Project name (defaults to the current directory name) |
 | `--vcs <git\|none>` | `git` (default): a git repository, unless the directory is already in one, and a `.gitignore` ignoring `/build/`; `none`: neither |
 
-Creates a `cmod.toml` manifest, a module interface (`src/lib.cppm`) exporting a greeting, a `src/main.cpp` printing it, and a test (`tests/main.cpp`): `cmod run` prints `Hello from local.<name>!` (with `-` in the name as `_`) and `cmod test` passes. The name, with `-` as `_`, must be a C++ identifier: not a keyword, `std`, or starting with a digit. With `git`, the repository is made first, so a failure leaves nothing behind; a directory an enclosing repository ignores gets its own. A package created inside a workspace is added to its `[workspace] members`, unless a member pattern already matches it or `exclude` covers it. Only `[workspace] members` changes in the root `cmod.toml`: its comments and layout are kept. A name another member of that workspace has is refused before anything is written.
+Creates a `cmod.toml` manifest, a module interface (`src/lib.cppm`) exporting a greeting, a `src/main.cpp` printing it, a test (`tests/main.cpp`) and, unless one exists, a `.clang-format` for `cmod fmt`: `cmod run` prints `Hello from local.<name>!` (with `-` in the name as `_`) and `cmod test` passes. The name, with `-` as `_`, must be a C++ identifier: not a keyword, `std`, or starting with a digit. With `git`, the repository is made first, so a failure leaves nothing behind; a directory an enclosing repository ignores gets its own. A package created inside a workspace is added to its `[workspace] members`, unless a member pattern already matches it or `exclude` covers it. Only `[workspace] members` changes in the root `cmod.toml`: its comments and layout are kept. A name another member of that workspace has is refused before anything is written.
 
 **Examples:**
 
@@ -101,13 +103,13 @@ cmod test [TESTNAME] [OPTIONS]
 |-----------------|-------|-------------|
 | `[TESTNAME]` | | Positional filter: run only tests whose name contains this string |
 | `--release` | | Build tests in release mode |
-| `--filter <GLOB>` | | Filter test files by glob pattern |
-| `--jobs <N>` | `-j` | Number of test binaries to compile and run in parallel (0 = auto) |
+| `--filter <GLOB>` | `-f` | Filter test files by glob pattern |
+| `--jobs <N>` | `-j` | Number of test binaries to compile and run in parallel (0 = auto, default: 0) |
 | `--no-fail-fast` | | Continue running after a failure |
-| `--timeout <SECS>` | | Per-test timeout in seconds (overrides `[test].timeout`) |
+| `--timeout <SECS>` | | Per-test timeout in seconds. Default `0`: use `[test].timeout`, else no timeout |
 | `--package <NAME>` | `-p` | Run tests for a specific workspace member |
 | `--coverage` | | Instrument builds for code coverage |
-| `--sanitize <LIST>` | | Enable sanitizers: `address`, `undefined`, `thread`, `memory` |
+| `--sanitize <LIST>` | | Enable sanitizers (comma-separated): `address`, `undefined`, `thread`, `memory` |
 | `--format <FMT>` | | Output format: `human` (default), `json`, `junit`, `tap` |
 
 **Examples:**
@@ -151,7 +153,7 @@ cmod run -p my-app             # Run a specific workspace member
 
 ### `cmod clean`
 
-Remove build artifacts from the `build/` directory.
+Remove build artifacts: the `build/` directory (objects, BMIs, binaries, generated headers, host tool builds and dependency checkouts in `build/deps/`) and a `.cmod-build-state.json` in the project root. `vendor/`, `cmod.lock` and sources are left alone.
 
 ```
 cmod clean
@@ -179,14 +181,16 @@ cmod add <DEP> [OPTIONS]
 | `--features <LIST>` | Features to enable (comma-separated) |
 | `--allow-build-tools` | Write the lock even when adding changes code that runs at build time, as for `cmod resolve` |
 
+`cmod add` writes the entry to `[dependencies]` (`"*"` when no version is given), then resolves and writes `cmod.lock`. With `--branch` or `--rev`, a `@version` is recorded but not used to resolve: a pinned dependency resolves through its pin (see [Pinned dependencies](dependencies.md#pinned-dependencies-branch-rev-tag)).
+
 **Examples:**
 
 ```bash
 # Add with version constraint
 cmod add "github.com/fmtlib/fmt@^10.2"
 
-# Add pinned to a branch
-cmod add "github.com/acme/json" --branch develop
+# Add pinned to a branch (how the cmod-ecosystem ports are used)
+cmod add github.com/cmod-ecosystem/fmt --branch cmod-support
 
 # Add a local path dependency
 cmod add my-utils --path ./libs/utils
@@ -391,7 +395,7 @@ Kind:   InterfaceUnit
 
 ### `cmod compile-commands`
 
-Generate `compile_commands.json` for IDE integration (clangd, VS Code, etc.). Local code generator tools get entries for their host builds (`--target=<host>`), so editors index them; no tool is built, and a `[[generate]]` step runs only when its tool is already built, up to date and consented.
+Generate `compile_commands.json` in the project root for IDE integration (clangd, VS Code, etc.), with the commands of a debug build. Local code generator tools get entries for their host builds (`--target=<host>`), so editors index them; no tool is built, and a `[[generate]]` step runs only when its tool is already built, up to date and consented.
 
 ```
 cmod compile-commands
@@ -399,7 +403,7 @@ cmod compile-commands
 
 ### `cmod plan`
 
-Output the build plan as JSON without executing it: an array of build nodes or, when the package has `[[generate]]` tool steps, an object with the nodes in `nodes` and the steps in `generate` (each step's tool and its executable, arguments, inputs, installed outputs and staging directory).
+Output the build plan of a debug build as JSON without executing it: an array of build nodes (each with `id`, `kind`, `module_name`, `source`, `dependencies` and `outputs`) or, when the package has `[[generate]]` tool steps, an object with the nodes in `nodes` and the steps in `generate` (each step's tool and its executable, arguments, inputs, installed outputs and staging directory).
 
 ```
 cmod plan
@@ -481,19 +485,27 @@ cmod cache gc
 
 ### `cmod cache push`
 
-Push local cache entries to the remote cache.
+Push local cache entries to the remote cache. See [Remote Caching](caching.md#remote-caching).
 
 ```
-cmod cache push
+cmod cache push [--remote <URL>]
 ```
+
+| Option | Description |
+|--------|-------------|
+| `--remote <URL>` | Remote cache URL (overrides `[cache].shared_url`) |
 
 ### `cmod cache pull`
 
-Pull cache entries from the remote cache.
+Pull the cache entries of the packages in `cmod.lock` from the remote cache.
 
 ```
-cmod cache pull
+cmod cache pull [--remote <URL>]
 ```
+
+| Option | Description |
+|--------|-------------|
+| `--remote <URL>` | Remote cache URL (overrides `[cache].shared_url`) |
 
 ### `cmod cache inspect`
 
@@ -502,6 +514,11 @@ Inspect a specific cache entry.
 ```
 cmod cache inspect <MODULE> <KEY>
 ```
+
+| Argument | Description |
+|----------|-------------|
+| `<MODULE>` | Module name |
+| `<KEY>` | Cache key (hex) |
 
 ### `cmod cache export`
 
@@ -513,8 +530,8 @@ cmod cache export <MODULE> <KEY> <OUTPUT>
 
 | Argument | Description |
 |----------|-------------|
-| `<MODULE>` | Module name |
-| `<KEY>` | Cache key (hex) |
+| `<MODULE>` | Module name to export |
+| `<KEY>` | Cache key of the entry to export |
 | `<OUTPUT>` | Output directory |
 
 ### `cmod cache import`
@@ -524,6 +541,10 @@ Import a BMI package into the local cache.
 ```
 cmod cache import <PATH>
 ```
+
+| Argument | Description |
+|----------|-------------|
+| `<PATH>` | Path to the BMI package directory |
 
 ---
 
@@ -599,19 +620,6 @@ List workspace members.
 cmod workspace list
 ```
 
-### `cmod registry validate`
-
-Validate a registry `index.json` against governance policy (the same rules
-`cmod publish` submissions face). Used by the cmod-registry validation CI.
-
-```
-cmod registry validate <PATH> [--against <BASE>]
-```
-
-`--against` additionally enforces the no-deletions policy: listings and
-version rows may never be removed relative to the base revision (yanks flip
-`"yanked": true`).
-
 ### `cmod workspace add`
 
 Add a member to the workspace.
@@ -683,17 +691,45 @@ cmod sbom [-o <FILE>]
 |--------|-------|-------------|
 | `--output <FILE>` | `-o` | Output file path (prints to stdout if not specified) |
 
+The SBOM is CycloneDX 1.5 JSON. See [Security](security.md#software-bill-of-materials-sbom).
+
+---
+
+## Registry
+
+### `cmod registry validate`
+
+Validate a registry `index.json` against governance policy (the same rules
+`cmod publish` submissions face). Used by the cmod-registry validation CI.
+
+```
+cmod registry validate <PATH> [--against <BASE>]
+```
+
+| Argument/Option | Description |
+|-----------------|-------------|
+| `<PATH>` | Path to the `index.json` to validate |
+| `--against <BASE>` | A base-revision `index.json`: also enforce the no-deletions policy |
+
+`--against` additionally enforces the no-deletions policy: listings and
+version rows may never be removed relative to the base revision (yanks flip
+`"yanked": true`).
+
 ---
 
 ## Migration
 
 ### `cmod migrate cmake`
 
-Generate a `cmod.toml` from the `CMakeLists.txt` in the current directory (or `[PATH]`). It fails if a `cmod.toml` already exists.
+Generate a `cmod.toml` from the `CMakeLists.txt` in the current directory (or the directory `--path` names). It fails if a `cmod.toml` already exists.
 
 ```
-cmod migrate cmake [PATH]
+cmod migrate cmake [--path <PATH>]
 ```
+
+| Option | Description |
+|--------|-------------|
+| `--path <PATH>` | Path to the directory containing `CMakeLists.txt` (default: the current directory) |
 
 The package is made from one target: an executable named after the `project()`, else a library named after it, else the first library, else the first executable. It takes the sources of that target and of the targets it links (`add_executable`, `add_library`, `target_sources`, including `FILE_SET ... FILES`), with their include directories, compile options and definitions (as `-D` flags), plus the directory-wide `include_directories`, `add_compile_options` and `add_compile_definitions`. Tests, examples and other targets are left out.
 

@@ -1,5 +1,5 @@
-// Screenshots of the landing page and one docs page, desktop (1440) and mobile (390), with the installed
-// Chrome. Usage: node scripts/screenshots.mjs [baseUrl] [outDir]
+// Screenshots of the landing page, one docs page, the blog, one post and the changelog, desktop (1440)
+// and mobile (390), with the installed Chrome. Usage: node scripts/screenshots.mjs [baseUrl] [outDir]
 import { chromium } from 'playwright';
 import { mkdirSync } from 'node:fs';
 
@@ -9,6 +9,9 @@ mkdirSync(out, { recursive: true });
 const pages = [
   { name: 'landing', path: '/' },
   { name: 'docs-getting-started', path: '/docs/getting-started' },
+  { name: 'blog', path: '/blog' },
+  { name: 'blog-post', path: '/blog/v0-1-0-alpha-18' },
+  { name: 'changelog', path: '/changelog' },
 ];
 const viewports = [
   { name: 'desktop', width: 1440, height: 900 },

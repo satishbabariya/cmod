@@ -20,7 +20,7 @@ mkdir my-workspace && cd my-workspace
 cmod init --workspace --name my-workspace
 ```
 
-This creates a `cmod.toml` with a `[workspace]` section:
+This creates a `cmod.toml` with a `[workspace]` section (and empty `[dependencies]`, `[features]` and similar tables):
 
 ```toml
 [package]
@@ -31,7 +31,12 @@ edition = "2023"
 [workspace]
 name = "my-workspace"
 members = []
+exclude = []
 resolver = "2"
+
+[workspace.dependencies]
+
+[workspace.patch]
 ```
 
 ### Add members
@@ -42,7 +47,7 @@ cmod workspace add utils
 cmod workspace add app
 ```
 
-Each command creates a subdirectory with its own `cmod.toml` and `src/` directory, and adds it to the workspace members list:
+Each command creates a subdirectory with its own `cmod.toml` and `src/lib.cppm`, and adds it to the workspace members list:
 
 ```toml
 [workspace]

@@ -1,0 +1,77 @@
+---
+// The release posts, newest release first. They are blog/*.md in the repository (src/content.config.ts).
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Chev from '../../components/Chev.astro';
+import { isoDate, postHref, sortedPosts } from '../../lib/releases';
+import { inline } from '../../lib/inline';
+
+const posts = await sortedPosts();
+---
+
+<BaseLayout
+  title="Blog — cmod"
+  description="Release notes for each cmod release: what changed, how to use it, and what to change when you upgrade."
+  path="/blog"
+  ogImage="/og/blog.png"
+>
+  <section class="head-band pad" aria-labelledby="h-blog">
+    <p class="annot kicker">Release notes</p>
+    <h1 id="h-blog" class="h1">Blog. <span class="then">One post per release: what changed, how to use it, and what to change when you upgrade.</span></h1>
+    <p class="acts">
+      <a class="go" href="/changelog">Changelog <Chev /></a>
+      <a class="go" href="/blog/rss.xml">RSS feed <Chev /></a>
+    </p>
+  </section>
+
+  <section class="list band pad" aria-label="Posts">
+    {posts.length ? (
+      <ul class="rows posts" role="list">
+        {posts.map((p) => (
+          <li>
+            <a class="post" href={postHref(p.id)}>
+              <span class="meta">
+                <span class="stamp">v{p.data.version}</span>
+                <time class="annot" datetime={isoDate(p.data.date)}>{isoDate(p.data.date)}</time>
+              </span>
+              <span class="text">
+                <span class="title" set:html={inline(p.data.title)} />
+                <span class="summary" set:html={inline(p.data.summary)} />
+              </span>
+              <Chev />
+            </a>
+          </li>
+        ))}
+      </ul>
+    ) : (
+      <p class="empty">No posts yet. The <a class="u" href="/changelog">changelog</a> lists every release.</p>
+    )}
+  </section>
+</BaseLayout>
+
+<style>
+  .then { color: var(--muted); }
+  .head-band { padding-block: clamp(2.5rem, 1.5rem + 4vw, 4.5rem) clamp(1.5rem, 1rem + 2vw, 2.5rem); }
+  .kicker { margin: 0 0 1rem; }
+  .head-band .h1 { max-width: 30ch; }
+  .acts { display: flex; flex-wrap: wrap; gap: 0 1.75rem; margin: 1.25rem 0 0; }
+  .list { padding-block: 0.5rem clamp(3rem, 2rem + 3vw, 5rem); }
+  .post {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem 1.5rem; align-items: start;
+    padding: 1.375rem 0; text-decoration: none;
+  }
+  .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; grid-column: 1; }
+  .text { display: grid; gap: 0.375rem; grid-column: 1; min-width: 0; }
+  .title { font-size: var(--text-ml); font-weight: 500; letter-spacing: -0.015em; overflow-wrap: anywhere; }
+  .summary { max-width: var(--measure-wide); color: var(--muted); font-size: var(--text-ms); }
+  .summary :global(code), .title :global(code) { color: var(--ink); overflow-wrap: anywhere; }
+  .post :global(.chev) { grid-column: 2; grid-row: 1 / span 2; align-self: center; color: var(--muted); transition: transform 0.2s var(--ease-out); }
+  .post:hover .title { text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 0.22em; }
+  .post:hover :global(.chev) { transform: translateX(2px); }
+  .empty { margin: 1.5rem 0 0; color: var(--muted); }
+  @media (min-width: 48rem) {
+    .post { grid-template-columns: 13rem minmax(0, 1fr) auto; align-items: baseline; }
+    .meta { grid-column: 1; }
+    .text { grid-column: 2; }
+    .post :global(.chev) { grid-column: 3; grid-row: 1; }
+  }
+</style>
