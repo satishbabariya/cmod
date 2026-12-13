@@ -105,12 +105,16 @@ Releases follow a branch + changelog pattern (maintainers only):
 
 1. Branch `release/vX.Y.Z`, bump the workspace `version` in `Cargo.toml`
    (regenerating `Cargo.lock`), and document the release in `CHANGELOG.md`.
-2. Write user-facing notes in `RELEASE.md` (upgrade notes, behavior changes).
+2. Write the release post, `blog/vX-Y-Z.md` (dots as dashes, e.g.
+   `v0-1-0-alpha-19.md`): what changed, behaviour changes and upgrade
+   steps, fixes, how it was tested, links. The site lists it at `/blog`
+   (`website/README.md` gives the frontmatter).
 3. Before tagging, use a release build of the merged commit as a user would,
    and do not tag if any check fails:
    - `scripts/release-smoke.sh target/release/cmod X.Y.Z`: init, build, run,
      a git dependency, a lockfile and a manifest table from a newer cmod
-     (refused, ADR 0010), a workspace, tests, code generators with and
+     (refused, ADR 0010), a project made by the previous release (built
+     unchanged, ADR 0010), a workspace, tests, code generators with and
      without consent, and the CMake export, from empty directories with a
      fresh HOME.
    - `scripts/ecosystem-check.sh target/release/cmod`: every
@@ -142,6 +146,13 @@ Releases follow a branch + changelog pattern (maintainers only):
    `Ecosystem` workflow and the llvm-tblgen `check` workflow again with
    `cmod_version` set to the tag: on Windows both install cmod with the
    README's PowerShell steps.
+5. Add the release's upgrade fixture (ADR 0010, B2): with the published
+   binary, in an empty directory, run the commands in
+   `crates/cmod-core/tests/fixtures/upgrade/0.1.0-alpha.18/README.md` and
+   commit the `cmod.toml` and `cmod.lock` they write, unedited, under
+   `tests/fixtures/upgrade/X.Y.Z/`, in a pull request. `release-smoke.sh`
+   checks the upgrade from the previous release itself: it installs that
+   release from this clone's tags (or `CMOD_PREVIOUS`).
 
 ## RFCs
 

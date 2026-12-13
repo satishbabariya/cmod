@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The release gate checks an upgrade** (ADR 0010, B2). `scripts/release-smoke.sh` installs the previous release, makes a project with a git dependency with it, and builds it with the new cmod, `--locked` and not, in the same build directory: `cmod.lock` and `cmod.toml` must come out byte for byte. `crates/cmod-core/tests/upgrade.rs` loads the manifest and lockfile each release adds under `tests/fixtures/upgrade/` (0.1.0-alpha.18's first) and writes the lockfile back unchanged.
+
 ## [0.1.0-alpha.19] - 2026-12-13
 
 cmod now refuses what it would otherwise misread: a `cmod.lock` written by a newer cmod, and any key in `cmod.toml` it does not know, at the top level or inside a table, with the nearest known key when it looks like a typo. Commands that write the lockfile stop at one they cannot read instead of replacing it. `cmod init` no longer pins `optimization = "debug"`, so `--release` builds of new projects are optimised, and a release build warns when an older manifest still pins it. These are the first of the criteria ADR 0010 sets for the first beta.

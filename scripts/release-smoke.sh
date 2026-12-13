@@ -8,7 +8,9 @@
 # Usage: scripts/release-smoke.sh <path-to-cmod> <expected-version>
 #   e.g. scripts/release-smoke.sh target/release/cmod 0.1.0-alpha.10
 #
-# Needs git, network access to github.com, and a Clang that builds C++20
+# Needs git, network access to github.com (the previous release, from this
+# clone's tags or origin's, is installed with install.sh to check an
+# upgrade; or set CMOD_PREVIOUS=vX.Y.Z), and a Clang that builds C++20
 # modules with its clang-scan-deps (CXX and SCAN_DEPS, or on PATH).
 # cmake and ninja are optional (the CMake export check is skipped without
 # them).
@@ -97,6 +99,56 @@ sed -i.bak 's/^type = "binary"$/typ = "binary"/' cmod.toml && rm -f cmod.toml.ba
 if "$CMOD" build > build.log 2>&1; then fail "cmod build accepted [build] typ"; fi
 grep -q 'did you mean `type`' build.log || { cat build.log; fail "no suggestion for typ"; }
 echo "ok: an unknown table, or key in a table, in cmod.toml is refused"
+cd "$WORK"
+
+step "a project made by the previous release builds unchanged (ADR 0010, B2)"
+# The newest release tag before this version, or CMOD_PREVIOUS (a tag).
+# `sort -V` orders 0.1.0-alpha.9 before 0.1.0-alpha.10, but would put a
+# final 0.1.0 before its pre-releases: set CMOD_PREVIOUS there.
+# A shallow clone (CI's checkout) has no tags: then origin's.
+release_tags() {
+  local tags
+  tags=$(git -C "$REPO" tag --list 'v[0-9]*')
+  [ -n "$tags" ] || tags=$(git -C "$REPO" ls-remote --tags --refs origin \
+    | sed -n 's|.*refs/tags/\(v[0-9].*\)$|\1|p')
+  printf '%s\n' "$tags"
+}
+PREV=${CMOD_PREVIOUS:-$(release_tags | sort -V \
+  | awk -v cur="v$VERSION" '$0 == cur {exit} {last=$0} END {print last}')}
+[ -n "$PREV" ] || fail "no release before $VERSION in this clone's or origin's tags: set CMOD_PREVIOUS"
+# Installed into this HOME, as a user upgrading would have it.
+sh "$REPO/install.sh" --version "$PREV" > install-prev.log 2>&1 \
+  || { cat install-prev.log; fail "could not install $PREV"; }
+OLD=$HOME/.cmod/bin/cmod
+case "$("$OLD" --version)" in
+  *"${PREV#v}"*) ;;
+  *) fail "$OLD is not $PREV" ;;
+esac
+mkdir upgrade && cd upgrade
+"$OLD" init
+"$OLD" add github.com/cmod-ecosystem/json --branch cmod-support
+cat > src/main.cpp <<'CPP'
+#include <cstdio>
+#include <nlohmann/json.hpp>
+import local.upgrade;
+int main() {
+    auto j = nlohmann::json::parse(R"({"answer": 42})");
+    std::printf("%d\n", j["answer"].get<int>());
+    return 0;
+}
+CPP
+"$OLD" build
+expect "$PREV builds it" "42" "$(run_out "$OLD" run -q)"
+cp cmod.lock lock.before
+cp cmod.toml toml.before
+# Then the new cmod, in the same tree and build directory: --locked accepts
+# the old lock, and neither build rewrites the lock or the manifest.
+"$CMOD" --locked build
+expect "$VERSION builds $PREV's project --locked" "42" "$(run_out "$CMOD" --locked run -q)"
+"$CMOD" build
+cmp -s cmod.lock lock.before || { diff lock.before cmod.lock || true; fail "$VERSION rewrote $PREV's cmod.lock"; }
+cmp -s cmod.toml toml.before || { diff toml.before cmod.toml || true; fail "$VERSION rewrote $PREV's cmod.toml"; }
+echo "ok: $PREV's cmod.lock and cmod.toml are left as they were"
 cd "$WORK"
 
 step "a workspace"
