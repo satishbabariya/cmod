@@ -17,7 +17,7 @@ export const GET: APIRoute = async () => {
       `      <guid isPermaLink="true">${url}</guid>`,
       `      <pubDate>${p.data.date.toUTCString()}</pubDate>`,
       `      <description>${esc(p.data.summary.replace(/`/g, ''))}</description>`,
-      `      <content:encoded>${cdata(absoluteHtml(adaptPostHtml(p.rendered?.html ?? '')))}</content:encoded>`,
+      `      <content:encoded>${cdata(absoluteHtml(adaptPostHtml(p.rendered?.html ?? ''), url))}</content:encoded>`,
       '    </item>',
     ].join('\n');
   });

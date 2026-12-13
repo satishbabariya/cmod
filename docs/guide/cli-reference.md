@@ -18,9 +18,9 @@ These flags can be used with any command:
 | `--no-cache` | | Skip build cache |
 | `--untrusted` | | Skip TOFU trust verification for dependencies |
 | `--help` | `-h` | Print help (`cmod <command> --help` for a command) |
-| `--version` | `-V` | Print the version |
+| `--version` | `-V` | Print the version (before a command only: `cmod --version`) |
 
-`--verbose` and `--quiet` are mutually exclusive. Global flags may come before or after the command (`cmod --offline build`, `cmod build --offline`).
+`--verbose` and `--quiet` are mutually exclusive. Global flags may come before or after the command (`cmod --offline build`, `cmod build --offline`), except `--version`, which `cmod build --version` rejects.
 
 ## Exit Codes
 

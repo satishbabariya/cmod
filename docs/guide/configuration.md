@@ -9,7 +9,7 @@ A top-level key that is not one of the sections below is an error when the manif
 | [`[package]`](#package) | Name, version and other metadata (required) |
 | [`[module]`](#module) | The C++20 module the package exports |
 | [`[dependencies]`](#dependencies) | Packages the code uses |
-| [`[dev-dependencies]`](#dev-dependencies) | Packages only `cmod test` uses |
+| [`[dev-dependencies]`](#dev-dependencies) | Packages for `cmod test` (not fetched yet) |
 | [`[build-dependencies]`](#build-dependencies) | Host tools that `[[generate]]` steps run (ADR 0006) |
 | [`[features]`](#features) | Feature flags |
 | [`[compat]`](#compat) | C++ standard and platforms a package supports |
@@ -137,12 +137,16 @@ simd_accel = { version = "^1.0", optional = true }
 
 ## `[dev-dependencies]`
 
-Dependencies used only by `cmod test`. Same format as `[dependencies]`.
-They are never linked into the package's own artifact.
+Dependencies meant only for `cmod test`, in the same format as
+`[dependencies]`. cmod reads this table but does not resolve, fetch or
+link what it lists yet, so a test cannot use these packages. Declare a
+test framework under `[dependencies]` instead (as `cmod add` does): tests
+are built with the package's dependencies. See
+[Test Frameworks](testing.md#test-frameworks).
 
 ```toml
 [dev-dependencies]
-"github.com/cmod-ecosystem/Catch2" = { branch = "cmod-support" }
+"github.com/acme/test-utils" = "^1.0"   # Read, but not fetched
 ```
 
 ## `[build-dependencies]`
@@ -546,7 +550,10 @@ tags = ["latest"]                                     # Accepted; not used
 
 A release is the git tag `v<version>` that `cmod publish` creates. With
 `registry` set, `cmod publish` then adds the release to that registry's
-`index.json`; without it, the release is the tag alone. `include` and
+`index.json`; without it, the release is the tag alone. If that update
+fails, `cmod publish` warns, still reports the release as published and
+exits 0, and the release is not in the registry: see
+[Registry index](publishing.md#registry-index). `include` and
 `exclude` are only listed by `cmod publish --verbose`, and `tags` is not
 read: no other tag is created. See [Publishing](publishing.md).
 

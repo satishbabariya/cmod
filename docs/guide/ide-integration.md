@@ -102,7 +102,7 @@ lspconfig.cmod.setup{}
 
 ### VS Code
 
-The cmod extension lives in [`editors/vscode`](../../editors/vscode/) in the repository. It runs `cmod lsp`, adds build, test and run commands, a module graph view, dependency and build status views, format and lint on save, and `cmod.toml` snippets. It is not on the Visual Studio Marketplace yet; build a `.vsix` from source:
+The cmod extension lives in [`editors/vscode`](../../editors/vscode/) in the repository. It runs `cmod lsp`, adds build, test and run commands, a module graph view, dependency and build status views, format and lint on save, and C++ module snippets. It is not on the Visual Studio Marketplace yet; build a `.vsix` from source:
 
 ```bash
 cd editors/vscode
@@ -115,7 +115,7 @@ Its settings:
 
 | Setting | Default | Description |
 |---|---|---|
-| `cmod.path` | `""` | Path to the `cmod` binary; empty uses `PATH` |
+| `cmod.path` | `""` | Path to the `cmod` binary. Empty: a binary bundled in the `.vsix`, then one the extension downloaded before, then `cmod` on `PATH`; the last two only at the version the extension expects (`cmod.binaryVersion` in its `package.json`, currently `0.1.0-alpha.3`), and failing all three it downloads that version from GitHub Releases. Set it to use a particular binary, such as a newer cmod |
 | `cmod.lsp.enabled` | `true` | Run `cmod lsp` for diagnostics and completions |
 | `cmod.build.defaultProfile` | `"debug"` | `"debug"` or `"release"` |
 | `cmod.build.jobs` | `0` | Parallel build jobs; `0` uses the default |

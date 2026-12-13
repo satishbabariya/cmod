@@ -29,7 +29,7 @@ All eleven offline examples and the five real-world consumers CI builds now buil
 - builds find what `cmod vendor` writes, and `--offline` never fetches, nor deletes a stale checkout. A dependency that is not vendored or checked out at its locked commit is an error;
 - `cmod vendor` exports the locked commit's files, keeping executable bits and links, and records the commit and each file's SHA-256 in `.cmod-checksum.json`;
 - it writes relative paths in `vendor/config.toml`, a `vendor/.gitignore` for build outputs, and honours `--offline`;
-- a build refuses a vendored package at another commit or with a changed file (exit code 3 for a changed file), and `cmod verify` reports both.
+- a build refuses a vendored package at another commit or with a changed file (exit code 3 for a changed file), and `cmod verify` reports both. Files are checked against `.cmod-checksum.json`: a vendored copy with a `.git` instead is checked for its commit only, and a copy with neither is accepted unchecked.
 
 ```sh
 cmod vendor

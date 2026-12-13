@@ -25,7 +25,7 @@ CXX=g++-14 cmod build
 
 ### MSVC backend (Visual Studio 2022)
 
-`compiler = "msvc"` compiles interfaces with `/interface /TP` and `/ifcOutput`, writes `.ifc` BMIs, passes dependencies with `/reference`, scans with `cl /scanDependencies`, and links with `lib.exe` and `link.exe`. The linker and archiver are found next to `cl.exe`, so the coreutils `link` in Git Bash cannot be picked up by mistake. Run cmod from a Visual Studio developer environment. Outside one, the error says to run vcvars. ([#86](https://github.com/satishbabariya/cmod/pull/86), [#77](https://github.com/satishbabariya/cmod/issues/77), [#48](https://github.com/satishbabariya/cmod/issues/48))
+`compiler = "msvc"` compiles interfaces with `/interface /TP` and `/ifcOutput`, writes `.ifc` BMIs, passes dependencies with `/reference`, and links with `lib.exe` and `link.exe`. The linker and archiver are found next to `cl.exe`, so the coreutils `link` in Git Bash cannot be picked up by mistake. Run cmod from a Visual Studio developer environment. Outside one, the error says to run vcvars. ([#86](https://github.com/satishbabariya/cmod/pull/86), [#77](https://github.com/satishbabariya/cmod/issues/77), [#48](https://github.com/satishbabariya/cmod/issues/48))
 
 Each backend's BMI extension (`.pcm`, `.gcm` or `.ifc`) now flows through the build plan. Clang output paths are unchanged. ([#81](https://github.com/satishbabariya/cmod/pull/81))
 

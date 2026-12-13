@@ -118,9 +118,14 @@ export function adaptPostHtml(html: string): string {
   return wrapTables(out);
 }
 
-/** As an absolute-link HTML fragment, for the RSS feed: readers resolve nothing against the site. */
-export function absoluteHtml(html: string): string {
-  return html.replace(/(\b(?:href|src)=")(\/[^"]*)"/g, (_, a: string, path: string) => `${a}${SITE_URL}${path}"`);
+/**
+ * As an absolute-link HTML fragment, for the RSS feed: readers resolve nothing against the site.
+ * A fragment link (`#upgrading`, a heading's own link) is resolved against `url`, the item's address.
+ */
+export function absoluteHtml(html: string, url: string): string {
+  return html.replace(/(\b(?:href|src)=")([/#][^"]*)"/g, (_, a: string, ref: string) =>
+    `${a}${ref.startsWith('#') ? url : SITE_URL}${ref}"`,
+  );
 }
 
 export interface ChangelogRelease {

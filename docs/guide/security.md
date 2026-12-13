@@ -111,10 +111,12 @@ certificate_identity = "user@example.com"
 | Policy | Behavior |
 |--------|----------|
 | `none` | No check (default) |
-| `warn` | Warn about git packages in `cmod.lock` without a content hash |
-| `require` | `cmod build` fails when a git package in `cmod.lock` has no content hash (exit code 3) |
+| `warn` | `cmod build` warns about git packages in `cmod.lock` without a content hash. `cmod verify` also checks the commit signature of each dependency checked out in `build/deps/`, and warns when it is unsigned or signed by an untrusted key |
+| `require` | `cmod build` fails when a git package in `cmod.lock` has no content hash (exit code 3). `cmod verify` reports an error for each dependency checked out in `build/deps/` whose commit is unsigned or signed by an untrusted key |
 
 Any other value stops the manifest from loading. `cmod emit-cmake` applies the same policy as `cmod build`.
+
+`cmod build` checks content hashes only, never signatures: a hashed but unsigned dependency builds under `require`. An invalid signature is an error under both policies in `cmod verify`.
 
 ## Trusted Sources
 

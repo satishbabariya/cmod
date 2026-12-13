@@ -8,7 +8,7 @@ cmod treats testing as a first-class workflow. The `cmod test` command discovers
 
 **Execution model:**
 
-1. Resolve dependencies (including `[dev-dependencies]`).
+1. Resolve dependencies (not `[dev-dependencies]`: see [Dev-Dependencies](#dev-dependencies)).
 2. Build the project module and its dependencies.
 3. Discover test sources under `tests/` matching `[test].test_patterns` (minus `[test].exclude_patterns`).
 4. Compile each test source into a separate binary, linking against the project module (in parallel when `--jobs` > 1). A test whose inputs are unchanged since its binary was built is not compiled again (see [Incremental Test Builds](#incremental-test-builds)).
@@ -32,7 +32,7 @@ my-project/
     test_edge_cases.cpp
 ```
 
-Each source file under `tests/` (`.cpp`, `.cc`, `.cxx`, `.cppm`, `.ixx`, `.mpp` or `.c`) is compiled into its own test binary, `build/<profile>/test_<name>`. There is no requirement for a shared `main()` harness -- each file is self-contained. Tests whose file names clash across directories (`tests/a/check.cpp`, `tests/b/check.cpp`) are reported by their relative path (`tests/a/check`) and get distinct binaries.
+Each source file under `tests/` (`.cpp`, `.cc`, `.cxx`, `.cppm`, `.ixx`, `.mpp` or `.c`) is compiled into its own test binary, `build/<profile>/test_<name>`. There is no requirement for a shared `main()` harness -- each file is self-contained. Tests whose file names clash across directories (`tests/a/check.cpp`, `tests/b/check.cpp`) are reported by their relative path (`tests/a/check`) and get distinct binaries. Files that differ only in their extension (`tests/check.cpp`, `tests/check.c`) have the same relative path, so they share one test name and one binary: give them different names.
 
 ## Configuration
 
@@ -55,7 +55,7 @@ timeout = 300                                # Per-test timeout in seconds (0 = 
 | `exclude_patterns` | list of strings | `[]` | Patterns removing test sources. |
 | `runner` | string | none | A program cmod runs with the test binary's path as its only argument, instead of running the binary. It is not split into words or run through a shell: `"valgrind"` works, `"valgrind --leak-check=full"` does not (use a wrapper script). |
 | `extra_flags` | list of strings | `[]` | Additional compiler flags applied only when compiling test sources. Useful for sanitizers, coverage instrumentation, or relaxed warning levels. |
-| `timeout` | integer | `0` | Per-test timeout in seconds. If a test binary does not exit within this duration, it is killed and marked as timed out. `0` means no timeout. |
+| `timeout` | integer | `0` | Per-test timeout in seconds. If a test binary does not exit within this duration, it is killed and marked as timed out. `0` means no timeout. With a `runner`, cmod kills the runner only: a test the runner starts as a child process (a wrapper script that does not `exec` it, for instance) keeps running after the timeout is reported. |
 
 A pattern with `*`, `?` or `[` is a glob, matched against a test file's name, its path relative to the package root and its absolute path; any other pattern matches as a substring of one of them.
 
@@ -146,17 +146,17 @@ No special configuration is needed. This is the default when `framework` is omit
 
 ### Catch2
 
-Set `framework = "catch2"` and add Catch2 as a dev-dependency:
+Set `framework = "catch2"` and add Catch2 as a dependency (`cmod add github.com/cmod-ecosystem/Catch2 --branch cmod-support`), not a dev-dependency, which cmod does not fetch yet:
 
 ```toml
 [test]
 framework = "catch2"
 
-[dev-dependencies]
+[dependencies]
 "github.com/cmod-ecosystem/Catch2" = { branch = "cmod-support" }
 ```
 
-With `framework = "catch2"`, cmod adds the include directory of a checkout in `build/deps/` whose name contains `catch2` (its `src/` for Catch2 v3, `single_include/` for v2) to test compiles. It links nothing itself: a test either defines its own `main()` or links a library that provides one, such as the cmod-ecosystem Catch2 port. Test files use Catch2 macros:
+Test builds get a dependency's include directories and libraries, so the port's headers and its library reach every test. With `framework = "catch2"`, cmod adds the include directory of a checkout in `build/deps/` whose name contains `catch2` (its `src/` for Catch2 v3, `single_include/` for v2) to test compiles. It links nothing itself: a test either defines its own `main()` or links a library that provides one, such as the cmod-ecosystem Catch2 port. Test files use Catch2 macros:
 
 ```cpp
 #include <catch2/catch_test_macros.hpp>
@@ -169,17 +169,14 @@ TEST_CASE("addition works", "[math]") {
 
 ### GoogleTest
 
-Set `framework = "gtest"` and add GoogleTest as a dev-dependency:
+Add GoogleTest as a dependency, as for Catch2:
 
 ```toml
-[test]
-framework = "gtest"
-
-[dev-dependencies]
+[dependencies]
 "github.com/cmod-ecosystem/googletest" = { branch = "cmod-support" }
 ```
 
-With `framework = "gtest"`, cmod adds `googletest/include` of a checkout in `build/deps/` whose name contains `googletest`, and `-lgtest -lgtest_main -lpthread`, to test builds. Test files use GoogleTest macros:
+The port's headers and library reach test builds as any dependency's do; leave `framework` unset with it. `framework = "gtest"` adds `googletest/include` of a checkout in `build/deps/` whose name contains `googletest`, and `-lgtest -lgtest_main -lpthread`, to test builds: the `-l` flags need a GoogleTest the linker finds on its own search path, such as a system install, not the port's build. Without `gtest_main`, each test defines its own `main()`. Test files use GoogleTest macros:
 
 ```cpp
 #include <gtest/gtest.h>
@@ -187,6 +184,11 @@ import local.my_math;
 
 TEST(MathTest, Addition) {
     EXPECT_EQ(add(2, 3), 5);
+}
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
 }
 ```
 
@@ -196,15 +198,7 @@ Set `framework = "custom"` (or omit the field) for any other framework or hand-w
 
 ## Dev-Dependencies
 
-Dependencies listed under `[dev-dependencies]` are resolved and linked only when building tests. They are never included in the production build.
-
-```toml
-[dev-dependencies]
-"github.com/cmod-ecosystem/Catch2" = { branch = "cmod-support" }
-"github.com/acme/test-utils" = "^1.0"
-```
-
-This keeps test-only libraries out of the final binary or library artifact.
+`[dev-dependencies]` is meant for packages only tests use, but cmod does not resolve, fetch or link what it lists yet: `cmod resolve` and `cmod test` ignore the table, so a test cannot use those packages, and the framework hints above find headers only in a checkout already in `build/deps/`. Until that changes, declare a test library under `[dependencies]`. It is then built with the package and linked into its programs as well as its tests, and for a library package it becomes a dependency of every package that depends on yours.
 
 ## Filtering and Selection
 
@@ -282,17 +276,18 @@ The summary at the end has a line per member and a total:
 The `--coverage` flag instruments test builds with source-based code coverage (LLVM profile instrumentation). After tests complete, cmod runs `llvm-profdata` and `llvm-cov` to produce a report.
 
 ```bash
-cmod test --coverage
+LLVM_PROFILE_FILE="$PWD/build/debug/%p.profraw" cmod test --coverage             # from the package root
+LLVM_PROFILE_FILE="$PWD/build/release/%p.profraw" cmod test --coverage --release
 ```
 
 Workflow under the hood:
 
 1. Add `-fprofile-instr-generate -fcoverage-mapping` to compiler flags.
-2. Run test binaries; each writes a `.profraw` file into `build/<profile>/`.
-3. Merge profiles: `llvm-profdata merge -sparse -o build/<profile>/coverage/merged.profdata build/<profile>/*.profraw`.
+2. Run test binaries. cmod does not set `LLVM_PROFILE_FILE`, and tests run in the directory cmod was started in, so without it each test writes `default.profraw` there, overwriting the previous test's. Set it, as above, so that each test writes its own `.profraw` (`%p` is the process ID) into `build/<profile>/`.
+3. Merge profiles: `llvm-profdata merge -sparse -o build/<profile>/coverage/merged.profdata build/<profile>/*.profraw`. Every `.profraw` there is merged, including those of earlier runs: delete them first for a fresh report.
 4. Generate report: `llvm-cov report <first test binary> -instr-profile=build/<profile>/coverage/merged.profdata`.
 
-The coverage summary is printed to stdout. The report covers the first test binary only.
+The coverage summary is printed to stdout. The report covers the first test binary only. With no `.profraw` in `build/<profile>/`, there is no report, and only `cmod -v test --coverage` says so.
 
 **Requirements:** `compiler = "clang"` (cmod refuses `--coverage` with GCC and MSVC), and `llvm-profdata` and `llvm-cov` on `PATH`.
 
