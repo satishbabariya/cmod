@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use cmod_core::error::CmodError;
 use cmod_core::manifest::Build;
 use cmod_core::shell::{Shell, Verbosity};
 
-use super::common::PackageCfg;
+use super::common::{DepArtifacts, PackageCfg};
 use cmod_core::types::{Compiler, Profile};
 use cmod_workspace::WorkspaceManager;
 
@@ -197,7 +197,13 @@ pub fn run(
         return test_workspace(&config, &root, shell, &opts);
     }
 
-    let summary = test_single_project(&config, &root, shell, &opts)?;
+    let built = Built {
+        dir: config.build_dir(),
+        deps: (&config, &root),
+        members: BTreeSet::new(),
+        upstream: DepArtifacts::default(),
+    };
+    let summary = test_single_project(&config, &root, &built, shell, &opts)?;
 
     format_results(&summary, shell, &opts);
 
@@ -214,9 +220,26 @@ pub fn run(
 // Single-project testing
 // ---------------------------------------------------------------------------
 
+/// Where a package's tests find what `cmod build` made.
+struct Built<'a> {
+    /// Its build directory: `build/<profile>`, or for a workspace member
+    /// the workspace root's `build/<profile>/<member>` (#247).
+    dir: PathBuf,
+    /// The package whose lockfile, `vendor/` and `build/deps/` hold the git
+    /// dependencies, with its context: the workspace root, for a member.
+    deps: (&'a Config, &'a PackageCfg),
+    /// For a workspace member, the directories of the workspace's members
+    /// (see [`super::common::collect_path_dep_artifacts`])...
+    members: BTreeSet<PathBuf>,
+    /// ...and the BMIs and objects of those it depends on, from the
+    /// workspace's build directory ([`upstream_members`]).
+    upstream: DepArtifacts,
+}
+
 fn test_single_project(
     config: &Config,
     pkg: &PackageCfg,
+    built: &Built<'_>,
     shell: &Shell,
     opts: &TestOptions,
 ) -> Result<TestSummary, CmodError> {
@@ -244,7 +267,8 @@ fn test_single_project(
 
     // Compile all tests. Compile failures count as failed tests, so a run
     // where some or all tests did not build cannot report success.
-    let (compiled, compile_failures) = compile_tests(config, pkg, &test_sources, shell, opts)?;
+    let (compiled, compile_failures) =
+        compile_tests(config, pkg, built, &test_sources, shell, opts)?;
 
     let mut summary = TestSummary::new();
     for failure in compile_failures {
@@ -273,7 +297,7 @@ fn test_single_project(
 
     // Coverage report (after all tests)
     if opts.coverage {
-        generate_coverage_report(config, &compiled, shell);
+        generate_coverage_report(&built.dir, &compiled, shell);
     }
 
     Ok(summary)
@@ -403,11 +427,12 @@ fn matches_cli_filter(source: &Path, name: &Option<String>, filter: &Option<Stri
 fn compile_tests(
     config: &Config,
     pkg: &PackageCfg,
+    built: &Built<'_>,
     test_sources: &[PathBuf],
     shell: &Shell,
     opts: &TestOptions,
 ) -> Result<(Vec<CompiledTest>, Vec<TestResult>), CmodError> {
-    let build_dir = config.build_dir();
+    let build_dir = built.dir.clone();
     let pcm_dir = build_dir.join("pcm");
     let obj_dir = build_dir.join("obj");
 
@@ -472,8 +497,12 @@ fn compile_tests(
     let mut public = super::common::public_flags(config, &pkg.build);
 
     // Path dependencies
-    let path_dep_artifacts =
-        super::common::collect_path_dep_artifacts(config, pkg, backend.bmi_extension())?;
+    let path_dep_artifacts = super::common::collect_path_dep_artifacts(
+        config,
+        pkg,
+        backend.bmi_extension(),
+        &built.members,
+    )?;
     link.merge(&path_dep_artifacts.link);
     super::common::add_flags(&mut public, &path_dep_artifacts.compile_flags);
     for (mod_name, pcm_path) in &path_dep_artifacts.pcms {
@@ -486,10 +515,27 @@ fn compile_tests(
         dep_include_flags.push(format!("-I{}", inc_dir.display()));
     }
 
+    // The workspace members it depends on, as the workspace build made them
+    for (mod_name, pcm_path) in &built.upstream.pcms {
+        bmis.push((mod_name.clone(), pcm_path.clone()));
+    }
+    for obj in &built.upstream.objs {
+        if !obj_files.contains(obj) {
+            obj_files.push(obj.clone());
+        }
+    }
+
     // Git dependencies (from lockfile)
-    if let Some(lockfile) = cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)? {
-        let dep_artifacts =
-            super::common::collect_dep_artifacts(config, pkg, &lockfile, backend.bmi_extension())?;
+    let (deps_config, deps_pkg) = built.deps;
+    if let Some(lockfile) =
+        cmod_core::lockfile::Lockfile::load_existing(&deps_config.lockfile_path)?
+    {
+        let dep_artifacts = super::common::collect_dep_artifacts(
+            deps_config,
+            deps_pkg,
+            &lockfile,
+            backend.bmi_extension(),
+        )?;
         link.merge(&dep_artifacts.link);
         super::common::add_flags(&mut public, &dep_artifacts.compile_flags);
 
@@ -1372,6 +1418,12 @@ fn test_workspace(
     }
 
     let ordered_members = ws.build_order()?;
+    // As path dependencies name them (see `collect_path_dep_artifacts`)
+    let members: BTreeSet<PathBuf> = ws
+        .members
+        .iter()
+        .map(|m| super::common::path_dep_dir(&m.path, Path::new(".")))
+        .collect();
 
     let mut overall_summary = TestSummary::new();
     let mut member_summaries: Vec<(String, TestSummary)> = Vec::new();
@@ -1409,7 +1461,19 @@ fn test_workspace(
             relink: None,
         };
 
-        match test_single_project(&member_config, &member_pkg, shell, opts) {
+        // Where the workspace build put it and the members it depends on;
+        // a failure to find them is this member's
+        let tested =
+            upstream_members(config, root, &ws, member, &member_config).and_then(|upstream| {
+                let built = Built {
+                    dir: config.build_dir().join(&member.name),
+                    deps: (config, root),
+                    members: members.clone(),
+                    upstream,
+                };
+                test_single_project(&member_config, &member_pkg, &built, shell, opts)
+            });
+        match tested {
             Ok(summary) => {
                 member_summaries.push((member.name.clone(), summary));
             }
@@ -1484,12 +1548,56 @@ fn test_workspace(
     }
 }
 
+/// The BMIs and objects of the workspace members `member` depends on, from
+/// the workspace's build directory, where `cmod build` puts them
+/// ([`super::build::member_build`]): those of a member before those of the
+/// members it depends on, for the link. An upstream member's own `main`
+/// object is left out, as a package's own is ([`collect_obj_files`]).
+fn upstream_members(
+    config: &Config,
+    root: &PackageCfg,
+    ws: &WorkspaceManager,
+    member: &cmod_workspace::workspace::WorkspaceMember,
+    member_config: &Config,
+) -> Result<DepArtifacts, CmodError> {
+    let mut upstream = DepArtifacts::default();
+    let deps = ws.transitive_member_deps(&member.name);
+    if deps.is_empty() {
+        return Ok(upstream);
+    }
+    let bmi_ext = test_backend(member_config)?.bmi_extension();
+    // `build_order` puts a member after those it depends on: reversed, a
+    // member comes before them
+    for dep in ws.build_order()?.into_iter().rev() {
+        if !deps.contains(&dep.name) {
+            continue;
+        }
+        let dir = config.build_dir().join(&dep.name);
+        let dep_config = super::util::create_member_config(config, dep)?;
+        let dep_build = dep_config
+            .manifest
+            .effective_build(&root.member_cfg(&dep.path, &dep.manifest))?;
+        let sources =
+            cmod_build::runner::discover_build_sources(&dep.path, &dep_build).unwrap_or_default();
+        let archives = super::common::files_with_extension(&dir, "a");
+        upstream.merge(&DepArtifacts {
+            pcms: super::common::collect_module_bmis(&dir.join("pcm"), &sources, bmi_ext),
+            objs: if archives.is_empty() {
+                collect_obj_files(&dep_config, &dep_build, &dir.join("obj"))
+            } else {
+                archives
+            },
+            ..Default::default()
+        });
+    }
+    Ok(upstream)
+}
+
 // ---------------------------------------------------------------------------
 // Coverage report
 // ---------------------------------------------------------------------------
 
-fn generate_coverage_report(config: &Config, tests: &[CompiledTest], shell: &Shell) {
-    let build_dir = config.build_dir();
+fn generate_coverage_report(build_dir: &Path, tests: &[CompiledTest], shell: &Shell) {
     let coverage_dir = build_dir.join("coverage");
     let _ = std::fs::create_dir_all(&coverage_dir);
 

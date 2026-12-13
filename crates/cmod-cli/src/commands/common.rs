@@ -1741,10 +1741,17 @@ pub fn detect_include_dirs(dep_dir: &Path, build: &Build) -> Vec<PathBuf> {
 ///
 /// A dependency without a `cmod.toml` is skipped; one whose `cmod.toml` does
 /// not load is an error, so its artifacts are never dropped silently.
+///
+/// `members` are the directories of a workspace's members, as
+/// [`path_dep_dir`] gives them. A workspace build writes a member's BMIs and
+/// objects under the workspace root, not under the member's own `build/`, so
+/// for a path dependency that is one only the rest is collected: the caller
+/// takes those from the workspace's build directory.
 pub fn collect_path_dep_artifacts(
     config: &Config,
     root: &PackageCfg,
     bmi_ext: &str,
+    members: &BTreeSet<PathBuf>,
 ) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
     let mut seen = BTreeSet::new();
@@ -1753,27 +1760,43 @@ pub fn collect_path_dep_artifacts(
     collect_path_deps_of(
         config,
         &root.cfg,
-        root,
-        bmi_ext,
-        &compiler,
+        &PathDepWalk {
+            root,
+            bmi_ext,
+            compiler: &compiler,
+            members,
+        },
         &mut seen,
         &mut result,
     )?;
     Ok(result)
 }
 
+/// What stays the same through [`collect_path_deps_of`]'s walk.
+struct PathDepWalk<'a> {
+    root: &'a PackageCfg,
+    bmi_ext: &'a str,
+    /// The root's compiler.
+    compiler: &'a cmod_core::types::Compiler,
+    /// See [`collect_path_dep_artifacts`].
+    members: &'a BTreeSet<PathBuf>,
+}
+
 /// [`collect_path_dep_artifacts`] for the path dependencies of the package
 /// `config`, evaluated in `cfg`, skipping the directories in `seen`.
-/// `compiler` is the root's.
 fn collect_path_deps_of(
     config: &Config,
     cfg: &CfgContext,
-    root: &PackageCfg,
-    bmi_ext: &str,
-    compiler: &cmod_core::types::Compiler,
+    walk: &PathDepWalk<'_>,
     seen: &mut BTreeSet<PathBuf>,
     result: &mut DepArtifacts,
 ) -> Result<(), CmodError> {
+    let PathDepWalk {
+        root,
+        bmi_ext,
+        compiler,
+        members,
+    } = *walk;
     for (dep_name, dep) in &config.manifest.dependencies_for(cfg) {
         let dep_path = match dep.path() {
             Some(p) => path_dep_dir(&config.root, p),
@@ -1819,24 +1842,25 @@ fn collect_path_deps_of(
             });
         }
 
-        // PCM files
-        let dep_build_dir = dep_config.build_dir();
-        let dep_sources =
-            runner::discover_build_sources(&dep_config.root, &dep_build).unwrap_or_default();
-        result.pcms.extend(collect_module_bmis(
-            &dep_build_dir.join("pcm"),
-            &dep_sources,
-            bmi_ext,
-        ));
-
-        // Prefer .a archives over individual .o files
-        result.merge(&DepArtifacts {
-            objs: linkable_artifacts(&dep_build_dir),
-            ..Default::default()
-        });
+        // PCM files, and .a archives over individual .o files, unless a
+        // workspace build put them elsewhere
+        if !members.contains(&dep_path) {
+            let dep_build_dir = dep_config.build_dir();
+            let dep_sources =
+                runner::discover_build_sources(&dep_config.root, &dep_build).unwrap_or_default();
+            result.pcms.extend(collect_module_bmis(
+                &dep_build_dir.join("pcm"),
+                &dep_sources,
+                bmi_ext,
+            ));
+            result.merge(&DepArtifacts {
+                objs: linkable_artifacts(&dep_build_dir),
+                ..Default::default()
+            });
+        }
 
         // Its own path dependencies, after it
-        collect_path_deps_of(&dep_config, &dep_cfg, root, bmi_ext, compiler, seen, result)?;
+        collect_path_deps_of(&dep_config, &dep_cfg, walk, seen, result)?;
     }
 
     Ok(())
@@ -2346,7 +2370,9 @@ mod tests {
     #[test]
     fn path_dep_bmis_use_the_backend_extension() {
         let (tmp, config) = root_with_built_path_dep("gcm");
-        let artifacts = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm").unwrap();
+        let artifacts =
+            collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm", &BTreeSet::new())
+                .unwrap();
         assert_eq!(
             artifacts.pcms.get("dep.core"),
             Some(&path_dep_dir(tmp.path(), Path::new("dep")).join("build/debug/pcm/dep_core.gcm")),
@@ -2356,7 +2382,9 @@ mod tests {
     #[test]
     fn path_dep_bmis_ignore_other_extensions() {
         let (_tmp, config) = root_with_built_path_dep("pcm");
-        let artifacts = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm").unwrap();
+        let artifacts =
+            collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm", &BTreeSet::new())
+                .unwrap();
         assert!(artifacts.pcms.is_empty(), "{:?}", artifacts.pcms);
     }
 
@@ -2371,9 +2399,10 @@ mod tests {
         text.push_str("x = { path = \"../x\" }\n");
         std::fs::write(&manifest, text).unwrap();
 
-        let err = collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm")
-            .unwrap_err()
-            .to_string();
+        let err =
+            collect_path_dep_artifacts(&config, &default_pkg(&config), "gcm", &BTreeSet::new())
+                .unwrap_err()
+                .to_string();
         assert!(err.contains("taget_os"), "{}", err);
     }
 

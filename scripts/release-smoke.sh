@@ -13,7 +13,10 @@
 # upgrade; or set CMOD_PREVIOUS=vX.Y.Z), and a Clang that builds C++20
 # modules with its clang-scan-deps (CXX and SCAN_DEPS, or on PATH).
 # cmake and ninja are optional (the CMake export check is skipped without
-# them).
+# them), and so is clang-format (cmod fmt is skipped without it).
+#
+# It runs every command ADR 0010 promises; a test in cli_integration.rs
+# fails if one is no longer run.
 set -euo pipefail
 
 CMOD=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -163,6 +166,61 @@ step "tests"
 cp -R "$REPO/examples/with-tests" wt && cd wt
 rm -rf build
 "$CMOD" test
+cd "$WORK"
+
+step "a workspace made with cmod init: build, list, test (#247)"
+mkdir ws2 && cd ws2
+"$CMOD" init --workspace --name ws2
+mkdir core app
+(cd core && "$CMOD" init --name core)
+(cd app && "$CMOD" init --name app)
+"$CMOD" workspace list 2>&1 | tee list.log
+grep -q 'core' list.log && grep -q 'app' list.log || fail "cmod workspace list lacks a member"
+"$CMOD" test 2>&1 | tee test.log
+grep -q 'core: 1 passed, 0 failed' test.log && grep -q 'app: 1 passed, 0 failed' test.log \
+  || fail "a member's test failed at the workspace root"
+echo "ok: each member's test passes at the workspace root"
+cd "$WORK"
+
+step "the other promised commands (ADR 0010, B3)"
+cd jsonuser
+"$CMOD" resolve
+"$CMOD" update
+"$CMOD" --locked build
+"$CMOD" plan > plan.json
+grep -q '"module_name": "nlohmann.json"' plan.json || fail "cmod plan lacks nlohmann.json"
+"$CMOD" explain local.jsonuser > explain.log
+grep -q 'UP TO DATE' explain.log || { cat explain.log; fail "cmod explain: a built module needs a rebuild"; }
+"$CMOD" graph --format dot > graph.dot
+grep -q '^digraph' graph.dot || fail "cmod graph printed no DOT graph"
+"$CMOD" check
+"$CMOD" status
+"$CMOD" toolchain show
+"$CMOD" toolchain check
+"$CMOD" tidy 2>&1 | tee tidy.log
+grep -q 'all dependencies are used' tidy.log || fail "cmod tidy: the json dependency is used"
+"$CMOD" lint
+# clang-format on PATH, or beside the compiler (Homebrew's LLVM)
+if command -v clang-format >/dev/null || [ -x "$(dirname "${CXX:-/none/c++}")/clang-format" ]; then
+  "$CMOD" fmt
+  "$CMOD" fmt --check
+  "$CMOD" build
+  expect "json consumer runs after cmod fmt" "42" "$(run_out "$CMOD" run -q)"
+else
+  echo "== skipped: cmod fmt (no clang-format)"
+fi
+"$CMOD" vendor
+rm -rf build
+"$CMOD" --offline --locked build
+expect "json consumer runs from vendor/, offline" "42" "$(run_out "$CMOD" --offline run -q)"
+"$CMOD" cache status
+"$CMOD" cache gc
+"$CMOD" cache clean
+"$CMOD" clean
+[ ! -e build/debug ] || fail "cmod clean left build/debug"
+"$CMOD" remove github.com/cmod-ecosystem/json
+if grep -q 'cmod-ecosystem/json' cmod.toml; then fail "cmod remove left the dependency"; fi
+echo "ok: every promised command ran"
 cd "$WORK"
 
 step "a code generator (ADR 0006): local tool"

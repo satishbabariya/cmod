@@ -4045,3 +4045,80 @@ fn test_init_leaves_optimization_to_the_profile() {
     let stderr = String::from_utf8_lossy(&debug.stderr);
     assert!(!stderr.contains("overrides --release"), "{stderr}");
 }
+
+/// The commands ADR 0010 promises for beta, read from its section 2:
+/// `cache status` and the like as two words. `--signatures`, a flag, is
+/// left out.
+fn promised_commands() -> Vec<Vec<String>> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let adr = fs::read_to_string(repo.join("docs/adr/0010-beta-exit-criteria.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let section = adr
+        .split("### 2. The promised commands")
+        .nth(1)
+        .and_then(|rest| rest.split("\n### ").next())
+        .expect("ADR 0010 has no section 2");
+    let list = section
+        .split("\n\n")
+        .find(|p| !p.trim().is_empty())
+        .unwrap();
+    list.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|c| !c.starts_with('-'))
+        .map(|c| c.split_whitespace().map(str::to_string).collect())
+        .collect()
+}
+
+/// The commands `scripts/release-smoke.sh` runs: the words after each
+/// `"$CMOD"`, past its global flags.
+fn smoke_invocations() -> Vec<Vec<String>> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = fs::read_to_string(repo.join("scripts/release-smoke.sh")).unwrap();
+    script
+        .split("\"$CMOD\"")
+        .skip(1)
+        .map(|rest| {
+            rest.lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .skip_while(|w| w.starts_with('-'))
+                .take(2)
+                .map(|w| w.trim_end_matches([')', ';', '"']).to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// ADR 0010, B3: the release gate runs every promised command, and this
+/// fails when `release-smoke.sh` stops running one, or when one is no
+/// longer a command.
+#[test]
+fn test_release_smoke_runs_every_promised_command() {
+    let promised = promised_commands();
+    assert!(promised.len() > 20, "{:?}", promised);
+    let invoked = smoke_invocations();
+    let missing: Vec<String> = promised
+        .iter()
+        .filter(|cmd| !invoked.iter().any(|run| run.starts_with(cmd)))
+        .map(|cmd| cmd.join(" "))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "release-smoke.sh does not run: {}",
+        missing.join(", ")
+    );
+
+    let help = run_cmod(Path::new("."), &["--help"]);
+    let help = String::from_utf8_lossy(&help.stdout);
+    for cmd in &promised {
+        let name = format!("{} ", cmd[0]);
+        assert!(
+            help.lines().any(|l| l.trim_start().starts_with(&name)),
+            "cmod --help lists no `{}`",
+            cmd[0]
+        );
+    }
+}

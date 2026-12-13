@@ -131,7 +131,12 @@ fn package_commands(
 
     // Dependencies as the build sees them (without building them): path
     // dependencies, and git dependencies when there is a lockfile.
-    let mut dep_artifacts = super::common::collect_path_dep_artifacts(config, root, bmi_ext)?;
+    let mut dep_artifacts = super::common::collect_path_dep_artifacts(
+        config,
+        root,
+        bmi_ext,
+        &std::collections::BTreeSet::new(),
+    )?;
     if let Some(lockfile) = cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)? {
         dep_artifacts.merge(&super::common::collect_dep_artifacts(
             config, root, &lockfile, bmi_ext,

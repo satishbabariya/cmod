@@ -434,7 +434,7 @@ cmod lint [--deny-warnings] [-p <member>]
 
 ### `cmod fmt`
 
-Format C++ source files using clang-format.
+Format C++ source files using clang-format: the one on `PATH` or, without one, the one beside the compiler cmod uses (Homebrew's LLVM is not on `PATH`).
 
 Scans `src/` and `tests/` by default plus any directories listed in `[format].include_dirs`.
 
