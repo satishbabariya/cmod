@@ -33,7 +33,8 @@ pub fn run(
     let config = Config::load(&cwd)?;
     super::common::warn_cfg(shell, &config.manifest, &config.manifest_path);
 
-    // Run pre-resolve hook
+    // Run pre-resolve hook: the package's own, never a workspace root's
+    // found above it
     super::build::run_hook(
         &config,
         "pre-resolve",
@@ -44,6 +45,8 @@ pub fn run(
             .and_then(|h| h.pre_resolve.as_deref()),
         shell,
     )?;
+    // In a workspace member, the workspace's lockfile (#269)
+    let config = super::common::lockfile_owner(config, shell)?;
 
     shell.status("Resolving", "dependencies...");
 
@@ -110,6 +113,46 @@ pub fn run(
     }
 
     Ok(())
+}
+
+/// Resolve `manifest` ([`resolution_manifest`]) again for a build whose
+/// lockfile lacks what `cmod.toml` declares, and write it: as `cmod resolve`
+/// does, keeping what `existing` pins, with the trust database, and
+/// refusing a change to code run at build time (ADR 0006 section 9). With
+/// the build's features; what `existing` locks that this resolution does
+/// not (another feature set's packages) is kept, pins and all, so switching
+/// features does not churn the lock. Packages are fetched into `deps_dir`.
+pub(crate) fn relock(
+    config: &Config,
+    manifest: &Manifest,
+    existing: &Lockfile,
+    deps_dir: PathBuf,
+    shell: &Shell,
+) -> Result<Lockfile, CmodError> {
+    let trust_db = TrustDb::load_default().unwrap_or_default();
+    let mut resolver = Resolver::new(deps_dir).with_trust_db(trust_db);
+    let mut lockfile = resolver.resolve_with_features(
+        manifest,
+        Some(existing),
+        false,
+        config.offline,
+        &config.enabled_features,
+        config.no_default_features,
+    )?;
+    for pkg in &existing.packages {
+        if lockfile.find_package(&pkg.name).is_none() {
+            lockfile.packages.push(pkg.clone());
+        }
+    }
+    super::host::check_build_tool_changes(config, Some(existing), &lockfile, false, shell)?;
+    resolver.save_trust_db()?;
+    lockfile.compute_integrity();
+    lockfile.save(&config.lockfile_path)?;
+    shell.status(
+        "Resolved",
+        format!("{} dependencies", lockfile.packages.len()),
+    );
+    Ok(lockfile)
 }
 
 /// Resolve dependencies for a workspace (all members share one lockfile).

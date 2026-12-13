@@ -1437,10 +1437,11 @@ fn test_build_with_features_does_not_fetch_other_targets_packages() {
         "[target.'cfg(all(unix, windows))'.dependencies]\n\
          \"github.com/acme/never\" = { version = \"^1\", features = [\"posix\"] }",
     );
+    // From the repository the manifest declares, so the lock covers it
     fs::write(
         tmp.path().join("cmod.lock"),
         "version = 1\n\n[[package]]\nname = \"github.com/acme/never\"\nversion = \"1.0.0\"\n\
-         source = \"git\"\nrepo = \"file:///nonexistent/cmod-test/never\"\n\
+         source = \"git\"\nrepo = \"https://github.com/acme/never\"\n\
          commit = \"0123456789abcdef0123456789abcdef01234567\"\n",
     )
     .unwrap();

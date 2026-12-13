@@ -2722,10 +2722,12 @@ fn resolved_lockfile(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lo
     if dry_run && !config.lockfile_path.exists() {
         return Ok(Lockfile::new());
     }
-    ensure_resolved(config, shell)
+    ensure_resolved(config, shell, dry_run)
 }
 
-fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError> {
+/// The build's lockfile, resolved when there is none or when it lacks what
+/// `cmod.toml` declares; a `dry_run` never writes it.
+fn ensure_resolved(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lockfile, CmodError> {
     // Check for vendored dependencies
     let vendor_dir = config.root.join("vendor");
     let vendor_config = vendor_dir.join("config.toml");
@@ -2740,21 +2742,42 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
         // Two packages with one checkout would be built from one
         // repository: an earlier cmod could lock such names.
         lockfile.check_checkout_dirs()?;
-        if config.locked {
-            // `--locked`: the lockfile must cover the whole graph, as `cmod
-            // --locked resolve` checks it with the build's features, or the
-            // build fails at link time. Nothing is fetched to check it.
-            let manifest = super::resolve::resolution_manifest(config)?;
-            Resolver::new(config.deps_dir()).resolve_with_features(
-                &manifest,
-                Some(&lockfile),
-                true,
-                config.offline,
-                &config.enabled_features,
-                config.no_default_features,
-            )?;
+        // The lockfile must cover the whole graph, as `cmod --locked
+        // resolve` checks it with the build's features, or the build fails
+        // at link time. Nothing is fetched to check it.
+        let manifest = super::resolve::resolution_manifest(config)?;
+        let covered = Resolver::new(config.deps_dir()).resolve_with_features(
+            &manifest,
+            Some(&lockfile),
+            true,
+            config.offline,
+            &config.enabled_features,
+            config.no_default_features,
+        );
+        match covered {
+            Ok(_) => Ok(lockfile),
+            // `cmod.toml` declares what the lockfile lacks: a dependency
+            // added by hand, or in a workspace member. Resolve again, as
+            // `cmod resolve` would, keeping what the lockfile pins.
+            // Offline, resolving could not fetch, and a dry run writes
+            // nothing: say so, and build with the lockfile as it is
+            Err(CmodError::LockfileOutdated) if !config.locked && (config.offline || dry_run) => {
+                shell.warn("cmod.lock lacks what cmod.toml declares; run `cmod resolve`");
+                Ok(lockfile)
+            }
+            Err(CmodError::LockfileOutdated) if !config.locked => {
+                shell.status("Resolving", "dependencies cmod.lock lacks");
+                let deps_dir = if is_vendored {
+                    vendor_dir
+                } else {
+                    config.deps_dir()
+                };
+                super::resolve::relock(config, &manifest, &lockfile, deps_dir, shell)
+            }
+            Err(e) if config.locked => Err(e),
+            // Anything else stops only a `--locked` build, as before.
+            Err(_) => Ok(lockfile),
         }
-        Ok(lockfile)
     } else {
         // A workspace's lockfile covers its members' dependencies too, as
         // `cmod resolve` resolves them: the root may declare none.

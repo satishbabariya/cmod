@@ -835,6 +835,106 @@ pub fn link_libs(build: &cmod_core::manifest::Build) -> cmod_build::compiler::Li
     cmod_build::compiler::LinkLibs::new(&build.system_libs, &build.frameworks)
 }
 
+/// The workspace the package `config` is a member of, as Cargo finds it:
+/// the nearest directory above the package whose `cmod.toml` has a
+/// `[workspace]`, when that workspace's members include the package. Its
+/// configuration, whose lockfile the members share (#269). `None` for a
+/// package outside a workspace, for a workspace root, and when a
+/// `cmod.toml` on the way cannot be read: the package is then used alone.
+///
+/// Only the lockfile, its packages and the resolution are the workspace's:
+/// callers never run the root's hooks for a command started in a member.
+/// The search stops at a `cmod.toml` another user owns (a shared directory
+/// such as `/tmp`), and the root is checked as [`Config::load`] checks a
+/// package.
+pub fn enclosing_workspace(config: &Config) -> Option<Config> {
+    if config.manifest.is_workspace() {
+        return None;
+    }
+    let package = path_dep_dir(&config.root, Path::new("."));
+    for ancestor in package.ancestors().skip(1) {
+        let path = ancestor.join("cmod.toml");
+        if !path.is_file() {
+            continue;
+        }
+        if !owned_like(&path, &config.manifest_path) {
+            return None;
+        }
+        let root = Config::load_package(ancestor).ok()?;
+        if let Some(security) = &root.manifest.security {
+            security.check_build_tools().ok()?;
+        }
+        if !root.manifest.is_workspace() {
+            continue;
+        }
+        let ws = cmod_workspace::WorkspaceManager::load(ancestor).ok()?;
+        let member = ws
+            .members
+            .iter()
+            .any(|m| path_dep_dir(&m.path, Path::new(".")) == package);
+        return member.then_some(root);
+    }
+    None
+}
+
+/// Whether the `cmod.toml` at `path` can be trusted as `reference`'s
+/// workspace: a regular file, not a link, owned by `reference`'s owner, in
+/// a directory that owner owns and no group or other user can write to, so
+/// no one else
+/// can put it there or swap it after this check. Always on platforms
+/// without Unix owners.
+fn owned_like(path: &Path, reference: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(owner) = std::fs::metadata(reference).map(|m| m.uid()) else {
+            return false;
+        };
+        let file = std::fs::symlink_metadata(path);
+        let dir = path.parent().map(std::fs::symlink_metadata);
+        match (file, dir) {
+            (Ok(file), Some(Ok(dir))) => {
+                file.file_type().is_file()
+                    && file.uid() == owner
+                    && dir.is_dir()
+                    && dir.uid() == owner
+                    && dir.mode() & 0o022 == 0
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, reference);
+        true
+    }
+}
+
+/// `config`, or for a workspace member its workspace's: the package whose
+/// lockfile `cmod resolve` and `cmod update` write (#269). For a member,
+/// the process moves to the workspace root, as if run there: the resolver
+/// reads the root manifest's path dependencies from the directory it runs
+/// in.
+pub fn lockfile_owner(config: Config, shell: &Shell) -> Result<Config, CmodError> {
+    match enclosing_workspace(&config) {
+        Some(ws) => {
+            enter_workspace_root(&ws, shell)?;
+            Ok(ws)
+        }
+        None => Ok(config),
+    }
+}
+
+/// Run from the root of the workspace `ws`, as [`lockfile_owner`] does.
+pub fn enter_workspace_root(ws: &Config, shell: &Shell) -> Result<(), CmodError> {
+    shell.verbose(
+        "Workspace",
+        format!("{} (its cmod.lock)", ws.root.display()),
+    );
+    std::env::set_current_dir(&ws.root)?;
+    Ok(())
+}
+
 /// The directory of a path dependency declared as `path` by the package in
 /// `declarer_dir`, in one spelling however it is reached (`app/../leaf`
 /// and `app/../mid/../leaf` are the same package): symbolic links and `..`
@@ -3097,5 +3197,59 @@ mod tests {
         let linux = CfgContext::platform("x86_64-pc-linux-gnu");
         let plan = FeaturePlan::with_host(&config, &cfg, Some(&linux), &packages).unwrap();
         assert_eq!(features(&plan.view(Side::Host), &t.join("mac")), None);
+    }
+
+    /// A member finds its workspace; a package below the workspace's
+    /// directory that is not a member, or one outside it, does not (#269).
+    #[test]
+    fn test_enclosing_workspace_is_found_only_by_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("cmod.toml"),
+            "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"crates/a\"]\n",
+        )
+        .unwrap();
+        for dir in ["crates/a", "other"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(
+                root.join(dir).join("cmod.toml"),
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+        }
+        let member = Config::load_package(&root.join("crates/a")).unwrap();
+        let ws = enclosing_workspace(&member).expect("the member's workspace");
+        assert_eq!(
+            path_dep_dir(&ws.root, Path::new(".")),
+            path_dep_dir(root, Path::new("."))
+        );
+        let other = Config::load_package(&root.join("other")).unwrap();
+        assert!(enclosing_workspace(&other).is_none());
+        let ws_root = Config::load_package(root).unwrap();
+        assert!(enclosing_workspace(&ws_root).is_none());
+    }
+
+    /// A workspace `cmod.toml` that is a link is not trusted: in a shared
+    /// directory, anyone could link one of the user's own files there.
+    #[cfg(unix)]
+    #[test]
+    fn test_enclosing_workspace_ignores_a_linked_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(
+            tmp.path().join("real.toml"),
+            "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"a\"]\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real.toml"), root.join("cmod.toml")).unwrap();
+        std::fs::write(
+            root.join("a/cmod.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let member = Config::load_package(&root.join("a")).unwrap();
+        assert!(enclosing_workspace(&member).is_none());
     }
 }

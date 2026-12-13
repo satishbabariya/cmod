@@ -17,7 +17,8 @@ pub fn run(
     shell: &Shell,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    // In a workspace member, the workspace's lockfile (#269)
+    let config = super::common::lockfile_owner(Config::load(&cwd)?, shell)?;
     // The lock before, which a change of build-time code is checked against.
     let previous = Lockfile::load_existing(&config.lockfile_path)?;
 
@@ -28,6 +29,8 @@ pub fn run(
     }
 
     let mut resolver = Resolver::new(config.deps_dir());
+    // A workspace's lockfile holds every member's dependencies
+    let manifest = super::resolve::resolution_manifest(&config)?;
 
     if let Some(ref dep_name) = name {
         // Update a single dependency: remove it from the lockfile and re-resolve
@@ -44,8 +47,7 @@ pub fn run(
 
         existing_lock.remove_package(dep_name);
 
-        let mut lockfile =
-            resolver.resolve(&config.manifest, Some(&existing_lock), false, false)?;
+        let mut lockfile = resolver.resolve(&manifest, Some(&existing_lock), false, false)?;
 
         // If --patch, verify the update is only a patch bump
         if patch_only {
@@ -76,7 +78,7 @@ pub fn run(
         // Full re-resolve (ignore existing lockfile)
         let existing_lock = if patch_only { previous.clone() } else { None };
 
-        let mut lockfile = resolver.resolve(&config.manifest, None, false, false)?;
+        let mut lockfile = resolver.resolve(&manifest, None, false, false)?;
 
         // If --patch, validate all updates are patch-only
         if patch_only {
