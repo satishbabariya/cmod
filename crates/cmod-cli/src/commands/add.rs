@@ -109,29 +109,75 @@ pub fn run(
         validate_git_url(&url)?;
     }
 
-    // Load existing lockfile if present
-    let existing_lock = Lockfile::load_existing(&config.lockfile_path)?;
+    // The lockfile: the package's, or its workspace's (#269), which holds
+    // every member's dependencies
+    let workspace = match super::common::enclosing_workspace(&config) {
+        Some(ws) => Some(ws.root),
+        None if config.manifest.is_workspace() => Some(config.root.clone()),
+        None => None,
+    };
+    let (lockfile_path, deps_dir) = match &workspace {
+        Some(root) => {
+            let ws = Config::load_package(root)?;
+            (ws.lockfile_path.clone(), ws.deps_dir())
+        }
+        None => (config.lockfile_path.clone(), config.deps_dir()),
+    };
+    let existing_lock = Lockfile::load_existing(&lockfile_path)?;
+    let mut resolver = Resolver::new(deps_dir);
 
-    // Resolve activated features for compiler defines
-    let mut resolver = Resolver::new(config.deps_dir());
-    let mut lockfile = resolver.add_dependency(
-        &mut config.manifest,
-        dep_key.clone(),
-        dependency,
-        existing_lock.as_ref(),
-    )?;
-
-    super::host::check_build_tool_changes(
-        &config,
-        existing_lock.as_ref(),
-        &lockfile,
-        allow_build_tools,
-        shell,
-    )?;
-
-    // Save updated manifest and lockfile
-    config.manifest.save_dependencies(&config.manifest_path)?;
-    lockfile.save(&config.lockfile_path)?;
+    let mut lockfile = match &workspace {
+        None => {
+            let lockfile = resolver.add_dependency(
+                &mut config.manifest,
+                dep_key.clone(),
+                dependency,
+                existing_lock.as_ref(),
+            )?;
+            super::host::check_build_tool_changes(
+                &config,
+                existing_lock.as_ref(),
+                &lockfile,
+                allow_build_tools,
+                shell,
+            )?;
+            config.manifest.save_dependencies(&config.manifest_path)?;
+            lockfile
+        }
+        Some(root) => {
+            if config.manifest.dependencies.contains_key(&dep_key) {
+                return Err(CmodError::DependencyAlreadyExists { name: dep_key });
+            }
+            // The workspace is resolved from the members' manifests on
+            // disk: write this one, and put it back if the lock is refused.
+            let before = std::fs::read(&config.manifest_path)?;
+            config
+                .manifest
+                .dependencies
+                .insert(dep_key.clone(), dependency);
+            config.manifest.save_dependencies(&config.manifest_path)?;
+            let resolved = Config::load_package(root).and_then(|ws| {
+                let manifest = super::resolve::resolution_manifest(&ws)?;
+                let lockfile = resolver.resolve(&manifest, existing_lock.as_ref(), false, false)?;
+                super::host::check_build_tool_changes(
+                    &ws,
+                    existing_lock.as_ref(),
+                    &lockfile,
+                    allow_build_tools,
+                    shell,
+                )?;
+                Ok(lockfile)
+            });
+            match resolved {
+                Ok(lockfile) => lockfile,
+                Err(e) => {
+                    std::fs::write(&config.manifest_path, before)?;
+                    return Err(e);
+                }
+            }
+        }
+    };
+    lockfile.save(&lockfile_path)?;
 
     if let Some(pkg) = lockfile.find_package(&dep_key) {
         shell.status("Adding", format!("'{}' v{}", dep_key, pkg.version));

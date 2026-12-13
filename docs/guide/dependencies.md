@@ -18,6 +18,8 @@ When you run `cmod resolve`, cmod:
 3. Selects the best version matching your constraint
 4. Records the exact commit hash in `cmod.lock`
 
+`cmod build`, `test` and `run` resolve too, when there is no `cmod.lock` or when `cmod.toml` declares a dependency the lockfile lacks (one added by hand, say), keeping what the lockfile already pins. With `--locked` they fail instead; with `--offline` they warn and build with the lockfile as it is.
+
 ### One name, one package
 
 A dependency name is one package across the whole graph: `cmod.lock` holds one entry per name. Every declaration of a name, the root's and every dependency's, must name the same repository or path, and accept the version chosen for it; otherwise `cmod resolve` fails and names both declarations. Repositories are compared without the scheme or a user, with `git@host:path` read as `host/path`, the host's case ignored and no trailing `/` or `.git`, so `https://github.com/fmtlib/fmt.git` and `git@github.com:fmtlib/fmt` are the same repository. URLs are parsed strictly, so the host compared is the one git connects to, and a URL that could name two hosts or two repositories is refused (exit code 3) before anything is fetched: one with `?`, `#`, `\`, whitespace or a percent-escape, more than one `@` before the host, a `.` or `..` path segment, or a host that is not plain ASCII. Write git URLs as `https://host/path` or `git@host:path`.

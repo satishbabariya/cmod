@@ -162,6 +162,10 @@ cmod run -p app               # Run the "app" member binary
 cmod run -p app --release     # Run in release mode
 ```
 
+### Dependencies of a member
+
+`cmod add`, `remove`, `update` and `resolve` run inside a member change the member's `cmod.toml` and the workspace's `cmod.lock`, which holds every member's dependencies; a member has no lockfile of its own. The workspace is found as Cargo finds it: the nearest directory above the member whose `cmod.toml` has a `[workspace]` that lists it. Only its lockfile is used: its hooks run only for commands started at the root. A `cmod.toml` above that another user owns, that is a link, or whose directory others can write to, is not taken for a workspace.
+
 ### Remove a member
 
 ```bash

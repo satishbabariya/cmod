@@ -1335,6 +1335,111 @@ fn test_e2e_workspace_build_locks_the_members_dependencies() {
     assert!(lock.contains("name = \"alib\""), "{}", lock);
 }
 
+/// A static library package `name` in `dir`, exporting `local.<name>`.
+fn write_lib_package(dir: &Path, name: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+             [module]\nname = \"local.{name}\"\nroot = \"src/lib.cppm\"\n\n\
+             [build]\ntype = \"static-lib\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.cppm"),
+        format!("export module local.{name};\nexport int f() {{ return 1; }}\n"),
+    )
+    .unwrap();
+}
+
+/// A dependency added to `cmod.toml` by hand, after the lockfile was
+/// written, is resolved by the next build, as `cmod resolve` would; it
+/// used to be missing until then, and the build failed to compile.
+#[test]
+fn test_e2e_build_resolves_a_dependency_added_by_hand() {
+    let tmp = TempDir::new().unwrap();
+    write_lib_package(&tmp.path().join("lib"), "lib");
+    let app = tmp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    let out = run_cmod(&app, &["init", "--name", "app"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run_cmod(&app, &["add", "lib", "--path", "../lib"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lock = fs::read_to_string(app.join("cmod.lock")).unwrap();
+    assert!(!lock.contains("name = \"extra\""), "{}", lock);
+
+    // By hand: a second path dependency
+    write_lib_package(&tmp.path().join("extra"), "extra");
+    let manifest = fs::read_to_string(app.join("cmod.toml")).unwrap();
+    let manifest = manifest.replace(
+        "[dependencies]\n",
+        "[dependencies]\nextra = { path = \"../extra\" }\n",
+    );
+    fs::write(app.join("cmod.toml"), manifest).unwrap();
+    let out = run_cmod(&app, &["--locked", "resolve"]);
+    assert!(!out.status.success(), "the lock covered a new dependency");
+
+    // Resolution comes before any compile: whether one is found or not
+    let out = run_cmod_with_llvm(&app, &["build"]);
+    assert!(stderr(&out).contains("Resolving"), "{}", stderr(&out));
+    let lock = fs::read_to_string(app.join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"extra\""), "{}", lock);
+    let out = run_cmod(&app, &["--locked", "resolve"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// `add`, `remove`, `update` and `resolve` in a workspace member, and
+/// `update` at its root, use the workspace's `cmod.lock`, which holds every
+/// member's dependencies (#269). `add` in a member wrote a lockfile of its
+/// own, and `update` at the root dropped the members' dependencies.
+#[test]
+fn test_e2e_lockfile_commands_use_the_workspace_lockfile() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+         [workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        write_lib_package(&root.join("crates").join(name), name);
+    }
+    let member = root.join("crates/b");
+    let locked = |name: &str| {
+        fs::read_to_string(root.join("cmod.lock"))
+            .unwrap_or_default()
+            .contains(&format!("name = \"{name}\""))
+    };
+
+    let out = run_cmod(&member, &["add", "alib", "--path", "../a"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(locked("alib"));
+    assert!(!member.join("cmod.lock").exists());
+
+    for (dir, args) in [
+        (root, vec!["update"]),
+        (member.as_path(), vec!["update"]),
+        (member.as_path(), vec!["resolve"]),
+    ] {
+        let out = run_cmod(dir, &args);
+        assert!(out.status.success(), "{:?}: {}", args, stderr(&out));
+        assert!(
+            locked("alib"),
+            "{:?} in {} dropped alib",
+            args,
+            dir.display()
+        );
+    }
+    assert!(!member.join("cmod.lock").exists());
+
+    let out = run_cmod(&member, &["remove", "alib"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!locked("alib"));
+}
+
 /// A workspace whose members depend only on each other by path pins
 /// nothing: `--locked` builds it without a lockfile, as before it locked
 /// the members' dependencies.
