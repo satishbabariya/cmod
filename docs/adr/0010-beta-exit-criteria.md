@@ -35,8 +35,9 @@ What alpha.18 does today, checked on 2026-12-13 with the published binary:
   with `version = 99` and an unknown key builds with `--locked` and exits
   0. Only `cmod verify` looks at `version`, and it only warns.
 - **A misspelled top-level manifest table is ignored.** `[bulid]` is
-  accepted and does nothing. Misspelled keys inside `[build]` or a
-  `[target.*]` table are already errors (alpha.18 made the latter one).
+  accepted and does nothing. A misspelled key inside a `[target.*]` table
+  is an error since alpha.18. Inside `[build]`, `[test]` and the other
+  tables, one is still ignored (#248).
 - **The release gates run only some of the commands.** The scripts run
   `init`, `add`, `build`, `run`, `test`, `deps`, `compile-commands`,
   `emit-cmake`, `verify`, `audit` and `sbom` on the release binary.
