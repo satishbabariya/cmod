@@ -2723,7 +2723,8 @@ pub fn default_manifest(name: &str) -> Manifest {
         }),
         build: Some(Build {
             build_type: Some(BuildType::Binary),
-            optimization: Some(OptimizationLevel::Debug),
+            // No `optimization`: it would override the profile, so a
+            // `--release` build would compile as a debug one (#246).
             lto: Some(false),
             parallel: Some(true),
             incremental: Some(true),
@@ -5608,5 +5609,14 @@ json = "^3""#,
         if let Err(CmodError::InvalidManifest { reason }) = Manifest::from_str(example) {
             assert!(!reason.contains("is not a key of cmod.toml"), "{reason}");
         }
+    }
+
+    /// #246: `cmod init` leaves optimization to the profile, so a
+    /// `--release` build of a new project is optimised.
+    #[test]
+    fn test_default_manifest_does_not_pin_optimization() {
+        let manifest = default_manifest("hello");
+        assert_eq!(manifest.build.as_ref().unwrap().optimization, None);
+        assert!(!manifest.to_toml_string().unwrap().contains("optimization"));
     }
 }
