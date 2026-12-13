@@ -16,8 +16,9 @@ the same gate (CONTRIBUTING.md, Releases):
   opt and four other LLVM tools on Windows (MSVC), Linux (Clang 18, GCC 14)
   and macOS and compares their outputs with CMake's.
 
-Each of these steps is run both on the commit to be tagged and on the
-published binary.
+Each of these steps runs on the commit to be tagged. The smoke script, the
+ecosystem check and both workflows run again on the published binary;
+`import std` is not run on it.
 
 Nothing says what would make a release a beta instead of the next alpha. An
 alpha promises nothing between releases. A beta tells users they can start
@@ -37,9 +38,10 @@ What alpha.18 does today, checked on 2026-12-13 with the published binary:
   accepted and does nothing. Misspelled keys inside `[build]` or a
   `[target.*]` table are already errors (alpha.18 made the latter one).
 - **The release gates run only some of the commands.** The scripts run
-  `init`, `add`, `resolve`, `build`, `run`, `test`, `deps`,
-  `compile-commands`, `emit-cmake`, `verify`, `audit` and `sbom` on the
-  release binary. They do not run the remote cache, distributed builds,
+  `init`, `add`, `build`, `run`, `test`, `deps`, `compile-commands`,
+  `emit-cmake`, `verify`, `audit` and `sbom` on the release binary.
+  `emit-cmake` is skipped when CMake or Ninja is missing. `resolve` runs only
+  in CI, on a debug build. They do not run the remote cache, distributed builds,
   signing, `publish`, `search`, `registry`, `plugin`, `lsp` or `migrate`.
   Those have unit and integration tests, but no release gate.
 - **Release notes are a list of pull requests.** The GitHub release body is
@@ -130,13 +132,13 @@ Where no check exists yet, adding one is part of the criterion.
 |---|---|---|---|
 | B1 | An older cmod refuses a newer format. A `cmod.lock` whose `version` is newer than this cmod knows, or that has a key it does not know, is an error that says a newer cmod wrote it and names this one's version. Commands that write the lockfile fail the same way, instead of replacing it. An unknown top-level table in `cmod.toml` is an error that names the nearest known table. | Unit tests in `cmod-core`, and a `release-smoke.sh` step with each | **Not met**: both accepted by alpha.18 |
 | B2 | Upgrading keeps a project building. A project resolved by the previous release builds `--locked` with the new one, and its lockfile is not rewritten. | No check yet. Add a fixture project with a lockfile written by the previous release, which `release-smoke.sh` builds `--locked`. Each beta replaces the fixture with its own. | **Not met** |
-| B3 | Every promised command (section 2) runs on the release binary. | No check yet. `release-smoke.sh` runs each, and a test fails if the script stops running one. | **Partly met**: 12 of 29 run today |
+| B3 | Every promised command (section 2) runs on the release binary. | No check yet. `release-smoke.sh` runs each, and a test fails if the script stops running one. | **Partly met**: 11 of 29 run today |
 | B4 | Experimental features say so (section 3). | No check yet. An integration test of `--help` and of the warning. | **Not met** |
 | B5 | The toolchains in section 4 run every release. | The Ecosystem and llvm-tblgen workflows, plus a GCC 14 leg in the Ecosystem workflow for the programs that do not import `std`. | **Partly met**: no GCC ecosystem leg |
 | B6 | Real projects build: every cmod-ecosystem port's program, and the llvm-tblgen port's tools and its comparison with CMake's outputs. | `ecosystem-check.sh`, the Ecosystem workflow, the llvm-tblgen `check` workflow | **Met** |
 | B7 | No known bug where cmod's output is wrong without an error. | The open issues below | **Not met**: #231, #232, #233 |
 | B8 | Release notes say what changed for users. The GitHub release body is the CHANGELOG.md section for the tag, with behaviour changes first. `RELEASE.md` is removed, or kept current. | No check yet. The Release workflow takes the section and fails if there is none. | **Not met** |
-| B9 | The guide documents every promised command and manifest key. | No check yet. A test that every subcommand in `cmod --help` has a heading in `docs/guide/cli-reference.md`. | **Met, no check** |
+| B9 | The guide documents every promised command and manifest key. | No check yet. A test that every subcommand in `cmod --help` has a heading in `docs/guide/cli-reference.md`, and that every promised top-level key of `cmod.toml` has one in `docs/guide/configuration.md`. | **Met for commands, no check**; keys not yet compared |
 
 **Open issues:**
 
