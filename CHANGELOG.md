@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.19] - 2026-12-13
+
+cmod now refuses what it would otherwise misread: a `cmod.lock` written by a newer cmod, and any key in `cmod.toml` it does not know, at the top level or inside a table, with the nearest known key when it looks like a typo. Commands that write the lockfile stop at one they cannot read instead of replacing it. `cmod init` no longer pins `optimization = "debug"`, so `--release` builds of new projects are optimised, and a release build warns when an older manifest still pins it. These are the first of the criteria ADR 0010 sets for the first beta.
+
+### Added
+
+- **ADR 0010: what cmod needs before its first beta.** What `v0.1.0-beta.1` promises (manifests and lockfiles a beta accepts stay accepted; breaking changes are warned about for a release first; experimental features carry no promise), the commands and toolchains it covers, and nine criteria, each with the check that shows it. Tracked in #242.
+- **Release notes on the website.** https://cmod-lang.vercel.app has a post for every release (`/blog`, with an RSS feed), the changelog (`/changelog`), and the latest release on the landing page. The posts live in `blog/` in this repository (#245).
+
 ### Changed
 
 - **An older cmod refuses files a newer one wrote** (ADR 0010, B1). A `cmod.lock` whose format `version` is newer than this cmod reads, or that has a key it does not know, fails to load (exit code 2) with an error that says a newer cmod wrote it and names this cmod's version. Before, it was read without a word, and `cmod resolve`, `add`, `update` and `remove` treated a lockfile they could not read as missing and replaced it. Those commands, and `build`, `test` and `compile-commands`, now stop at such a lockfile.
@@ -16,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`cmod build --release` of a project made by `cmod init` is optimised** (#246). `init` wrote `[build] optimization = "debug"`, which wins over the profile, so a release build compiled with `-g -O0` and without `NDEBUG`. `init` no longer writes it, and `--release` warns when a manifest still pins `optimization = "debug"`; remove the line to let the profile decide.
 - The full example in the schema reference quotes its git dependency names (`"github.com/fmtlib/fmt" = ...`), so it is valid TOML.
+- **The user guide matches the binary** (#245). The CLI reference lists every command, flag and default as `--help` prints them; the configuration reference covers every section and says which keys load but have no effect yet (#249); the toolchains page lists what the release gate runs. Several pages described behaviour cmod does not have (for example `[dev-dependencies]` providing test frameworks, #256); they now describe what it does.
 
 ## [0.1.0-alpha.18] - 2026-12-13
 
