@@ -1,0 +1,40 @@
+[package]
+name = "upgraded"
+version = "0.1.0"
+edition = "2023"
+authors = []
+
+[module]
+name = "local.upgraded"
+root = "src/lib.cppm"
+
+[dependencies]
+"github.com/cmod-ecosystem/json" = { branch = "cmod-support" }
+"github.com/cmod-ecosystem/fmt" = { branch = "cmod-support" }
+
+[dev-dependencies]
+
+[build-dependencies]
+
+[features]
+
+[compat]
+cpp = ">=20"
+platforms = []
+
+[toolchain]
+compiler = "clang"
+cxx_standard = "20"
+
+[build]
+type = "binary"
+optimization = "debug"
+lto = false
+parallel = true
+incremental = true
+include_dirs = []
+extra_flags = []
+sources = []
+exclude = []
+
+[target]
