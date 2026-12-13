@@ -104,7 +104,6 @@ cxx_standard = "20"
 
 [build]
 type = "binary"
-optimization = "debug"
 lto = false
 parallel = true
 incremental = true
@@ -168,7 +167,7 @@ cmod build --release
 cmod run --release
 ```
 
-`cmod init` writes `optimization = "debug"` in `[build]`, and `optimization` wins over the profile, so remove that line for `--release` to optimize (`-O2` and `NDEBUG`). See [`[build]`](configuration.md#build).
+`--release` compiles with `-O2` and `NDEBUG`. A `[build] optimization` key would win over the profile: `cmod init` before 0.1.0-alpha.19 wrote `optimization = "debug"`, and `--release` warns when a manifest still has it. See [`[build]`](configuration.md#build).
 
 ## Create a Library
 

@@ -301,8 +301,10 @@ public_flags = ["/utf-8"]          # Flags for it and what uses it (default: non
 | `size` | `-Os -DNDEBUG` | `/O1 /DNDEBUG` |
 | `speed` | `-O3 -DNDEBUG` | `/O2 /DNDEBUG` |
 
-`cmod init` writes `optimization = "debug"`, so a new project's
-`cmod build --release` is not optimized until that line is removed.
+`cmod init` before 0.1.0-alpha.19 wrote `optimization = "debug"`, which
+kept `cmod build --release` from optimizing. A `--release` build warns
+when a manifest pins `optimization = "debug"`; remove the line to let the
+profile decide.
 
 `sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`,
 `system_libs`, `frameworks`, `public_defines` and `public_flags` can also

@@ -41,7 +41,7 @@ optimization = "debug"    # -g -O0 (MSVC: /Od)
 # optimization = "speed"   # -O3 -DNDEBUG (MSVC: /O2 /DNDEBUG)
 ```
 
-Without the key, the profile decides: `debug` for `cmod build`, `release` for `cmod build --release`. With it, every build of the package uses it, `--release` or not. `cmod init` writes `optimization = "debug"`, so remove that line from a new project's `cmod.toml` for `--release` to optimize.
+Without the key, the profile decides: `debug` for `cmod build`, `release` for `cmod build --release`. With it, every build of the package uses it, `--release` or not. `cmod init` before 0.1.0-alpha.19 wrote `optimization = "debug"`: `cmod build --release` warns when a manifest still has it, and removing the line lets `--release` optimize.
 
 ## Parallel Compilation
 
