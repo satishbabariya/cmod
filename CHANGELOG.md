@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.18] - 2026-12-13
+
+A `[target.'cfg(...)']` table can now hold `[[generate]]` entries (ADR 0006, Amendment 1), so a package can run a code generator with different arguments for one compiler, platform or profile. The llvm-tblgen port uses it to pass `--long-string-literals=0` to `llvm-tblgen` exactly when the compiler is MSVC, as LLVM's CMake build does. A `[target.*]` table with a key cmod does not know now fails to load instead of being ignored.
+
 ### Added
 
 - **`[[generate]]` entries for one compiler, platform or profile** (ADR 0006, Amendment 1). A `[target.'cfg(...)']` table can hold `[[generate]]` entries, templates or tool steps. They are added after `[[generate]]`'s when its key matches, evaluated as `[target.*.build]` blocks are, so `compiler`, `profile` and `feature` can choose them. A block only adds entries. Two blocks may write one output if their conditions exclude each other; when both match a build, it fails naming both. Consent, `cmod audit` and `cmod tidy` count every block's steps, and a package with entries only in blocks still gets a generated include directory. This lets the llvm-tblgen port pass `--long-string-literals=0` to `llvm-tblgen` exactly when the compiler is MSVC, as LLVM's CMake build does (#237).
