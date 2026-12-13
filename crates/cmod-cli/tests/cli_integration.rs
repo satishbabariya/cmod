@@ -3783,6 +3783,47 @@ fn test_tool_steps_are_locked_and_exported_by_emit_cmake() {
     assert!(lock.contains("name = \"mkinc\""), "{lock}");
 }
 
+/// ADR 0006, Amendment 1: `cmod emit-cmake` writes the
+/// `[[target.*.generate]]` steps of its context (clang here) and warns that
+/// CMake gets no conditions for them.
+#[test]
+fn test_emit_cmake_writes_the_matching_target_generate_steps() {
+    let tmp = TempDir::new().unwrap();
+    let step = |cond: &str, flag: &str| {
+        format!(
+            "\n[[target.'cfg({cond}compiler = \"msvc\"{close})'.generate]]\ntool = \"mkinc\"\n\
+             args = [\"{flag}\", \"{{input}}\", \"{{output}}\"]\ninputs = [\"ops.def\"]\n\
+             outputs = [\"calc/names.inc\"]\n",
+            close = if cond.is_empty() { "" } else { ")" }
+        )
+    };
+    let calc = calc_with_tool(
+        tmp.path(),
+        Some(&format!(
+            "tool = \"mkinc\"\nargs = [\"{{input}}\", \"{{output}}\"]\ninputs = [\"ops.def\"]\n\
+             outputs = [\"calc/ops.inc\"]\n{}{}",
+            step("not(", "--not-msvc"),
+            step("", "--msvc")
+        )),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .arg("emit-cmake")
+        .current_dir(&calc)
+        .env("CXX", tmp.path().join("no-such-compiler"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("calc: [[target.*.generate]] blocks are written as they apply"),
+        "{stderr}"
+    );
+    let text = fs::read_to_string(calc.join("CMakeLists.txt")).unwrap();
+    assert!(text.contains("\"--not-msvc\""), "{text}");
+    assert!(!text.contains("\"--msvc\""), "{text}");
+    assert!(text.contains("calc/names.inc"), "{text}");
+}
+
 /// ADR 0006: a workspace locks its members' build-dependencies, a path one
 /// relative to the workspace root, and two members may not declare one
 /// name as two packages.

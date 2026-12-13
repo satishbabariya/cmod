@@ -344,7 +344,7 @@ fn dep_is_used(dep_dir: &Path, imports: &BTreeSet<String>, includes: &BTreeSet<S
     // whether or not a build has written it yet.
     if dep_config
         .manifest
-        .generate
+        .all_generate()
         .iter()
         .flat_map(|entry| entry.normalized_outputs())
         .any(|output| includes.contains(&output))

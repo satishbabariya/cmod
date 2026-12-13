@@ -2095,6 +2095,7 @@ mod step_tests {
             inputs: strings(inputs),
             outputs: strings(outputs),
             depfile,
+            block: None,
         }
     }
 

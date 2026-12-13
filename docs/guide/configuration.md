@@ -758,6 +758,41 @@ depfile = true
 - An entry has either `template` or `tool`, never both. Errors name the
   step by its place among the `[[generate]]` entries and its first output.
 
+**Entries for one compiler, platform or profile.** A `[target.*]` table
+can hold `[[generate]]` entries too (ADR 0006, Amendment 1). They are added
+after the `[[generate]]` entries when the key matches, as LLVM passes
+`--long-string-literals=0` to `llvm-tblgen` only for MSVC:
+
+```toml
+[[target.'cfg(not(compiler = "msvc"))'.generate]]
+tool = "llvm-tblgen"
+args = ["-gen-asm-writer", "{input}", "-o", "{output}"]
+inputs = ["lib/Target/AArch64/AArch64.td"]
+outputs = ["AArch64GenAsmWriter.inc"]
+
+[[target.'cfg(compiler = "msvc")'.generate]]
+tool = "llvm-tblgen"
+args = ["-gen-asm-writer", "--long-string-literals=0", "{input}", "-o", "{output}"]
+inputs = ["lib/Target/AArch64/AArch64.td"]
+outputs = ["AArch64GenAsmWriter.inc"]
+```
+
+- A block only adds entries; it cannot remove or change one of
+  `[[generate]]`'s. To vary an output, write it in two blocks whose
+  conditions exclude each other, as above. Two blocks that both match a
+  build and write one output fail that build.
+- The key is evaluated as for `[target.*.build]` blocks: the build's
+  target, profile and compiler, and the package's features.
+- Your package gets a generated include directory if any block has
+  entries, whether or not it matches. Consent for a fetched package
+  (below) and `cmod audit` count the steps of every block.
+- `cmod build --verbose` lists the blocks that matched. A block's step is
+  named `[target.'<key>'.generate] step <n> (...)`.
+- cmod v0.1.0-alpha.17 and older ignore these blocks without a word, so a
+  package that uses them needs a later cmod. A `[target.*]` table with any
+  key but `dependencies`, `build`, `configure` and `generate` is now an
+  error.
+
 **How a step runs.** Before a package's headers are generated, the tools
 its steps run are built for the host; then its templates are rendered,
 then its steps run, then its sources are scanned:

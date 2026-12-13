@@ -4,7 +4,9 @@
 # ops.def, and check what the build left: calc prints the table, cmod.lock
 # lists mkinc as calc's build edge, the tool is under
 # mkinc/build/host/<triple>-<compiler>/, and nothing of mkinc was built for
-# the target. A second build runs nothing.
+# the target. A second build runs nothing. Then ADR 0006 Amendment 1: a
+# [[target.'cfg(compiler = ...)'.generate]] block for this compiler runs and
+# the other does not, and removing the block removes its output.
 #
 # Usage: scripts/generator-smoke.sh <path-to-cmod> <clang|gcc|msvc>
 set -euo pipefail
@@ -51,3 +53,43 @@ if grep -E '^ *(Compiled|Linked|Ran) ' build2.log; then
   fail "a second build with no changes compiled, linked or ran something"
 fi
 echo "ok: second build ran nothing"
+
+# ADR 0006, Amendment 1: [[target.'cfg(...)'.generate]] blocks. The block
+# for this compiler runs; the other one, whose input does not exist, would
+# fail the build if it ran.
+cp cmod.toml cmod.toml.base
+cat >> cmod.toml <<TOML
+
+[[target.'cfg(compiler = "$COMPILER")'.generate]]
+tool = "mkinc"
+args = ["{input}", "{output}"]
+inputs = ["ops.def"]
+outputs = ["calc/this.inc"]
+
+[[target.'cfg(not(compiler = "$COMPILER"))'.generate]]
+tool = "mkinc"
+args = ["{input}", "{output}"]
+inputs = ["missing.def"]
+outputs = ["calc/other.inc"]
+TOML
+"$CMOD" build --verbose 2>&1 | tee build3.log
+grep -qF "Matched [target.'cfg(compiler = \"$COMPILER\")'.generate] for calc" build3.log ||
+  fail "the block for $COMPILER did not match"
+grep -qF "Ran mkinc [target.'cfg(compiler = \"$COMPILER\")'.generate] step 1" build3.log ||
+  fail "the block's step did not run"
+gen=build/debug/gen/include/calc
+[ -f "$gen/this.inc" ] || fail "$gen/this.inc was not written"
+[ ! -e "$gen/other.inc" ] || fail "the other compiler's step wrote $gen/other.inc"
+echo "ok: the $COMPILER block ran, the other did not"
+
+"$CMOD" build --verbose 2>&1 | tee build4.log
+if grep -E '^ *(Compiled|Linked|Ran) ' build4.log; then
+  fail "a second build with a target block compiled, linked or ran something"
+fi
+echo "ok: second build with a target block ran nothing"
+
+mv cmod.toml.base cmod.toml
+"$CMOD" build --verbose 2>&1 | tee build5.log
+[ ! -e "$gen/this.inc" ] || fail "$gen/this.inc is still there without its block"
+[ -f "$gen/ops.inc" ] || fail "$gen/ops.inc was removed"
+echo "ok: removing the block removed its output"

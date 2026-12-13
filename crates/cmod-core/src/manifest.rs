@@ -120,7 +120,22 @@ pub struct TargetSpec {
     /// [`Manifest::effective_configure`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configure: Option<ConfigureTable>,
+
+    /// `[[target.'cfg(...)'.generate]]`: entries added after `[[generate]]`'s
+    /// when the key matches (ADR 0006, Amendment 1; see
+    /// [`Manifest::effective_generate`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generate: Vec<GenerateStep>,
+
+    /// Keys a target table may not have. Loading fails when this is not
+    /// empty (see [`Manifest::check_target_keys`]): an older cmod ignored
+    /// them, so a misspelt block did nothing.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
+
+/// The keys a `[target.*]` table may have.
+pub const TARGET_KEYS: &[&str] = &["dependencies", "build", "configure", "generate"];
 
 /// A `[configure]` or `[target.*.configure]` table: variable name to value.
 ///
@@ -284,6 +299,7 @@ impl<'de> Deserialize<'de> for GenerateStep {
                     inputs: raw.inputs.unwrap_or_default(),
                     outputs,
                     depfile: raw.depfile.unwrap_or(false),
+                    block: None,
                 }))
             }
             // An entry with one form's other keys misses that form's key,
@@ -330,16 +346,38 @@ pub struct ToolStep {
     /// Whether the tool writes a Make-format depfile at `{depfile}`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub depfile: bool,
+    /// Where a step of a `[[target.*.generate]]` block was declared, for
+    /// its label: set on the steps [`Manifest::effective_generate`] and
+    /// [`Manifest::all_generate`] return, `None` for `[[generate]]`'s own.
+    #[serde(skip)]
+    pub block: Option<BlockPlace>,
+}
+
+/// A step's place in a `[[target.'<key>'.generate]]` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockPlace {
+    /// The block's `[target]` key.
+    pub key: String,
+    /// The step's place among the block's entries, from 0.
+    pub position: usize,
 }
 
 impl ToolStep {
     /// How messages name the step: its place among the package's
-    /// `[[generate]]` entries (`index`, from 0, shown from 1) and its first
-    /// output.
+    /// `[[generate]]` entries (`index`, from 0, shown from 1), or among its
+    /// block's (see [`ToolStep::block`]), and its first output.
     pub fn label(&self, index: usize) -> String {
+        let place = match &self.block {
+            Some(block) => format!(
+                "[target.'{}'.generate] step {}",
+                block.key,
+                block.position + 1
+            ),
+            None => format!("[[generate]] step {}", index + 1),
+        };
         match self.outputs.first() {
-            Some(output) => format!("[[generate]] step {} (`{}`)", index + 1, output),
-            None => format!("[[generate]] step {} (no outputs)", index + 1),
+            Some(output) => format!("{} (`{}`)", place, output),
+            None => format!("{} (no outputs)", place),
         }
     }
 }
@@ -495,8 +533,28 @@ pub fn expand_placeholders(
     Ok(out)
 }
 
+/// The entries of the `[[target.'<key>'.generate]]` block `entries`, each
+/// tool step marked with its place in the block ([`ToolStep::block`]).
+fn block_entries(key: &str, entries: &[GenerateStep]) -> Vec<GenerateStep> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(position, entry)| match entry {
+            GenerateStep::Tool(step) => GenerateStep::Tool(ToolStep {
+                block: Some(BlockPlace {
+                    key: key.to_string(),
+                    position,
+                }),
+                ..step.clone()
+            }),
+            GenerateStep::Template(_) => entry.clone(),
+        })
+        .collect()
+}
+
 /// Who writes a `[[generate]]` output: a template, or a tool step by its
 /// [`ToolStep::label`].
+#[derive(Clone)]
 enum Writer {
     Template(String),
     Step(String),
@@ -1374,6 +1432,114 @@ impl Manifest {
             })
     }
 
+    /// Whether `[[generate]]` or any `[[target.*.generate]]` block has an
+    /// entry, matching or not (ADR 0006, Amendment 1, section 3): such a
+    /// package has a generated include directory in every build, so its
+    /// consumers' include paths do not depend on the context.
+    pub fn has_generate(&self) -> bool {
+        !self.generate.is_empty() || self.target.values().any(|t| !t.generate.is_empty())
+    }
+
+    /// Whether any `[[target.*.generate]]` block has an entry.
+    pub fn has_target_generate_blocks(&self) -> bool {
+        self.target.values().any(|t| !t.generate.is_empty())
+    }
+
+    /// `[[generate]]`'s entries, then those of every `[[target.*.generate]]`
+    /// block, matching or not, blocks in key order, each tool step marked
+    /// with its block ([`ToolStep::block`]): for consent, `cmod audit` and
+    /// `cmod tidy`, which must see what any build may run or write.
+    pub fn all_generate(&self) -> Vec<GenerateStep> {
+        let mut entries = self.generate.clone();
+        for (key, spec) in &self.target {
+            entries.extend(block_entries(key, &spec.generate));
+        }
+        entries
+    }
+
+    /// The tool steps of [`Manifest::all_generate`], each with its index
+    /// in that list.
+    pub fn all_tool_steps(&self) -> Vec<(usize, ToolStep)> {
+        self.all_generate()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, step)| match step {
+                GenerateStep::Tool(step) => Some((index, step)),
+                GenerateStep::Template(_) => None,
+            })
+            .collect()
+    }
+
+    /// The keys of the `[[target.*.generate]]` blocks that have entries and
+    /// match `ctx`, in key order.
+    pub fn matched_generate_blocks(&self, ctx: &CfgContext) -> Result<Vec<&str>, CmodError> {
+        let mut matched = Vec::new();
+        for (key, spec) in &self.target {
+            if !spec.generate.is_empty() && target_key_matches(key, ctx)? {
+                matched.push(key.as_str());
+            }
+        }
+        Ok(matched)
+    }
+
+    /// The `[[generate]]` entries of a build in `ctx` (ADR 0006, Amendment
+    /// 1): `[[generate]]`'s, then those of every matching
+    /// `[[target.*.generate]]` block, blocks in key order, each tool step
+    /// marked with its block ([`ToolStep::block`]).
+    ///
+    /// Loading has checked that no block writes an output `[[generate]]`
+    /// writes. Two matching blocks that write one output are an error
+    /// naming both, so the result never depends on which comes first. It
+    /// also fails when a key cannot be evaluated in `ctx`.
+    pub fn effective_generate(&self, ctx: &CfgContext) -> Result<Vec<GenerateStep>, CmodError> {
+        let mut entries = self.generate.clone();
+        let mut written_by: BTreeMap<String, &str> = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        for key in self.matched_generate_blocks(ctx)? {
+            let block = &self.target[key].generate;
+            for entry in block {
+                for output in entry.normalized_outputs() {
+                    let folded = output.to_lowercase();
+                    match written_by.get(folded.as_str()) {
+                        Some(first) if *first != key => conflicts.push(format!(
+                            "[[generate]] output `{}` is written by [target.'{}'.generate] and \
+                             by [target.'{}'.generate], and both blocks match this build; \
+                             make their conditions exclusive",
+                            output, first, key
+                        )),
+                        Some(_) => {}
+                        None => {
+                            written_by.insert(folded, key);
+                        }
+                    }
+                }
+            }
+            entries.extend(block_entries(key, block));
+        }
+        if conflicts.is_empty() {
+            Ok(entries)
+        } else {
+            Err(CmodError::Other(format!(
+                "{}: {}",
+                self.package.name,
+                conflicts.join("; ")
+            )))
+        }
+    }
+
+    /// This manifest with `generate` set to [`Manifest::effective_generate`]
+    /// in `ctx` and no `[[target.*.generate]]` blocks: what a build in
+    /// `ctx` renders and runs, for the code that reads `generate`,
+    /// [`Manifest::templates`] and [`Manifest::tool_steps`].
+    pub fn with_effective_generate(&self, ctx: &CfgContext) -> Result<Manifest, CmodError> {
+        let mut manifest = self.clone();
+        manifest.generate = self.effective_generate(ctx)?;
+        for spec in manifest.target.values_mut() {
+            spec.generate.clear();
+        }
+        Ok(manifest)
+    }
+
     /// Problems with `[build-dependencies]` (ADR 0006 section 1), one
     /// message each:
     ///
@@ -1450,27 +1616,52 @@ impl Manifest {
             }
         }
         // Who writes each output: one namespace for templates and steps.
+        // Each block is checked against `[[generate]]`, which is in every
+        // build, and itself; two blocks may write one output when their
+        // conditions exclude each other, which `effective_generate` checks.
         let mut outputs: BTreeMap<String, Writer> = BTreeMap::new();
-        for (index, step) in self.generate.iter().enumerate() {
+        errors.extend(self.check_entries(&self.generate, "[[generate]]", &mut outputs));
+        for (key, spec) in &self.target {
+            let mut block_outputs = outputs.clone();
+            errors.extend(self.check_entries(
+                &block_entries(key, &spec.generate),
+                &format!("[target.'{}'.generate]", key),
+                &mut block_outputs,
+            ));
+        }
+        errors
+    }
+
+    /// The problems with `entries`, `[[generate]]`'s or a block's (`at`
+    /// names which, for templates; a step's label names its block), their
+    /// outputs added to `outputs`.
+    fn check_entries(
+        &self,
+        entries: &[GenerateStep],
+        at: &str,
+        outputs: &mut BTreeMap<String, Writer>,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (index, step) in entries.iter().enumerate() {
             let entry = match step {
                 GenerateStep::Template(entry) => entry,
                 GenerateStep::Tool(step) => {
-                    errors.extend(self.check_tool_step(index, step, &mut outputs));
+                    errors.extend(self.check_tool_step(index, step, outputs));
                     continue;
                 }
             };
             if let Some(problem) = relative_path_problem(&entry.template) {
                 errors.push(format!(
-                    "[[generate]] template `{}` {}: a template is a path relative to the \
+                    "{} template `{}` {}: a template is a path relative to the \
                      package root, inside it",
-                    entry.template, problem
+                    at, entry.template, problem
                 ));
             }
             if let Some(problem) = relative_path_problem(&entry.output) {
                 errors.push(format!(
-                    "[[generate]] output `{}` {}: an output is a path relative to the \
+                    "{} output `{}` {}: an output is a path relative to the \
                      generated include directory (build/<profile>/gen/include), inside it",
-                    entry.output, problem
+                    at, entry.output, problem
                 ));
                 continue;
             }
@@ -1480,10 +1671,10 @@ impl Manifest {
             let key = entry.normalized_output().to_lowercase();
             match outputs.get(key.as_str()) {
                 Some(Writer::Template(first)) => errors.push(format!(
-                    "[[generate]] output `{}` is written by two entries (templates `{}` and \
+                    "{} output `{}` is written by two entries (templates `{}` and \
                      `{}`; outputs that differ only in case are one file on macOS and \
                      Windows); each output must come from one template",
-                    entry.output, first, entry.template
+                    at, entry.output, first, entry.template
                 )),
                 Some(first) => errors.push(written_twice(
                     &entry.output,
@@ -1795,6 +1986,18 @@ impl Manifest {
         errors.extend(self.conflicting_declarations());
         for (key, spec) in &self.target {
             let at = format!("[target.'{}']", key);
+            for name in spec.unknown.keys() {
+                errors.push(format!(
+                    "{}: `{}` is not a key of a target table; it may have {}",
+                    at,
+                    name,
+                    TARGET_KEYS
+                        .iter()
+                        .map(|k| format!("`{}`", k))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             if let Some(build) = &spec.build {
                 for name in build.unknown.keys() {
                     errors.push(format!(
@@ -5121,6 +5324,182 @@ mkinc = { git = "https://example.com/mkinc" }"#,
         assert!(
             err.contains(
                 "[target.'cfg(windows)'.build]: `public_defines` entry \"X=a b\" has a value"
+            ),
+            "{err}"
+        );
+    }
+
+    // --- [[target.*.generate]] (ADR 0006, Amendment 1) ---
+
+    /// `CALC_STEP` in `[[generate]]`, and the two exclusive blocks of the
+    /// amendment's example, each writing `calc/names.inc`.
+    fn with_blocks() -> String {
+        with_step(
+            CALC_STEP,
+            r#"[[target.'cfg(not(compiler = "msvc"))'.generate]]
+tool = "mkinc"
+args = ["{input}", "{output}"]
+inputs = ["names.def"]
+outputs = ["calc/names.inc"]
+
+[[target.'cfg(compiler = "msvc")'.generate]]
+template = "names.h.in"
+output = "calc/x.h"
+
+[[target.'cfg(compiler = "msvc")'.generate]]
+tool = "mkinc"
+args = ["--long", "{input}", "{output}"]
+inputs = ["names.def"]
+outputs = ["calc/names.inc"]"#,
+        )
+    }
+
+    fn compiler_ctx(compiler: Compiler) -> CfgContext {
+        CfgContext::new(
+            LINUX,
+            crate::types::Profile::Debug,
+            compiler,
+            std::iter::empty::<String>(),
+        )
+    }
+
+    #[test]
+    fn test_target_generate_blocks_add_to_the_matching_build() {
+        let manifest = Manifest::from_str(&with_blocks()).unwrap();
+        assert!(manifest.has_generate());
+        assert!(manifest.has_target_generate_blocks());
+        assert_eq!(manifest.tool_steps().count(), 1);
+
+        let clang = manifest
+            .with_effective_generate(&compiler_ctx(Compiler::Clang))
+            .unwrap();
+        let steps: Vec<_> = clang.tool_steps().collect();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1].1.args, vec!["{input}", "{output}"]);
+        assert_eq!(
+            steps[1].1.label(steps[1].0),
+            "[target.'cfg(not(compiler = \"msvc\"))'.generate] step 1 (`calc/names.inc`)"
+        );
+        assert!(clang.templates().is_empty());
+        assert!(!clang.has_target_generate_blocks());
+
+        let msvc = manifest
+            .with_effective_generate(&compiler_ctx(Compiler::Msvc))
+            .unwrap();
+        let steps: Vec<_> = msvc.tool_steps().collect();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1].0, 2, "the index is the place in the build's list");
+        assert_eq!(steps[1].1.args[0], "--long");
+        assert_eq!(
+            steps[1].1.label(steps[1].0),
+            "[target.'cfg(compiler = \"msvc\")'.generate] step 2 (`calc/names.inc`)"
+        );
+        assert_eq!(msvc.templates()[0].output, "calc/x.h");
+
+        // Consent, audit and tidy see every block.
+        assert_eq!(manifest.all_tool_steps().len(), 3);
+        assert_eq!(manifest.all_generate().len(), 4);
+
+        let text = manifest.to_toml_string().unwrap();
+        let again = Manifest::from_str(&text).unwrap();
+        assert_eq!(again.all_generate(), manifest.all_generate());
+    }
+
+    #[test]
+    fn test_only_target_generate_blocks_still_generate() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[[target.'cfg(unix)'.generate]]
+template = "a.h.in"
+output = "a.h""#,
+        ))
+        .unwrap();
+        assert!(manifest.generate.is_empty());
+        assert!(manifest.has_generate());
+        let windows = CfgContext::platform("x86_64-pc-windows-msvc");
+        assert!(manifest.effective_generate(&windows).unwrap().is_empty());
+        assert_eq!(
+            manifest
+                .effective_generate(&CfgContext::platform(LINUX))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_target_generate_block_is_checked_like_generate() {
+        let err = load_err(&with_step(
+            CALC_STEP,
+            r#"[[target.'cfg(unix)'.generate]]
+tool = "yacc"
+args = ["{inptu}"]
+outputs = ["calc/OPS.inc"]
+
+[[target.'cfg(windows)'.generate]]
+template = "../x.h.in"
+output = "x.h""#,
+        ));
+        let unix = "[target.'cfg(unix)'.generate] step 1 (`calc/OPS.inc`)";
+        for expected in [
+            format!("{unix}: tool `yacc` is not a key of [build-dependencies]"),
+            format!("{unix}: argument `{{inptu}}` uses the unknown placeholder"),
+            format!(
+                "[[generate]] output `calc/OPS.inc` is written by two entries \
+                 ([[generate]] step 1 (`calc/ops.inc`) and {unix}"
+            ),
+            "[target.'cfg(windows)'.generate] template `../x.h.in`".to_string(),
+        ] {
+            assert!(err.contains(&expected), "missing {expected:?} in {err}");
+        }
+    }
+
+    #[test]
+    fn test_two_matching_generate_blocks_writing_one_output_fail() {
+        let manifest = Manifest::from_str(&manifest_with(
+            r#"[[target.'cfg(unix)'.generate]]
+template = "a.h.in"
+output = "cfg/a.h"
+
+[[target.'cfg(target_os = "linux")'.generate]]
+template = "b.h.in"
+output = "cfg/A.h""#,
+        ))
+        .unwrap();
+        let err = manifest
+            .effective_generate(&CfgContext::platform(LINUX))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "[[generate]] output `cfg/a.h` is written by [target.'cfg(target_os = \
+                 \"linux\")'.generate] and by [target.'cfg(unix)'.generate], and both \
+                 blocks match this build"
+            ),
+            "{err}"
+        );
+        // On macOS only one matches.
+        assert_eq!(
+            manifest
+                .effective_generate(&CfgContext::platform(MAC))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_unknown_target_table_keys_are_an_error() {
+        let err = load_err(&manifest_with(
+            r#"[target.'cfg(unix)'.dependecies]
+fmt = "^10"
+
+[target.'cfg(unix)'.dependencies]
+json = "^3""#,
+        ));
+        assert!(
+            err.contains(
+                "[target.'cfg(unix)']: `dependecies` is not a key of a target table; it may \
+                 have `dependencies`, `build`, `configure`, `generate`"
             ),
             "{err}"
         );

@@ -1,6 +1,7 @@
 # ADR 0006: Running code generators during the build
 
-- Status: Accepted (implemented in v0.1.0-alpha.10; see Implementation notes)
+- Status: Accepted (implemented in v0.1.0-alpha.10; see Implementation notes).
+  Amended by Amendment 1 (conditional entries, #237).
 - Date: 2026-12-08 (proposed and accepted)
 - Issue: #22 (Tier 3)
 
@@ -971,3 +972,159 @@ local steps in #189; consent in #190; cross builds, the CMake export and
    `cmod audit` mark build edges; a workspace member's tools count as
    build-only.
 
+## Amendment 1: conditional `[[generate]]` entries
+
+- Date: 2026-12-13
+- Issue: #237
+
+### Context
+
+A step's arguments are the same in every build. Implementation note 5
+says so: "steps are not conditional". LLVM's CMake build passes
+`--long-string-literals=0` to `llvm-tblgen` when the compiler is MSVC
+(`cmake/modules/TableGen.cmake`), because MSVC limits a string literal to
+65,535 bytes. With that flag the string tables are written as arrays of
+characters. Four AArch64 outputs change: AsmWriter, AsmWriter1, InstrInfo
+and RegisterInfo.
+
+A manifest cannot say this today:
+
+- No `[target.*]` block holds `[[generate]]` entries, and no placeholder
+  expands differently by compiler.
+- `compiler` cannot select dependencies (ADR 0003, section 1), so a package
+  cannot pick a generator package by compiler either.
+
+The cmod-ecosystem/llvm-tblgen port works around it with two sourceless
+packages:
+
+- `StringTables` writes the four outputs without the flag.
+- `StringTablesMSVC` writes them with the flag.
+
+The AArch64 libraries choose between them with
+`cfg(all(windows, target_env = "msvc"))`, using the target as a stand-in
+for the compiler. That matches CMake when Windows means `cl`. It does not
+match a Clang (GNU driver) build for `*-windows-msvc`, where CMake's `MSVC`
+is false.
+
+A `[[target.'cfg(...)'.generate]]` table is silently ignored by every cmod
+up to v0.1.0-alpha.17. `TargetSpec` keeps no unknown keys: `cmod check`
+passes, and nothing is generated.
+
+### Decision
+
+#### 1. `[target.'cfg(...)']` grows `generate`
+
+```toml
+[[generate]]
+tool = "llvm-tblgen"
+args = ["-gen-asm-matcher", "{input}", "-o", "{output}"]
+inputs = ["lib/Target/AArch64/AArch64.td"]
+outputs = ["AArch64GenAsmMatcher.inc"]
+
+[[target.'cfg(not(compiler = "msvc"))'.generate]]
+tool = "llvm-tblgen"
+args = ["-gen-asm-writer", "{input}", "-o", "{output}"]
+inputs = ["lib/Target/AArch64/AArch64.td"]
+outputs = ["AArch64GenAsmWriter.inc"]
+
+[[target.'cfg(compiler = "msvc")'.generate]]
+tool = "llvm-tblgen"
+args = ["-gen-asm-writer", "--long-string-literals=0", "{input}", "-o", "{output}"]
+inputs = ["lib/Target/AArch64/AArch64.td"]
+outputs = ["AArch64GenAsmWriter.inc"]
+```
+
+- A block's entries have the same two forms and keys as `[[generate]]`
+  entries: `template` (ADR 0003) or `tool`. Every load-time rule applies to
+  them: paths, placeholders, the tool being a `[build-dependencies]` key,
+  `depfile`, and `{dep:<name>}` naming a dependency that no `[target.*]`
+  block alone declares.
+- **Blocks only add.** A build's entries are `[[generate]]`'s, then the
+  entries of each matching block, with blocks in the order of their key
+  strings, as `[target.*.build]` blocks are applied (ADR 0003, section 2).
+  A block cannot remove or replace a base entry. To vary an output, write it
+  in two blocks with exclusive conditions, as above.
+- **The context** is the one the package's `[target.*.build]` blocks are
+  evaluated in (ADR 0003, section 2): the root build's triple, profile and
+  compiler, and the package's own features. A package built for the host
+  as a tool, or in a tool's closure, is evaluated in the host build's
+  context. So any predicate can select an entry, `compiler` and `profile`
+  included. Outputs go to the profile's own generated include directory.
+
+#### 2. Outputs stay unique
+
+- **At load:** no two entries of `[[generate]]` write one output (ignoring
+  case, as today), and no block writes an output that `[[generate]]` or the
+  same block already writes. Base entries are in every build, so these
+  collisions are always errors.
+- **At build:** two matching blocks that write one output are an error
+  naming the output and both blocks, as two matching `[target.*.configure]`
+  blocks that set one variable are. Two blocks may write the same output
+  when their conditions exclude each other. cmod cannot decide that from
+  the predicates, so it is checked on the build's own list.
+
+#### 3. What reads the entries of every block, and what reads only the matching ones
+
+**Every block's entries, whether its condition matches or not:**
+
+- **Generated include directory.** A package has one when `[[generate]]`
+  or any block has an entry. Its consumers' include paths then do not
+  depend on the context. A package with no sources whose entries are all in
+  blocks is a header-only library, as it would be with base entries.
+- **Consent and audit** (section 9). A fetched package with a tool step in
+  any block needs consent, and `cmod audit` lists every block's steps. A
+  package must not be able to avoid consent by moving a step under a
+  condition the reviewer's machine does not match.
+- **`cmod tidy`.** A header that any block generates counts as provided by
+  its package.
+- **The host build check of a cross build** (section 5 and Open question
+  10). It is made when the build has a tool step in any block. A cross
+  build may therefore need `HOST_CXX` for a step that would not run. The
+  check is made once for the whole build, before any package's context is
+  known.
+
+**Only the entries of the matching blocks:**
+
+- **What runs.** Templates are rendered and steps run as in sections 4 and
+  7. Only the tools of the matching steps are built for the host.
+- **Outputs that are no longer generated are removed.** An output that a
+  matching block wrote in an earlier build, and that no entry writes now,
+  is removed as a deleted entry's output is.
+- **`cmod plan`** lists the matching steps.
+- **`cmod emit-cmake`** writes the entries of its context: the host's debug
+  build, as it writes `[target.*.build]` blocks. It warns when a block has
+  entries, because CMake gets no conditions for them.
+- **Labels and staging.** Messages name a block's step
+  `[target.'<key>'.generate] step <n> (`<first output>`)`, with `<n>`
+  counted from 1 within the block. Staging directories are numbered by
+  place in the build's list. Records stay keyed by outputs (Implementation
+  note 8). If another block's step writes the output, the step's arguments
+  or tool differ, and it runs again.
+
+#### 4. Unknown keys in a `[target.*]` table are an error
+
+A `[target.'<key>']` table may hold:
+
+- `dependencies`;
+- `build` (ADR 0003);
+- `configure` (ADR 0003);
+- `generate`.
+
+Any other key is a load error naming the table and the key. A misspelt
+`[target.'cfg(unix)'.dependecies]` was silently ignored before this, like
+`generate` is by older cmods.
+
+### Consequences
+
+- **The llvm-tblgen port** drops `StringTables` and `StringTablesMSVC`. The
+  four steps go back into `CommonTableGen` as two blocks,
+  `cfg(not(compiler = "msvc"))` and `cfg(compiler = "msvc")`, and the
+  AArch64 libraries lose their `target_env` dependency blocks. The flag
+  then follows the compiler, as in CMake.
+- **The port needs the cmod that implements this.** An older cmod ignores
+  the blocks and does not write the four tables, so the first compile that
+  includes one fails. The port's README states the minimum version, and
+  the port moves only after that cmod is released.
+- **Manifests that were silently wrong now fail to load.** A table with a
+  misspelt key under `[target.*]`, or one cmod never read, is now an error
+  that names it.

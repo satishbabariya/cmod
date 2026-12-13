@@ -348,11 +348,22 @@ pub(crate) fn generate_package_headers(
     shell: &Shell,
     gen: &Generation<'_>,
 ) -> Result<(), CmodError> {
-    if manifest.generate.is_empty() {
+    if !manifest.has_generate() {
         return Ok(());
     }
     let dry_run = gen.opts.dry_run;
     let name = &manifest.package.name;
+
+    // The entries of this build: `[[generate]]`'s and the matching
+    // `[[target.*.generate]]` blocks' (ADR 0006, Amendment 1).
+    for key in manifest.matched_generate_blocks(cfg)? {
+        shell.verbose(
+            "Matched",
+            format!("[target.'{}'.generate] for {}", key, name),
+        );
+    }
+    let resolved = manifest.with_effective_generate(cfg)?;
+    let manifest = &resolved;
 
     // The tools first, built for the host.
     let mut steps: Vec<(usize, ToolStep)> =
@@ -1322,8 +1333,10 @@ fn build_vendored_dependencies(
         // consumers also get its generated include directory, first; its
         // own compile has that from `setup_compiler`.
         let inc_dirs = super::common::detect_include_dirs(&dep_dir, &dep_pkg.build);
-        let own_gen =
-            (!dep_config.manifest.generate.is_empty()).then(|| dep_config.generated_include_dir());
+        let own_gen = dep_config
+            .manifest
+            .has_generate()
+            .then(|| dep_config.generated_include_dir());
         artifacts.include_dirs.extend(own_gen.iter().cloned());
         artifacts.include_dirs.extend(inc_dirs.clone());
         // What it needs linked into its consumers' links (ADR 0007), even
@@ -2526,7 +2539,7 @@ fn dependency_package(
 /// (`[[generate]]`). Any other package without sources is a mistake.
 fn is_header_only_library(config: &Config, build: &Build) -> bool {
     build.build_type.unwrap_or_default() != cmod_core::types::BuildType::Binary
-        && (!build.include_dirs.is_empty() || !config.manifest.generate.is_empty())
+        && (!build.include_dirs.is_empty() || config.manifest.has_generate())
 }
 
 /// How Clang and GCC compile position-independent code.
@@ -2624,7 +2637,7 @@ pub(crate) fn setup_compiler(
 
     // Generated headers first, so a stale checked-in copy under an include
     // directory cannot shadow them (ADR 0003)
-    if !config.manifest.generate.is_empty() {
+    if config.manifest.has_generate() {
         let gen = config.generated_include_dir();
         backend_cfg.extra_flags.push(format!("-I{}", gen.display()));
     }
@@ -3021,11 +3034,10 @@ fn plan_tool_steps(
     root: &super::common::PackageCfg,
 ) -> Result<Vec<serde_json::Value>, CmodError> {
     let gen_dir = config.generated_include_dir();
+    let manifest = config.manifest.with_effective_generate(&root.cfg)?;
     let mut steps = Vec::new();
-    for (index, step) in config.manifest.tool_steps() {
-        let tool = root
-            .host
-            .tool_path(&config.manifest, &config.root, &step.tool)?;
+    for (index, step) in manifest.tool_steps() {
+        let tool = root.host.tool_path(&manifest, &config.root, &step.tool)?;
         steps.push(serde_json::json!({
             "package": config.manifest.package.name,
             "step": step.label(index),

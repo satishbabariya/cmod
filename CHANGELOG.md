@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`[[generate]]` entries for one compiler, platform or profile** (ADR 0006, Amendment 1). A `[target.'cfg(...)']` table can hold `[[generate]]` entries, templates or tool steps. They are added after `[[generate]]`'s when its key matches, evaluated as `[target.*.build]` blocks are, so `compiler`, `profile` and `feature` can choose them. A block only adds entries. Two blocks may write one output if their conditions exclude each other; when both match a build, it fails naming both. Consent, `cmod audit` and `cmod tidy` count every block's steps, and a package with entries only in blocks still gets a generated include directory. This lets the llvm-tblgen port pass `--long-string-literals=0` to `llvm-tblgen` exactly when the compiler is MSVC, as LLVM's CMake build does (#237).
+
+### Changed
+
+- **A `[target.*]` table with a key other than `dependencies`, `build`, `configure` and `generate` fails to load,** naming the table and the key. Before, such a key was ignored: a misspelt `[target.'cfg(unix)'.dependecies]` did nothing, and so does a `[[target.*.generate]]` block in v0.1.0-alpha.17 and older.
+
 ## [0.1.0-alpha.17] - 2026-12-13
 
 A fix for builds that compile the standard library module: its BMIs now reach only the packages with the build's language standard. The release gate's llvm-tblgen check now also builds LLVM's llvm-as, verify-uselistorder and opt with this cmod (56 library packages, with the AArch64 backend), compares what they write with CMake's build on Windows, Linux and macOS, and runs about 2,500 of upstream's tests with them.
