@@ -51,11 +51,11 @@ fn fmt_project(config: &Config, check: bool, shell: &Shell) -> Result<FmtReport,
         });
     }
 
-    if !is_clang_format_available() {
+    let Some(clang_format) = clang_format(config) else {
         return Err(CmodError::CompilerNotFound {
             compiler: "clang-format (install LLVM toolchain)".to_string(),
         });
-    }
+    };
 
     shell.status(
         if check { "Checking" } else { "Formatting" },
@@ -68,7 +68,7 @@ fn fmt_project(config: &Config, check: bool, shell: &Shell) -> Result<FmtReport,
         let shown = relative_to(source, &config.root);
 
         if check {
-            let output = std::process::Command::new("clang-format")
+            let output = std::process::Command::new(&clang_format)
                 .arg("--dry-run")
                 .arg("--Werror")
                 .arg(source)
@@ -80,7 +80,7 @@ fn fmt_project(config: &Config, check: bool, shell: &Shell) -> Result<FmtReport,
                 shell.verbose("Unformatted", &shown);
             }
         } else {
-            let status = std::process::Command::new("clang-format")
+            let status = std::process::Command::new(&clang_format)
                 .arg("-i")
                 .arg(source)
                 .status()
@@ -175,9 +175,26 @@ pub(super) fn relative_to(path: &Path, root: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// Check if `clang-format` is available on PATH.
-fn is_clang_format_available() -> bool {
-    std::process::Command::new("clang-format")
+/// The clang-format to run: the one on PATH, or else the one beside the
+/// compiler the build uses, as Homebrew's LLVM, which is not on PATH,
+/// installs it. `None` when neither runs.
+fn clang_format(config: &Config) -> Option<PathBuf> {
+    let on_path = PathBuf::from("clang-format");
+    if runs(&on_path) {
+        return Some(on_path);
+    }
+    let backend = super::toolchain::resolved_backend(Some(config));
+    let beside = backend
+        .compiler_path()
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())?
+        .join(format!("clang-format{}", std::env::consts::EXE_SUFFIX));
+    runs(&beside).then_some(beside)
+}
+
+/// Whether `tool --version` runs and succeeds.
+fn runs(tool: &Path) -> bool {
+    std::process::Command::new(tool)
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

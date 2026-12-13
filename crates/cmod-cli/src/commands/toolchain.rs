@@ -117,7 +117,7 @@ pub fn check(shell: &Shell) -> Result<(), CmodError> {
 
 /// The compiler backend a build of the package in `config` (or, outside a
 /// package, a default Clang build) would use.
-fn resolved_backend(config: Option<&Config>) -> Box<dyn CompilerBackend> {
+pub(super) fn resolved_backend(config: Option<&Config>) -> Box<dyn CompilerBackend> {
     let (backend_cfg, kind) = backend_config(config);
     make_backend(kind, &backend_cfg)
         .unwrap_or_else(|_| Box::new(ClangBackend::from_config(&backend_cfg)))

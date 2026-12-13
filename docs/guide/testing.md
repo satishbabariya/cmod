@@ -251,7 +251,7 @@ When running in parallel, output from each test binary is captured and printed a
 In a workspace, `cmod test` iterates over members in dependency (build) order:
 
 1. Build the workspace.
-2. For each member with a `tests/` directory, discover and run its tests.
+2. For each member with a `tests/` directory, discover and run its tests. They are built against what the workspace build made, under `build/<profile>/<member>/`: the member's modules and those of the members it depends on, and the workspace's git dependencies.
 3. Print a summary per member and a total at the end.
 
 Use `--package` to restrict testing to a single member:

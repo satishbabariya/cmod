@@ -192,6 +192,26 @@ pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError
     let ws = WorkspaceManager::load(&config.root)?;
     let mut combined = config.manifest.clone();
     combined.dependencies = ws.all_dependencies()?;
+    // The root's own `[dependencies]`, which the workspace build gives
+    // every member, whether the root is a member or not
+    for (name, dep) in &config.manifest.dependencies {
+        match combined.dependencies.get(name) {
+            Some(other) if other.version_req() != dep.version_req() => {
+                return Err(CmodError::VersionConflict {
+                    name: name.clone(),
+                    reason: format!(
+                        "the workspace root requires '{}' but a member or [workspace.dependencies] '{}'",
+                        dep.version_req().unwrap_or("*"),
+                        other.version_req().unwrap_or("*"),
+                    ),
+                })
+            }
+            Some(_) => {}
+            None => {
+                combined.dependencies.insert(name.clone(), dep.clone());
+            }
+        }
+    }
     let root = config.root.canonicalize().unwrap_or(config.root.clone());
     // A member's path dependency is relative to the member, and the
     // combined manifest is resolved from the workspace root: rebase it, or

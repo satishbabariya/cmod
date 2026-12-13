@@ -1320,6 +1320,100 @@ fn test_e2e_workspace_glob_members_link_through_path_dependencies() {
     assert!(run.success());
 }
 
+/// A build at a workspace root whose own manifest declares no dependency
+/// locks the members' dependencies, as `cmod resolve` does: it used to
+/// write no lockfile, so a member's git dependency was never fetched.
+#[test]
+fn test_e2e_workspace_build_locks_the_members_dependencies() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+
+    // Resolution comes before any compile: whether one is found or not
+    let _ = run_cmod_with_llvm(root, &["build"]);
+    let lock = fs::read_to_string(root.join("cmod.lock")).expect("no cmod.lock written");
+    assert!(lock.contains("name = \"alib\""), "{}", lock);
+}
+
+/// A workspace whose members depend only on each other by path pins
+/// nothing: `--locked` builds it without a lockfile, as before it locked
+/// the members' dependencies.
+#[test]
+fn test_e2e_locked_workspace_of_path_dependencies_needs_no_lockfile() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+    let out = run_cmod_with_llvm(root, &["--locked", "build"]);
+    assert!(
+        !stderr(&out).contains("lockfile not found"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!root.join("cmod.lock").exists());
+}
+
+/// The root's own `[dependencies]`, which the workspace build gives every
+/// member, are locked with the members', when the root is not a member.
+#[test]
+fn test_e2e_workspace_locks_the_roots_own_dependencies() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+    fs::create_dir_all(root.join("shared/src")).unwrap();
+    fs::write(
+        root.join("shared/cmod.toml"),
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n\n\
+         [module]\nname = \"local.shared\"\nroot = \"src/lib.cppm\"\n\n\
+         [build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shared/src/lib.cppm"),
+        "export module local.shared;\nexport int g() { return 1; }\n",
+    )
+    .unwrap();
+    let manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        format!("{manifest}\n[dependencies]\nshared = {{ path = \"shared\" }}\n"),
+    )
+    .unwrap();
+
+    let out = run_cmod(root, &["resolve"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lock = fs::read_to_string(root.join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"shared\""), "{}", lock);
+    assert!(lock.contains("name = \"alib\""), "{}", lock);
+}
+
+/// `cmod test` at a workspace root tests each member against what the
+/// workspace build made, under `build/<profile>/<member>`: its own module
+/// and those of the members it depends on (#247). They were looked for in
+/// the member's own `build/`, which a workspace build never writes. A
+/// member's own `main` stays out of its tests.
+#[test]
+fn test_e2e_workspace_test_uses_the_workspace_build() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+    let test = "import local.a;\nint main() { return answer() == 42 ? 0 : 1; }\n";
+    for member in ["a", "b"] {
+        let dir = root.join("crates").join(member).join("tests");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("answer.cpp"), test).unwrap();
+    }
+
+    let output = run_cmod_with_llvm(root, &["test"]);
+    let err = stderr(&output);
+    assert!(output.status.success(), "{}", err);
+    assert!(err.contains("a: 1 passed, 0 failed"), "{}", err);
+    assert!(err.contains("b: 1 passed, 0 failed"), "{}", err);
+}
+
 /// ADR 0008: a workspace member's `public_defines` reach its own compile
 /// and those of the members that use it, and `compile_commands.json` shows
 /// them; `b` imports `a`'s module with them defined, as `a` was built.

@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **The release gate checks an upgrade** (ADR 0010, B2). `scripts/release-smoke.sh` installs the previous release, makes a project with a git dependency with it, and builds it with the new cmod, `--locked` and not, in the same build directory: `cmod.lock` and `cmod.toml` must come out byte for byte. `crates/cmod-core/tests/upgrade.rs` loads the manifest and lockfile each release adds under `tests/fixtures/upgrade/` (0.1.0-alpha.18's first) and writes the lockfile back unchanged.
+- **The release gate runs every promised command** (ADR 0010, B3). `scripts/release-smoke.sh` now also runs `remove`, `resolve`, `update`, `clean`, `tidy`, `vendor` (and an offline build from it), `plan`, `explain`, `graph`, `check`, `status`, `toolchain`, `workspace`, `fmt`, `lint` and `cache status`/`clean`/`gc`, and `test` in a workspace made with `cmod init`. A test reads ADR 0010's list and fails if the script stops running one.
+
+### Fixed
+
+- **`cmod test` at a workspace root runs the members' tests** (#247). Each member's tests looked for its modules in the member's own `build/`, which a workspace build never writes, so every test that imported one failed with "module not found". They now use what the workspace build made, under `build/<profile>/<member>/`: the member's modules, those of the members it depends on, and the workspace's git dependencies.
+- **A workspace build locks the members' dependencies.** When the root `cmod.toml` declared no dependency of its own, `cmod build` and `cmod test` at the root wrote no `cmod.lock` and never fetched a member's git dependency, so a member that imported one failed to build. They now resolve every member's dependencies into the root's `cmod.lock`, as `cmod resolve` does, and both lock the root's own `[dependencies]` too, which the workspace build gives every member but `cmod resolve` left out when the root is not a member. A workspace whose members depend only on each other by path still builds with `--locked` and no lockfile.
+- **`cmod fmt` finds the clang-format beside the compiler.** With Homebrew's LLVM, which is not on `PATH`, it failed with "compiler not found: clang-format" although `cmod build` found the compiler next to it.
 
 ## [0.1.0-alpha.19] - 2026-12-13
 

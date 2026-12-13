@@ -2755,10 +2755,34 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
             )?;
         }
         Ok(lockfile)
-    } else if config.manifest.dependencies.is_empty()
-        && config.manifest.target.is_empty()
-        && config.manifest.build_dependencies.is_empty()
-    {
+    } else {
+        // A workspace's lockfile covers its members' dependencies too, as
+        // `cmod resolve` resolves them: the root may declare none.
+        let manifest = super::resolve::resolution_manifest(config)?;
+        auto_resolve(config, &manifest, is_vendored.then_some(vendor_dir), shell)
+    }
+}
+
+/// [`ensure_resolved`] without a lockfile: resolve `manifest` (the
+/// package's, or the workspace's from [`super::resolve::resolution_manifest`])
+/// and write the lockfile, unless it has nothing to resolve. Into `vendor`
+/// when the dependencies are vendored.
+fn auto_resolve(
+    config: &Config,
+    manifest: &cmod_core::manifest::Manifest,
+    vendor: Option<std::path::PathBuf>,
+    shell: &Shell,
+) -> Result<Lockfile, CmodError> {
+    let nothing_to_lock = manifest.target.is_empty()
+        && manifest.build_dependencies.is_empty()
+        && if config.manifest.is_workspace() {
+            // Members that depend only on each other by path pin nothing:
+            // a workspace of them builds without a lockfile, `--locked` too
+            manifest.dependencies.values().all(|d| d.is_path())
+        } else {
+            manifest.dependencies.is_empty()
+        };
+    if nothing_to_lock && (config.locked || manifest.dependencies.is_empty()) {
         Ok(Lockfile::new())
     } else if config.locked {
         Err(CmodError::LockfileNotFound)
@@ -2767,20 +2791,10 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
         // the packages its own target needs (see `BuildPackages::packages`).
         shell.status("Resolving", "dependencies...");
         // Use vendor dir as deps dir if vendored deps exist
-        let deps_dir = if is_vendored {
-            vendor_dir
-        } else {
-            config.deps_dir()
-        };
+        let deps_dir = vendor.unwrap_or_else(|| config.deps_dir());
         let mut resolver = Resolver::new(deps_dir);
-        let mut lockfile = resolver.resolve_with_features(
-            &config.manifest,
-            None,
-            false,
-            config.offline,
-            &[],
-            false,
-        )?;
+        let mut lockfile =
+            resolver.resolve_with_features(manifest, None, false, config.offline, &[], false)?;
         lockfile.save(&config.lockfile_path)?;
         Ok(lockfile)
     }
