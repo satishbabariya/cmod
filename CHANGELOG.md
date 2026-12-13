@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **An older cmod refuses files a newer one wrote** (ADR 0010, B1). A `cmod.lock` whose format `version` is newer than this cmod reads, or that has a key it does not know, fails to load (exit code 2) with an error that says a newer cmod wrote it and names this cmod's version. Before, it was read without a word, and `cmod resolve`, `add`, `update` and `remove` treated a lockfile they could not read as missing and replaced it. Those commands, and `build`, `test` and `compile-commands`, now stop at such a lockfile.
+- **An unknown top-level key in `cmod.toml` is an error** (ADR 0010, B1), naming the nearest known key when it looks like a typo: `[bulid]` fails with "`bulid` is not a key of cmod.toml (did you mean `build`?)". It was ignored. A swap of two adjacent letters now counts as one edit for every "did you mean" suggestion, `cfg` keys included.
+
+### Fixed
+
+- The full example in the schema reference quotes its git dependency names (`"github.com/fmtlib/fmt" = ...`), so it is valid TOML.
+
 ## [0.1.0-alpha.18] - 2026-12-13
 
 A `[target.'cfg(...)']` table can now hold `[[generate]]` entries (ADR 0006, Amendment 1), so a package can run a code generator with different arguments for one compiler, platform or profile. The llvm-tblgen port uses it to pass `--long-string-literals=0` to `llvm-tblgen` exactly when the compiler is MSVC, as LLVM's CMake build does. A `[target.*]` table with a key cmod does not know now fails to load instead of being ignored.

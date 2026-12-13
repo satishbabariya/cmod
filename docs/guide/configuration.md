@@ -2,6 +2,8 @@
 
 cmod projects are configured through a `cmod.toml` manifest file at the project root. This document covers every available section and field.
 
+A top-level key that is not one of the sections below is an error when the manifest is loaded, so a misspelt section is not silently ignored: `[bulid]` fails with "`bulid` is not a key of cmod.toml (did you mean `build`?)".
+
 | Table | What it holds |
 |---|---|
 | [`[package]`](#package) | Name, version and other metadata (required) |

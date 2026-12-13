@@ -487,7 +487,7 @@ fn compile_tests(
     }
 
     // Git dependencies (from lockfile)
-    if let Ok(lockfile) = cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
+    if let Some(lockfile) = cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)? {
         let dep_artifacts =
             super::common::collect_dep_artifacts(config, pkg, &lockfile, backend.bmi_extension())?;
         link.merge(&dep_artifacts.link);

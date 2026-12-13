@@ -178,13 +178,6 @@ fn validate_lockfile(
                 }
             }
 
-            if lockfile.version != 1 {
-                warnings.push(format!(
-                    "lockfile version {} is unexpected (expected 1)",
-                    lockfile.version
-                ));
-            }
-
             if let Err(e) = lockfile.verify_integrity() {
                 errors.push(format!("lockfile integrity check failed: {}", e));
             } else {

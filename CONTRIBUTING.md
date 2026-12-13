@@ -109,8 +109,10 @@ Releases follow a branch + changelog pattern (maintainers only):
 3. Before tagging, use a release build of the merged commit as a user would,
    and do not tag if any check fails:
    - `scripts/release-smoke.sh target/release/cmod X.Y.Z`: init, build, run,
-     a git dependency, a workspace, tests, code generators with and without
-     consent, and the CMake export, from empty directories with a fresh HOME.
+     a git dependency, a lockfile and a manifest table from a newer cmod
+     (refused, ADR 0010), a workspace, tests, code generators with and
+     without consent, and the CMake export, from empty directories with a
+     fresh HOME.
    - `scripts/ecosystem-check.sh target/release/cmod`: every
      [cmod-ecosystem](https://github.com/cmod-ecosystem) port added to a new
      project, with a program that must print what `ecosystem/*/expected.txt`

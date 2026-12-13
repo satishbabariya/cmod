@@ -132,7 +132,7 @@ fn package_commands(
     // Dependencies as the build sees them (without building them): path
     // dependencies, and git dependencies when there is a lockfile.
     let mut dep_artifacts = super::common::collect_path_dep_artifacts(config, root, bmi_ext)?;
-    if let Ok(lockfile) = cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
+    if let Some(lockfile) = cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)? {
         dep_artifacts.merge(&super::common::collect_dep_artifacts(
             config, root, &lockfile, bmi_ext,
         )?);
@@ -275,9 +275,9 @@ fn workspace_commands(
     let ws = WorkspaceManager::load(&config.root)?;
     let (root_cfg, root_compiler, _) = setup_compiler(config, &root.build, &[]);
     let bmi_ext = make_backend(root_compiler, &root_cfg)?.bmi_extension();
-    let git_deps = match cmod_core::lockfile::Lockfile::load(&config.lockfile_path) {
-        Ok(lockfile) => super::common::collect_dep_artifacts(config, root, &lockfile, bmi_ext)?,
-        Err(_) => Default::default(),
+    let git_deps = match cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)? {
+        Some(lockfile) => super::common::collect_dep_artifacts(config, root, &lockfile, bmi_ext)?,
+        None => Default::default(),
     };
     generate_dependency_headers(&git_deps, shell, gen)?;
 
