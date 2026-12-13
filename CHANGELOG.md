@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cmod build --release` of a project made by `cmod init` is optimised** (#246). `init` wrote `[build] optimization = "debug"`, which wins over the profile, so a release build compiled with `-g -O0` and without `NDEBUG`. `init` no longer writes it, and `--release` warns when a manifest still pins `optimization = "debug"`; remove the line to let the profile decide.
 - The full example in the schema reference quotes its git dependency names (`"github.com/fmtlib/fmt" = ...`), so it is valid TOML.
 
 ## [0.1.0-alpha.18] - 2026-12-13
