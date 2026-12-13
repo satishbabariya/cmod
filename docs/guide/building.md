@@ -9,12 +9,14 @@ cmod supports two build profiles:
 | Profile | Flag | Optimization | Use Case |
 |---------|------|-------------|----------|
 | Debug | (default) | `debug` — no optimization, debug symbols | Development |
-| Release | `--release` | `release` — full optimization | Production |
+| Release | `--release` | `release` — optimized, `NDEBUG` defined | Production |
 
 ```bash
 cmod build              # Debug build → build/debug/
 cmod build --release    # Release build → build/release/
 ```
+
+A `[build] optimization` key overrides the profile's optimization in both profiles (see below).
 
 ## Build Types
 
@@ -33,22 +35,17 @@ A shared library is compiled with `-fPIC` (Clang and GCC, except for Windows tar
 
 ```toml
 [build]
-optimization = "debug"    # No optimization, debug info (default)
-# optimization = "release" # -O2 equivalent
-# optimization = "size"    # -Os — optimize for binary size
-# optimization = "speed"   # -O3 — optimize for speed
+optimization = "debug"    # -g -O0 (MSVC: /Od)
+# optimization = "release" # -O2 -DNDEBUG (MSVC: /O2 /DNDEBUG)
+# optimization = "size"    # -Os -DNDEBUG (MSVC: /O1 /DNDEBUG)
+# optimization = "speed"   # -O3 -DNDEBUG (MSVC: /O2 /DNDEBUG)
 ```
+
+Without the key, the profile decides: `debug` for `cmod build`, `release` for `cmod build --release`. With it, every build of the package uses it, `--release` or not. `cmod init` writes `optimization = "debug"`, so remove that line from a new project's `cmod.toml` for `--release` to optimize.
 
 ## Parallel Compilation
 
-By default, cmod compiles independent modules in parallel:
-
-```toml
-[build]
-parallel = true     # Enable parallel compilation (default)
-```
-
-Control the number of parallel jobs from the CLI:
+cmod compiles independent modules in parallel. Control the number of parallel jobs from the CLI:
 
 ```bash
 cmod build -j 8     # Limit to 8 parallel jobs
@@ -58,14 +55,7 @@ cmod build -j 0     # Auto-detect (default)
 
 ## Incremental Builds
 
-cmod tracks changes and only recompiles what's necessary:
-
-```toml
-[build]
-incremental = true  # Enable incremental builds (default)
-```
-
-A module is rebuilt when any of these change:
+cmod tracks changes and only recompiles what's necessary. A module is rebuilt when any of these change:
 - Source file content
 - Content of any header it includes, as reported by the compiler (touching a header without changing it rebuilds nothing)
 - Imported BMIs, from this package or from dependencies, including ones rebuilt earlier in the same build
@@ -123,6 +113,25 @@ include_dirs = ["include/", "third_party/headers/"]
 extra_flags = ["-Wall", "-Wextra", "-Werror"]
 ```
 
+`extra_flags` reach only the package's own compiles. Defines and flags that the code using a library needs go in `public_defines` and `public_flags` (ADR 0008); see [Defines and flags for the code that uses a package](configuration.md#defines-and-flags-for-the-code-that-uses-a-package).
+
+## Per-Platform Settings and Native Code
+
+These `cmod.toml` features cover what a CMake build usually does with `if()`, `configure_file` and `target_link_libraries`:
+
+| Need | Setting | Reference |
+|---|---|---|
+| Sources, include directories or flags for one platform, profile, compiler or feature | `[target.'cfg(...)'.build]` (ADR 0003) | [Conditional build settings](configuration.md#conditional-build-settings) |
+| Dependencies for one platform | `[target.'cfg(...)'.dependencies]` | [Target-Specific Dependencies](configuration.md#target-specific-dependencies) |
+| A configured header (`config.h.in`) | `[configure]` and `[[generate]]` with `template` (ADR 0003) | [Generated headers](configuration.md#generated-headers) |
+| A header written by a program the build runs | `[build-dependencies]` and `[[generate]]` with `tool` (ADR 0006) | [Code Generators](#code-generators) |
+| Assembly sources (`.S`, `.s`, `.asm`) | `[build] assembly` (ADR 0005) | [Assembly sources](configuration.md#assembly-sources) |
+| System libraries and Apple frameworks to link | `[build] system_libs`, `frameworks` (ADR 0007) | [System libraries and frameworks](configuration.md#system-libraries-and-frameworks) |
+| Defines and flags for a library's users | `[build] public_defines`, `public_flags` (ADR 0008) | [Defines and flags](configuration.md#defines-and-flags-for-the-code-that-uses-a-package) |
+| The standard library as a module | `import std;` (ADR 0009) | [`import std;`](toolchains.md#import-std) |
+
+`cmod build --verbose` names the `[target.*]` blocks that matched for each package.
+
 ## Build Hooks
 
 Run shell commands at specific points in the build lifecycle:
@@ -137,9 +146,10 @@ pre-resolve = "echo 'Resolving dependencies...'"
 pre-publish = "./scripts/validate-release.sh"
 ```
 
-- Hooks run in the project root directory
-- A non-zero exit code fails the build
-- Skip hooks with `cmod build --no-hooks`
+- Each hook runs with `sh -c` in the project root directory; `plugin:<name>` runs a [plugin](plugins.md#build-hook-integration) instead
+- A non-zero exit code fails the command that ran it
+- `post-build` runs only after a successful build
+- Skip the build hooks with `cmod build --no-hooks`; `cmod build --dry-run` runs none
 
 ## Cross-Compilation
 
@@ -252,7 +262,7 @@ Export the build plan as JSON without executing it:
 cmod plan
 ```
 
-This outputs the full build DAG with node kinds (interface, implementation, object, link), dependencies, and commands. When your package has [generator steps](#code-generators), the output is an object with the nodes in `nodes` and the steps in `generate`.
+This outputs the build DAG of a debug build: each node has an `id`, a `kind` (such as `interface`, `object` or `link`), its `module_name`, `source`, the `dependencies` it waits for and the `outputs` it writes. When your package has [generator steps](#code-generators), the output is an object with the nodes in `nodes` and the steps in `generate`. The compiler commands themselves are in `compile_commands.json` (below).
 
 ## IDE Integration
 
@@ -264,7 +274,7 @@ Generate a compilation database for clangd, VS Code, and other tools:
 cmod compile-commands
 ```
 
-This creates `compile_commands.json` in the project root.
+This creates `compile_commands.json` in the project root, with the commands a debug build runs.
 
 ### CMake Interop
 
@@ -299,6 +309,8 @@ Start the built-in LSP server:
 cmod lsp
 ```
 
+See [IDE Integration](ide-integration.md) for editor setup.
+
 ## Distributed Builds
 
 For large projects, cmod supports distributing compilation across remote workers:
@@ -324,13 +336,19 @@ Build artifacts are placed in the `build/` directory:
 
 ```
 build/
-├── debug/           # Debug profile artifacts
-│   ├── *.pcm        # Precompiled module files (BMIs)
-│   ├── *.o          # Object files
-│   └── <binary>     # Final executable or library
-├── release/         # Release profile artifacts
-└── deps/            # Fetched dependency sources
+├── debug/                   # Debug profile artifacts
+│   ├── pcm/                 # Module BMIs (.pcm with Clang, .gcm with GCC, .ifc with MSVC)
+│   ├── obj/                 # Object files
+│   ├── gen/include/         # Generated headers ([[generate]])
+│   ├── <name>               # The executable (<name>.exe on Windows) or library
+│   ├── test_<name>          # Test binaries
+│   └── .cmod-*-state.json   # Incremental build, scan and test records
+├── release/                 # Release profile artifacts, the same layout
+├── host/                    # Host builds of code generator tools
+└── deps/                    # Git dependency checkouts, at their locked commits
 ```
+
+A static library is `lib<name>.a`, and a shared library `lib<name>` with the platform's extension (`.so`, `.dylib`, `.dll`).
 
 Clean all build artifacts:
 

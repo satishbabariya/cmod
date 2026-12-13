@@ -10,7 +10,7 @@ cmod treats testing as a first-class workflow. The `cmod test` command discovers
 
 1. Resolve dependencies (including `[dev-dependencies]`).
 2. Build the project module and its dependencies.
-3. Discover test sources matching `[test].test_patterns` (minus `[test].exclude_patterns`).
+3. Discover test sources under `tests/` matching `[test].test_patterns` (minus `[test].exclude_patterns`).
 4. Compile each test source into a separate binary, linking against the project module (in parallel when `--jobs` > 1). A test whose inputs are unchanged since its binary was built is not compiled again (see [Incremental Test Builds](#incremental-test-builds)).
 5. Execute test binaries (in parallel when `--jobs` > 1).
 6. Collect exit codes: `0` = pass, non-zero = fail.
@@ -32,7 +32,7 @@ my-project/
     test_edge_cases.cpp
 ```
 
-Each `.cpp` file under `tests/` is compiled into its own test binary, `build/<profile>/test_<name>`. There is no requirement for a shared `main()` harness -- each file is self-contained. Tests whose file names clash across directories (`tests/a/check.cpp`, `tests/b/check.cpp`) are reported by their relative path (`tests/a/check`) and get distinct binaries.
+Each source file under `tests/` (`.cpp`, `.cc`, `.cxx`, `.cppm`, `.ixx`, `.mpp` or `.c`) is compiled into its own test binary, `build/<profile>/test_<name>`. There is no requirement for a shared `main()` harness -- each file is self-contained. Tests whose file names clash across directories (`tests/a/check.cpp`, `tests/b/check.cpp`) are reported by their relative path (`tests/a/check`) and get distinct binaries.
 
 ## Configuration
 
@@ -41,21 +41,23 @@ The `[test]` table in `cmod.toml` controls test discovery and execution:
 ```toml
 [test]
 framework = "catch2"                         # Test framework hint: "catch2", "gtest", "custom"
-test_patterns = ["tests/**/*.cpp"]           # Glob patterns for test file discovery
-exclude_patterns = ["tests/bench_*.cpp"]     # Glob patterns to exclude
-runner = ""                                  # Custom test runner command (empty = direct execution)
+test_patterns = ["tests/**/*.cpp"]           # Patterns selecting test sources
+exclude_patterns = ["tests/bench_*.cpp"]     # Patterns to exclude
+runner = "valgrind"                          # Program that runs each test binary (unset = run it directly)
 extra_flags = ["-fsanitize=address"]         # Extra compiler flags applied only to test builds
 timeout = 300                                # Per-test timeout in seconds (0 = no timeout)
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `framework` | string | `"custom"` | Framework hint. Affects how cmod links the test binary (e.g., auto-link Catch2 main). Values: `"catch2"`, `"gtest"`, `"custom"`. |
-| `test_patterns` | list of strings | `["tests/**/*.cpp"]` | Glob patterns for discovering test source files. |
-| `exclude_patterns` | list of strings | `[]` | Glob patterns to exclude from discovered test files. |
-| `runner` | string | `""` | Custom test runner command. When set, cmod passes the compiled test binary path as an argument to this command instead of executing it directly. |
+| `framework` | string | none | Framework hint: `"catch2"`, `"gtest"`, `"custom"`. See [Test Frameworks](#test-frameworks). |
+| `test_patterns` | list of strings | `[]` | Patterns selecting test sources under `tests/`. Empty selects every source there. |
+| `exclude_patterns` | list of strings | `[]` | Patterns removing test sources. |
+| `runner` | string | none | A program cmod runs with the test binary's path as its only argument, instead of running the binary. It is not split into words or run through a shell: `"valgrind"` works, `"valgrind --leak-check=full"` does not (use a wrapper script). |
 | `extra_flags` | list of strings | `[]` | Additional compiler flags applied only when compiling test sources. Useful for sanitizers, coverage instrumentation, or relaxed warning levels. |
-| `timeout` | integer | `300` | Per-test timeout in seconds. If a test binary does not exit within this duration, it is killed and marked as failed. Set to `0` to disable. |
+| `timeout` | integer | `0` | Per-test timeout in seconds. If a test binary does not exit within this duration, it is killed and marked as timed out. `0` means no timeout. |
+
+A pattern with `*`, `?` or `[` is a glob, matched against a test file's name, its path relative to the package root and its absolute path; any other pattern matches as a substring of one of them.
 
 ## CLI Reference
 
@@ -74,10 +76,10 @@ cmod test [TESTNAME] [OPTIONS]
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--release` | | Build tests in release mode. |
-| `--filter <GLOB>` | | Filter test files by glob pattern (e.g., `"test_math*"`). |
-| `--jobs <N>` | `-j` | Number of test binaries to run in parallel (0 = auto, default: 0). |
+| `--filter <GLOB>` | `-f` | Filter test files by glob pattern (e.g., `"test_math*"`). |
+| `--jobs <N>` | `-j` | Number of test binaries to compile and run in parallel (0 = auto, default: 0). |
 | `--no-fail-fast` | | Continue running remaining tests after a failure (default: stop on first failure). |
-| `--timeout <SECS>` | | Override per-test timeout from `[test].timeout`. |
+| `--timeout <SECS>` | | Per-test timeout in seconds, overriding `[test].timeout`. Default `0`: use `[test].timeout`, else no timeout. |
 | `--package <NAME>` | `-p` | In a workspace, run tests for a specific member only. |
 | `--coverage` | | Instrument test builds for code coverage and generate a report. |
 | `--sanitize <LIST>` | | Enable sanitizers (comma-separated): `address`, `undefined`, `thread`, `memory`. |
@@ -151,10 +153,10 @@ Set `framework = "catch2"` and add Catch2 as a dev-dependency:
 framework = "catch2"
 
 [dev-dependencies]
-"github.com/catchorg/Catch2" = "^3.4"
+"github.com/cmod-ecosystem/Catch2" = { branch = "cmod-support" }
 ```
 
-cmod will auto-link the Catch2 main entry point. Test files use Catch2 macros:
+With `framework = "catch2"`, cmod adds the include directory of a checkout in `build/deps/` whose name contains `catch2` (its `src/` for Catch2 v3, `single_include/` for v2) to test compiles. It links nothing itself: a test either defines its own `main()` or links a library that provides one, such as the cmod-ecosystem Catch2 port. Test files use Catch2 macros:
 
 ```cpp
 #include <catch2/catch_test_macros.hpp>
@@ -174,10 +176,10 @@ Set `framework = "gtest"` and add GoogleTest as a dev-dependency:
 framework = "gtest"
 
 [dev-dependencies]
-"github.com/google/googletest" = "^1.14"
+"github.com/cmod-ecosystem/googletest" = { branch = "cmod-support" }
 ```
 
-Test files use GoogleTest macros:
+With `framework = "gtest"`, cmod adds `googletest/include` of a checkout in `build/deps/` whose name contains `googletest`, and `-lgtest -lgtest_main -lpthread`, to test builds. Test files use GoogleTest macros:
 
 ```cpp
 #include <gtest/gtest.h>
@@ -198,7 +200,7 @@ Dependencies listed under `[dev-dependencies]` are resolved and linked only when
 
 ```toml
 [dev-dependencies]
-"github.com/catchorg/Catch2" = "^3.4"
+"github.com/cmod-ecosystem/Catch2" = { branch = "cmod-support" }
 "github.com/acme/test-utils" = "^1.0"
 ```
 
@@ -254,9 +256,9 @@ When running in parallel, output from each test binary is captured and printed a
 
 In a workspace, `cmod test` iterates over members in dependency (build) order:
 
-1. For each member, discover and run its tests.
-2. Print a per-member summary after each member completes.
-3. Print an aggregate summary at the end.
+1. Build the workspace.
+2. For each member with a `tests/` directory, discover and run its tests.
+3. Print a summary per member and a total at the end.
 
 Use `--package` to restrict testing to a single member:
 
@@ -266,14 +268,13 @@ cmod test -p core           # Test only the "core" member
 cmod test -p utils          # Test only the "utils" member
 ```
 
-Per-member summary example:
+The summary at the end has a line per member and a total:
 
 ```text
---- core: 5 passed, 0 failed (0.42s)
---- utils: 3 passed, 1 failed (0.31s)
---- app: 2 passed, 0 failed (0.18s)
-
-=== 10 passed, 1 failed (0.91s)
+     Summary workspace test results:
+               core: 5 passed, 0 failed (0.42s) [ok]
+               utils: 3 passed, 1 failed (0.31s) [FAILED]
+       Total 8 passed, 1 failed, 0 skipped; finished in 0.73s [FAILED]
 ```
 
 ## Coverage
@@ -287,17 +288,17 @@ cmod test --coverage
 Workflow under the hood:
 
 1. Add `-fprofile-instr-generate -fcoverage-mapping` to compiler flags.
-2. Run test binaries; each writes a `.profraw` file.
-3. Merge profiles: `llvm-profdata merge -sparse *.profraw -o cmod.profdata`.
-4. Generate report: `llvm-cov report <binary> -instr-profile=cmod.profdata`.
+2. Run test binaries; each writes a `.profraw` file into `build/<profile>/`.
+3. Merge profiles: `llvm-profdata merge -sparse -o build/<profile>/coverage/merged.profdata build/<profile>/*.profraw`.
+4. Generate report: `llvm-cov report <first test binary> -instr-profile=build/<profile>/coverage/merged.profdata`.
 
-The coverage summary is printed to stdout. Raw profile data is written to `build/coverage/`.
+The coverage summary is printed to stdout. The report covers the first test binary only.
 
-**Requirements:** `llvm-profdata` and `llvm-cov` must be available in `PATH`.
+**Requirements:** `compiler = "clang"` (cmod refuses `--coverage` with GCC and MSVC), and `llvm-profdata` and `llvm-cov` on `PATH`.
 
 ## Sanitizers
 
-The `--sanitize` flag enables Clang sanitizers by injecting the corresponding `-fsanitize=` flags during test compilation and linking.
+The `--sanitize` flag enables sanitizers by adding `-fsanitize=<name>` for each name to test compiles and links, and sets `ASAN_OPTIONS`, `UBSAN_OPTIONS`, `TSAN_OPTIONS` or `MSAN_OPTIONS` (stack traces on) when running the tests.
 
 ```bash
 cmod test --sanitize address              # AddressSanitizer (ASan)
@@ -316,7 +317,7 @@ Supported sanitizers:
 | `thread` | ThreadSanitizer | Data races |
 | `memory` | MemorySanitizer | Uninitialized memory reads |
 
-**Note:** `thread` and `address` cannot be combined. `memory` is only available on Linux.
+**Note:** the compiler decides which combinations work: Clang rejects `thread` with `address`, and supports `memory` only on some platforms, such as Linux.
 
 ## Structured Output
 
@@ -324,19 +325,18 @@ The `--format` flag controls how test results are reported.
 
 ### `human` (default)
 
-Human-readable colored terminal output:
+Human-readable colored terminal output. A test is named after its file, without the extension:
 
 ```text
-Running 3 tests...
-
-  PASS  test_basic (0.02s)
-  PASS  test_math (0.01s)
-  FAIL  test_edge_cases (0.03s)
-         assertion failed: factorial(0) == 1
-         at tests/test_edge_cases.cpp:12
-
-2 passed, 1 failed (0.06s)
+     Testing running tests...
+      Passed test: main (0.32s)
+      FAILED test: test_fail (exit code 1) (0.40s)
+error:   boom
+      Result test result: FAILED. 1 passed, 1 failed, 0 skipped; finished in 0.40s
+error: 1 test(s) failed
 ```
+
+A failed test's standard error is shown under it.
 
 ### `json`
 
@@ -398,27 +398,28 @@ TAP version 14
 ok 1 - test_basic (0.02s)
 ok 2 - test_math (0.01s)
 not ok 3 - test_edge_cases (0.03s)
-  ---
-  message: "assertion failed: factorial(0) == 1"
-  ...
 ```
+
+A test that timed out is `not ok <n> - <name> (timed out)`, a skipped one `ok <n> - <name> # SKIP`.
 
 ## Custom Test Runners
 
-Set `[test].runner` to delegate test execution to an external command. cmod passes the compiled test binary path as an argument:
+Set `[test].runner` to delegate test execution to another program. cmod runs it with the compiled test binary's path as its only argument:
 
 ```toml
 [test]
-runner = "valgrind --leak-check=full"
+runner = "valgrind"
 ```
 
 With this configuration, cmod runs:
 
 ```bash
-valgrind --leak-check=full build/tests/test_basic
+valgrind build/debug/test_test_basic
 ```
 
-The runner command receives the test binary as its last argument. The runner's exit code determines pass/fail.
+(A test binary is named `test_<file stem>`, so `tests/test_basic.cpp` builds `build/debug/test_test_basic`.)
+
+The runner's exit code determines pass/fail. `runner` names one program: it is not split into words or run through a shell, so options go in a wrapper script (`runner = "./scripts/memcheck.sh"`, which runs `valgrind --leak-check=full "$1"`).
 
 ## Hooks
 
@@ -431,7 +432,8 @@ post-test = "./scripts/cleanup-test-fixtures.sh"
 ```
 
 - `pre-test` runs before any test compilation or execution. A non-zero exit code aborts the test run.
-- `post-test` runs after all tests complete, regardless of pass/fail status.
+- `post-test` runs after the tests ran, whether they passed or not (not when no test compiled).
+- Both run with `sh -c` in the package root, like the other [hooks](configuration.md#hooks).
 
 ## CI/CD Integration
 
@@ -449,7 +451,7 @@ The `--locked` flag ensures the lockfile is up to date (fails otherwise). The `-
 cmod test --coverage --format json > test-results.json
 ```
 
-`--format json` captures test pass/fail results. Coverage data is written separately to `build/{profile}/coverage/` by `llvm-cov`.
+`--format json` captures test pass/fail results. The merged coverage profile is written to `build/<profile>/coverage/merged.profdata`.
 
 ### Sanitizer sweep
 

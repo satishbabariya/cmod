@@ -102,16 +102,37 @@ lspconfig.cmod.setup{}
 
 ### VS Code
 
-Add to `.vscode/settings.json`:
+The cmod extension lives in [`editors/vscode`](../../editors/vscode/) in the repository. It runs `cmod lsp`, adds build, test and run commands, a module graph view, dependency and build status views, format and lint on save, and `cmod.toml` snippets. It is not on the Visual Studio Marketplace yet; build a `.vsix` from source:
 
-```json
-{
-  "cmod.lsp.path": "cmod",
-  "cmod.lsp.args": ["lsp"]
-}
+```bash
+cd editors/vscode
+npm install
+npx webpack --mode production
+npx @vscode/vsce package         # then: Extensions > Install from VSIX...
 ```
 
-Or use a generic LSP client extension with the command `cmod lsp`.
+Its settings:
+
+| Setting | Default | Description |
+|---|---|---|
+| `cmod.path` | `""` | Path to the `cmod` binary; empty uses `PATH` |
+| `cmod.lsp.enabled` | `true` | Run `cmod lsp` for diagnostics and completions |
+| `cmod.build.defaultProfile` | `"debug"` | `"debug"` or `"release"` |
+| `cmod.build.jobs` | `0` | Parallel build jobs; `0` uses the default |
+| `cmod.format.onSave` | `false` | Run `cmod fmt` when a C++ file is saved |
+| `cmod.lint.onSave` | `false` | Run `cmod lint` when a C++ file is saved |
+| `cmod.toolchain.cxx` | `""` | Compiler path, passed as `CXX` |
+| `cmod.toolchain.scanDeps` | `""` | `clang-scan-deps` path, passed as `SCAN_DEPS` |
+
+Any other LSP client extension can also run the command `cmod lsp`.
+
+### CLion and other JetBrains IDEs
+
+A plugin lives in [`editors/clion`](../../editors/clion/): it runs `cmod lsp`, and adds run configurations, a tool window with the module graph, dependency tree and cache status, and format and lint on save. Build it with `./gradlew buildPlugin` in that directory, and install the zip from `build/distributions/` with **Settings > Plugins > Install Plugin from Disk**.
+
+### clangd
+
+`cmod compile-commands` writes `compile_commands.json` in the project root, which clangd and other tools read. See [compile_commands.json](building.md#compile_commandsjson).
 
 ### Emacs (eglot)
 

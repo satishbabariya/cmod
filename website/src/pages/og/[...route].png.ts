@@ -1,8 +1,10 @@
 import type { APIRoute } from 'astro';
 import { ogRoutes, renderOgPng } from '../../lib/og';
+import { sortedPosts } from '../../lib/releases';
 
-export function getStaticPaths() {
-  return ogRoutes().map((r) => ({ params: { route: r.route }, props: { input: r } }));
+export async function getStaticPaths() {
+  const posts = (await sortedPosts()).map((p) => ({ id: p.id, ...p.data }));
+  return ogRoutes(posts).map((r) => ({ params: { route: r.route }, props: { input: r } }));
 }
 
 export const GET: APIRoute = async ({ props }) =>

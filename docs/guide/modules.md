@@ -92,9 +92,11 @@ Non-module translation units (traditional `.cpp` files with `#include`). cmod ha
 
 ## Module Naming
 
+A module's name is the one its interface declares (`export module local.hello;`), and `[module] name` in `cmod.toml` must match it: `cmod check` reports a mismatch. Importers use that name.
+
 ### Reverse-Domain Git Path Format
 
-cmod derives module names from Git URLs using a reverse-domain format:
+By convention, a module published in a Git repository is named after the repository in a reverse-domain format:
 
 | Git URL | Module Name |
 |---------|-------------|
@@ -102,7 +104,7 @@ cmod derives module names from Git URLs using a reverse-domain format:
 | `https://gitlab.com/org/infra/log` | `gitlab.org.infra.log` |
 | `git@github.com:user/repo.git` | `github.user.repo` |
 
-This ensures globally unique module names without a central authority.
+This keeps module names unique without a central authority. `cmod check --verbose` warns when `[module] name` does not start with the form of `[package] repository`. It is a convention, not a rule: ports of existing libraries keep the library's own module name (the cmod-ecosystem fmt port exports `fmt`).
 
 ### Local Modules
 
@@ -118,10 +120,14 @@ root = "src/lib.cppm"
 
 ### Reserved Prefixes
 
-The following prefixes are reserved and cannot be used:
+The following names are reserved, and `cmod check` fails on them:
 
-- `std.*` — reserved for the C++ standard library modules
-- `stdx.*` — reserved for future C++ standard extensions
+- `std`, `std.*` — reserved for the C++ standard library modules
+- `stdx`, `stdx.*` — reserved for future C++ standard extensions
+
+## The Standard Library Module
+
+A package can `import std;` (or `import std.compat;`) with LLVM Clang and libc++, GCC 15 or MSVC (ADR 0009). cmod compiles the module the toolchain ships once per build, when something imports it, and links it into programs and tests. See [`import std;`](toolchains.md#import-std) for what each toolchain needs.
 
 ## The Module Graph
 
@@ -162,13 +168,17 @@ Shows why a module would be rebuilt (source changed, dependency BMI changed, com
 
 ## File Conventions
 
-cmod discovers source files in the `src/` directory by default (configurable via `[build].sources`):
+cmod discovers source files in the `src/` directory by default (configurable via `[build].sources`, with `exclude` patterns):
 
 | Extension | Usage |
 |-----------|-------|
-| `.cppm` | Module interface units and partition interfaces |
+| `.cppm` | Module interface units and partition interfaces (by convention) |
+| `.ixx`, `.mpp` | Other module interface extensions (`.ixx` is MSVC's) |
 | `.cpp` | Implementation units and entry points (`main.cpp`) |
-| `.cc`, `.cxx` | Alternative implementation file extensions |
+| `.cc`, `.cxx` | Alternative C++ file extensions |
+| `.c` | C sources, compiled as C |
+
+A unit's kind comes from its module declaration, not its extension: a file that declares `export module name;` is an interface (a partition with `name:part`), one that declares `module name;` an implementation unit, and any other file an ordinary translation unit. The fmt port's interface is `src/fmt.cc`. Assembly (`.S`, `.s`, `.asm`) is never discovered; list it in [`[build] assembly`](configuration.md#assembly-sources).
 
 ## Importing Dependencies
 
@@ -177,19 +187,19 @@ After adding a dependency, import its module by name:
 ```toml
 # cmod.toml
 [dependencies]
-"github.com/cmod-ecosystem/fmt" = { version = "^0.1", branch = "cmod-support" }
+"github.com/cmod-ecosystem/fmt" = { branch = "cmod-support" }
 ```
 
 ```cpp
 // src/main.cpp
-import github.satishbabariya.fmt_cmod;
+import fmt;
 
 int main() {
-    // Use the imported module
+    fmt::print("Hello, {}!\n", "world");
 }
 ```
 
-The module name is derived from the Git URL using the reverse-domain format.
+The name to import is the module the dependency's interface declares (its `[module] name`), not its Git URL. `cmod graph` shows each imported module with the dependency that provides it. A dependency that is a header-only or header-based library is used with `#include` instead; its include directories reach your package.
 
 ## Module Interface with Global Module Fragment
 

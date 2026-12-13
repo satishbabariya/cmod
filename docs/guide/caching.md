@@ -44,6 +44,8 @@ Override in `cmod.toml`:
 local_path = "/custom/cache/path"
 ```
 
+The path is used as written: `~` is not expanded, and a relative path is relative to the directory cmod runs in.
+
 ### Disabling the cache
 
 Skip cache lookups for a single build:
@@ -125,7 +127,8 @@ cmod build --remote-cache https://cache.example.com
 
 ```bash
 cmod cache push    # Upload local cache entries to remote
-cmod cache pull    # Download cache entries from remote
+cmod cache pull    # Download the entries of the packages in cmod.lock
+cmod cache push --remote https://cache.example.com   # Another server than [cache].shared_url
 ```
 
 ## Cache Size Management

@@ -2,6 +2,7 @@
 import Chev from './Chev.astro';
 import Mark from './Mark.astro';
 import { REPO, latestRelease } from '../lib/site';
+import { changelogHref } from '../lib/releases';
 
 const path = Astro.url.pathname.replace(/\.html$/, '').replace(/\/$/, '') || '/';
 const release = latestRelease();
@@ -9,14 +10,15 @@ const nav = [
   { href: '/docs', label: 'Docs', current: path === '/docs' || (path.startsWith('/docs/') && !['/docs/examples', '/docs/cli-reference'].includes(path)) },
   { href: '/docs/examples', label: 'Examples', current: path === '/docs/examples' },
   { href: '/docs/cli-reference', label: 'CLI', current: path === '/docs/cli-reference' },
-  { href: `${REPO}/blob/main/CHANGELOG.md`, label: 'Changelog', current: false },
+  { href: '/blog', label: 'Blog', current: path === '/blog' || path.startsWith('/blog/') },
+  { href: '/changelog', label: 'Changelog', current: path === '/changelog' },
 ];
 ---
 
 <header class="site-header">
   <div class="frame bar">
     <a class="logo" href="/" aria-label="cmod, home"><Mark /><span>cmod</span></a>
-    <a class="stamp ver" href={`${REPO}/blob/main/CHANGELOG.md#${release.anchor}`} rel="noopener"><span class="sr-only">Latest version, </span>v{release.version}</a>
+    <a class="stamp ver" href={changelogHref(release.version)}><span class="sr-only">Latest version, </span>v{release.version}</a>
     <nav aria-label="Primary" class="nav">
       {nav.map((n) => <a href={n.href} aria-current={n.current ? 'page' : undefined} rel={n.href.startsWith('http') ? 'noopener' : undefined}>{n.label}</a>)}
     </nav>
@@ -107,5 +109,10 @@ const nav = [
   @media (min-width: 48rem) {
     .nav { display: flex; }
     .menu { display: none; }
+  }
+  /* Just above the breakpoint, five links, the version and the search button fit on one line only if the links sit closer. */
+  @media (min-width: 48rem) and (max-width: 51.99rem) {
+    .nav a { padding-inline: 0.4375rem; }
+    .ver { margin-inline-end: 0.5rem; }
   }
 </style>

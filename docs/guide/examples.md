@@ -211,9 +211,9 @@ type = "binary"
 
 ### Key concepts
 
-- **Simple version constraint:** `"^0.1"` — any compatible version in the 0.1.x range
-- **Branch pinning:** `{ version = "^0.1", branch = "develop" }` — resolve from a specific branch
-- **Lockfile:** After `cmod resolve`, `cmod.lock` pins exact commit hashes
+- **Branch pinning:** `{ version = "^0.1", branch = "cmod-support" }` — resolve from the head of a branch. A pinned dependency resolves through its pin, so `version` is informational here (see [Pinned dependencies](dependencies.md#pinned-dependencies-branch-rev-tag))
+- **cmod-ecosystem ports:** the [cmod-ecosystem](https://github.com/cmod-ecosystem) repositories carry `cmod.toml` files for existing libraries on their `cmod-support` branches
+- **Lockfile:** After `cmod resolve` (or the first `cmod build`), `cmod.lock` pins exact commit hashes
 
 ### Workflow
 
@@ -346,6 +346,10 @@ cmod run
 ```
 
 ---
+
+## Ecosystem Programs
+
+The [`ecosystem/`](../../ecosystem/) directory holds one small program per cmod-ecosystem port: Abseil, Catch2, CLI11, fmt (included and imported as `import fmt;`), GoogleTest, nlohmann/json (included and imported), sebsjames/maths (a library written as modules), protobuf, RapidJSON and spdlog. Each directory has the program (`main.cpp`), the port it uses (`port`) and the output it must print (`expected.txt`). `scripts/ecosystem-check.sh` builds each one the way a new user would, with `cmod init` and `cmod add github.com/cmod-ecosystem/<port> --branch cmod-support`, on every release.
 
 ## Running the Examples
 

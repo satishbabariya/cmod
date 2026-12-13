@@ -2,6 +2,32 @@
 
 cmod projects are configured through a `cmod.toml` manifest file at the project root. This document covers every available section and field.
 
+| Table | What it holds |
+|---|---|
+| [`[package]`](#package) | Name, version and other metadata (required) |
+| [`[module]`](#module) | The C++20 module the package exports |
+| [`[dependencies]`](#dependencies) | Packages the code uses |
+| [`[dev-dependencies]`](#dev-dependencies) | Packages only `cmod test` uses |
+| [`[build-dependencies]`](#build-dependencies) | Host tools that `[[generate]]` steps run (ADR 0006) |
+| [`[features]`](#features) | Feature flags |
+| [`[compat]`](#compat) | C++ standard and platforms a package supports |
+| [`[toolchain]`](#toolchain) | Compiler, standard, standard library, target |
+| [`[build]`](#build) | Artifact type, sources, flags, libraries to link |
+| [`[test]`](#test) | Test discovery and execution |
+| [`[format]`](#format), [`[lint]`](#lint) | `cmod fmt` and `cmod lint` |
+| [`[workspace]`](#workspace) | Workspace members and shared dependencies |
+| [`[cache]`](#cache) | Local and remote build cache |
+| [`[metadata]`](#metadata) | Discoverability metadata |
+| [`[security]`](#security) | Trust, signing, consent for build-time code |
+| [`[publish]`](#publish) | `cmod publish` settings |
+| [`[hooks]`](#hooks) | Commands run before and after builds, tests, resolution and publishing |
+| [`[ide]`](#ide) | Editor settings |
+| [`[plugins]`](#plugins) | Plugins and their capabilities |
+| [`[abi]`](#abi) | ABI metadata for BMI distribution |
+| [`[target]`](#target) | Dependencies, build settings, configure values and generator entries per platform, profile, compiler or feature (ADR 0003) |
+| [`[configure]`](#generated-headers) | Variables for header templates (ADR 0003) |
+| [`[[generate]]`](#generated-headers) | Headers rendered from templates, or written by tools (ADR 0003, ADR 0006) |
+
 ## `[package]`
 
 Required. Basic project metadata.
@@ -21,6 +47,8 @@ homepage = "https://example.com"             # Optional. Project homepage
 **Validation rules:**
 - `name` must contain only alphanumeric characters, `_`, and `-`
 - `version` must be valid semver (e.g., `1.0.0`, `0.1.0-alpha.1`)
+- `cmod init` also requires the name, with `-` read as `_`, to be a C++
+  identifier: not a keyword, not `std`, not starting with a digit
 
 ## `[module]`
 
@@ -32,10 +60,17 @@ name = "com.github.user.my_math"   # Module name in reverse-domain format
 root = "src/lib.cppm"               # Path to the primary module interface unit
 ```
 
+`name` is the module that `root` declares with `export module`; `cmod
+check` reports a mismatch. Importers use that name (`import local.hello;`).
+
 **Module naming conventions:**
-- Git-hosted modules use reverse-domain Git path: `github.fmtlib.fmt`
+- Git-hosted modules use reverse-domain Git path: `github.fmtlib.fmt`.
+  `cmod check --verbose` warns when `name` does not start with the form of
+  `[package] repository`. Ports of existing libraries keep the library's
+  own module name: the fmt port exports `fmt`.
 - Local-only modules use the `local.*` prefix: `local.hello`
-- Reserved prefixes: `std.*` and `stdx.*` are reserved for the C++ standard
+- Reserved prefixes: `std`, `std.*`, `stdx` and `stdx.*` are reserved for
+  the C++ standard; `cmod check` fails on them
 
 ## `[dependencies]`
 
@@ -56,7 +91,7 @@ Git-native dependencies. Keys are Git URL paths; values are version constraints 
 "github.com/acme/core" = { rev = "a1b2c3d4e5f6" }
 
 # Pin to a specific tag
-"github.com/acme/core" = { tag = "v2.0.0" }
+"github.com/acme/net" = { tag = "v2.0.0" }
 
 # Local path dependency
 my_utils = { path = "./libs/utils" }
@@ -68,7 +103,7 @@ math = { git = "https://github.com/acme/math.git", version = "^1.0" }
 simd_accel = { version = "^1.0", optional = true }
 
 # Inherit from workspace
-"github.com/fmtlib/fmt" = { workspace = true }
+"github.com/gabime/spdlog" = { workspace = true }
 
 # Disable default features
 "github.com/acme/lib" = { version = "^1.0", default_features = false, features = ["core"] }
@@ -89,15 +124,23 @@ simd_accel = { version = "^1.0", optional = true }
 | `default_features` | bool | Use the dependency's default features (default: `true`) |
 | `workspace` | bool | Inherit version/details from `[workspace.dependencies]` (default: `false`) |
 
-**Constraint:** A dependency cannot specify both `git` and `path`.
+**Constraints:**
+- A dependency cannot specify both `git` and `path`.
+- With `rev`, `tag` or `branch`, the dependency resolves through the pin
+  and `version` is informational; see
+  [Pinned dependencies](dependencies.md#pinned-dependencies-branch-rev-tag).
+- A dependency name is one package across the graph, and names its
+  checkout under `build/deps/`; see
+  [One name, one package](dependencies.md#one-name-one-package).
 
 ## `[dev-dependencies]`
 
-Dependencies used only for testing. Same format as `[dependencies]`.
+Dependencies used only by `cmod test`. Same format as `[dependencies]`.
+They are never linked into the package's own artifact.
 
 ```toml
 [dev-dependencies]
-"github.com/catchorg/Catch2" = "^3.4"
+"github.com/cmod-ecosystem/Catch2" = { branch = "cmod-support" }
 ```
 
 ## `[build-dependencies]`
@@ -145,11 +188,33 @@ Feature flags for conditional compilation.
 [features]
 default = ["logging"]
 logging = []
-simd = ["simd_accel"]    # Enables the optional "simd_accel" dependency
-full = ["logging", "simd"]
+simd = ["dep:simd_accel"]          # Enables the optional "simd_accel" dependency
+fast-json = ["json/simd"]          # Enables feature "simd" of dependency "json"
+full = ["logging", "simd"]         # Enables other features
 ```
 
-Enable features via CLI: `cmod build --features logging,simd`
+Each entry of a feature's list is one of:
+
+| Entry | Meaning |
+|---|---|
+| `"other"` | Enable the feature `other` of this package |
+| `"dep:name"` | Enable the optional dependency `name` |
+| `"name/feature"` | Enable `feature` of the dependency `name` |
+
+Naming an optional dependency directly (`simd = ["simd_accel"]`, or
+`--features simd_accel`) also enables it.
+
+Enable features via CLI: `cmod build --features logging,simd`, and turn
+off `default` with `--no-default-features`.
+
+Each feature listed in `default` (unless `--no-default-features`) and each
+feature passed with `--features` is defined for the package's compiles as
+`CMOD_FEATURE_<NAME>=1`, the name upper-cased with `-` as `_`
+(`fast-json` gives `CMOD_FEATURE_FAST_JSON`). The features those enable
+are not defined: with `--features full` above, `CMOD_FEATURE_FULL` is, and
+`CMOD_FEATURE_FAST_JSON` is not. A feature can also select
+build settings, configure values and generator entries: see
+[Conditional build settings](#conditional-build-settings).
 
 ## `[compat]`
 
@@ -163,6 +228,14 @@ abi = "itanium"                     # ABI variant: "itanium" or "msvc"
 platforms = ["linux", "macos"]      # Supported platforms
 ```
 
+- `cpp` is checked by `cmod check` against the package's own
+  `[toolchain] cxx_standard`. A dependency's `cpp` is checked against your
+  `cxx_standard` when it is resolved. When your `[toolchain] target` is
+  set, a dependency fails to resolve if none of its `platforms` occurs in
+  that triple.
+- `llvm` and `abi` are recorded for readers of the manifest; no command
+  acts on them yet.
+
 ## `[toolchain]`
 
 Compiler and build toolchain configuration.
@@ -171,11 +244,23 @@ Compiler and build toolchain configuration.
 [toolchain]
 compiler = "clang"                          # "clang" (default), "gcc", or "msvc"
 version = "18.1.0"                          # Compiler version requirement
-cxx_standard = "20"                         # C++ standard: "20" or "23"
+cxx_standard = "20"                         # C++ standard (default: "20")
 stdlib = "libc++"                           # Standard library: "libc++" or "libstdc++"
 target = "aarch64-unknown-linux-gnu"        # Target triple for cross-compilation
 sysroot = "/opt/aarch64-sysroot"            # Sysroot path for cross-compilation
 ```
+
+- `version` is a constraint read as Cargo reads one (`18` is any 18.x):
+  `cmod build` warns when the compiler does not meet it, and `cmod
+  toolchain check` fails. See [Compiler version](toolchains.md#compiler-version).
+- `cxx_standard` is passed as `-std=c++<value>` (`/std:c++<value>` with
+  MSVC): `"20"`, `"23"`, or what the compiler accepts.
+- `stdlib` is passed to Clang as `-stdlib=`. `import std;` with Clang on
+  Linux needs `"libc++"`; see [`import std;`](toolchains.md#import-std).
+- `--target` on the command line overrides `target`. A dependency is
+  always compiled for the root build's target; its own `target` does not
+  apply. The compiler itself is found through `CXX` and `PATH`: see
+  [Compiler Detection](toolchains.md#compiler-detection).
 
 ## `[build]`
 
@@ -184,10 +269,10 @@ Build configuration.
 ```toml
 [build]
 type = "binary"          # "binary" (default), "static-lib", or "shared-lib"
-optimization = "debug"   # "debug" (default), "release", "size", or "speed"
+optimization = "speed"   # "debug", "release", "size" or "speed" (default: from the profile)
 lto = false              # Link-time optimization (default: false)
-parallel = true          # Parallel compilation (default: true)
-incremental = true       # Incremental builds (default: true)
+parallel = true          # Accepted; no effect (use -j)
+incremental = true       # Accepted; no effect (use --force)
 sources = ["src/"]       # Source directories (default: ["src"])
 exclude = ["*_test.cc"]  # Glob patterns to exclude from source discovery
 include_dirs = ["include/", "third_party/"]  # Additional include directories
@@ -198,6 +283,20 @@ frameworks = ["CoreFoundation"]  # Apple frameworks to link (default: none)
 public_defines = ["MYLIB_SHARED"]  # Defines for it and what uses it (default: none)
 public_flags = ["/utf-8"]          # Flags for it and what uses it (default: none)
 ```
+
+`optimization` sets the optimization of every build of the package,
+`--release` or not. Without it, the profile decides: a debug build is
+`debug`, `cmod build --release` is `release`.
+
+| `optimization` | Clang, GCC | MSVC |
+|---|---|---|
+| `debug` | `-g -O0` | `/Od` |
+| `release` | `-O2 -DNDEBUG` | `/O2 /DNDEBUG` |
+| `size` | `-Os -DNDEBUG` | `/O1 /DNDEBUG` |
+| `speed` | `-O3 -DNDEBUG` | `/O2 /DNDEBUG` |
+
+`cmod init` writes `optimization = "debug"`, so a new project's
+`cmod build --release` is not optimized until that line is removed.
 
 `sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`,
 `system_libs`, `frameworks`, `public_defines` and `public_flags` can also
@@ -328,19 +427,23 @@ Test configuration. See the [Testing guide](testing.md) for full details.
 framework = "catch2"                         # Test framework hint: "catch2", "gtest", "custom"
 test_patterns = ["tests/**/*.cpp"]           # File patterns for test discovery
 exclude_patterns = ["tests/bench_*.cpp"]     # Patterns to exclude from tests
-runner = "valgrind --leak-check=full"        # Custom test runner command (empty = direct execution)
+runner = "valgrind"                          # Program that runs each test binary
 extra_flags = ["-fsanitize=address"]         # Extra compiler flags for test builds only
 timeout = 300                                # Per-test timeout in seconds (0 = no timeout)
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `framework` | string | `"custom"` | Framework hint: `"catch2"`, `"gtest"`, `"custom"` |
-| `test_patterns` | list | `["tests/**/*.cpp"]` | Glob patterns for test file discovery |
-| `exclude_patterns` | list | `[]` | Glob patterns to exclude from test discovery |
-| `runner` | string | `""` | Custom test runner command; receives test binary path as argument |
+| `framework` | string | none | Framework hint: `"catch2"`, `"gtest"`, `"custom"` |
+| `test_patterns` | list | `[]` (every source under `tests/`) | Patterns selecting test sources under `tests/` |
+| `exclude_patterns` | list | `[]` | Patterns removing test sources |
+| `runner` | string | none | A program run with the test binary's path as its one argument; not split into words, not run through a shell |
 | `extra_flags` | list | `[]` | Extra compiler flags applied only to test builds |
-| `timeout` | integer | `300` | Per-test timeout in seconds (`0` = no timeout) |
+| `timeout` | integer | `0` | Per-test timeout in seconds (`0` = no timeout) |
+
+Tests are always looked for under `tests/`. A pattern with `*`, `?` or `[`
+is a glob, matched against a file's name, its path relative to the
+package and its absolute path; any other pattern matches as a substring.
 
 ## `[format]`
 
@@ -386,7 +489,7 @@ Build cache configuration.
 
 ```toml
 [cache]
-local_path = "~/.cache/cmod"            # Local cache directory (default: system cache dir)
+local_path = "/var/cache/cmod"          # Local cache directory (default: system cache dir)
 shared_url = "https://cache.example.com" # Remote cache URL
 ttl = "7d"                               # Cache entry time-to-live (e.g., "7d", "24h")
 max_size = "1G"                          # Maximum cache size (e.g., "500M", "2G")
@@ -395,6 +498,11 @@ timeout = 30                             # HTTP timeout in seconds (default: 30)
 retries = 3                              # Retry attempts for remote operations (default: 3)
 compression = true                       # Compress with zstd before upload (default: true)
 ```
+
+`local_path` is used as written: `~` is not expanded, and a relative path
+is relative to the directory cmod runs in. See [Build Cache](caching.md).
+The remote settings (`shared_url`, `auth_token_env`, `timeout`, `retries`,
+`compression`) are described in [Remote Caching](caching.md#remote-caching).
 
 ## `[security]`
 
@@ -406,10 +514,21 @@ signing_key = "ABCD1234"                             # Signing key ID
 signing_backend = "pgp"                              # "pgp", "ssh", or "sigstore"
 verify_checksums = true                              # Verify content hashes on fetch
 trusted_sources = ["github.com/*", "gitlab.com/org/*"]  # Trusted source patterns
-signature_policy = "warn"                            # "none", "warn", or "require"
+signature_policy = "warn"                            # "none" (default), "warn", or "require"
 oidc_issuer = "https://accounts.google.com"          # OIDC issuer for Sigstore
 certificate_identity = "user@example.com"            # Certificate identity for Sigstore
+build_tools = ["github.com/acme/mkinc"]              # Fetched packages that may run at build time
 ```
+
+- `trusted_sources` patterns and their matching rules: see
+  [Trusted Sources](security.md#trusted-sources).
+- `signature_policy` other than `none`, `warn` or `require` stops the
+  manifest from loading. With `require`, `cmod build` fails when a git
+  package in `cmod.lock` has no content hash; with `warn`, it warns.
+- `build_tools` lists, one repository per entry, the fetched packages
+  whose code may run during the build (ADR 0006). Only the root
+  manifest's list counts. See [Generator steps](#generator-steps) and
+  [Build-time code](security.md#build-time-code).
 
 ## `[publish]`
 
@@ -417,11 +536,17 @@ Publishing configuration for releases.
 
 ```toml
 [publish]
-registry = "https://registry.example.com"   # Target registry
-include = ["src/**", "cmod.toml", "LICENSE"] # Files to include
-exclude = ["tests/**", ".git"]              # Files to exclude
-tags = ["v1.0.0", "latest"]                 # Release tags
+registry = "https://github.com/cmod-registry/index"   # Registry index repository
+include = ["src/**", "cmod.toml", "LICENSE"]          # Printed by cmod publish --verbose
+exclude = ["tests/**", ".git"]                        # Printed by cmod publish --verbose
+tags = ["latest"]                                     # Accepted; not used
 ```
+
+A release is the git tag `v<version>` that `cmod publish` creates. With
+`registry` set, `cmod publish` then adds the release to that registry's
+`index.json`; without it, the release is the tag alone. `include` and
+`exclude` are only listed by `cmod publish --verbose`, and `tags` is not
+read: no other tag is created. See [Publishing](publishing.md).
 
 `registry` is the Git repository of the registry index. It is checked as a
 dependency's URL is before anything is cloned, fetched or pushed: an
@@ -433,7 +558,10 @@ a local dependency is.
 
 ## `[hooks]`
 
-Build lifecycle hooks. Shell commands that run at specific points. A non-zero exit code fails the build.
+Build lifecycle hooks. Each is a command run with `sh -c` in the project
+root, or `plugin:<name>` to run a plugin instead (see
+[Plugins](plugins.md#build-hook-integration)). A non-zero exit code fails
+the command that ran it.
 
 ```toml
 [hooks]
@@ -444,6 +572,15 @@ post-test = "echo 'Tests done.'"
 pre-resolve = "echo 'Resolving deps...'"
 pre-publish = "./scripts/validate-release.sh"
 ```
+
+| Hook | Runs |
+|---|---|
+| `pre-build` | Before `cmod build` (skipped with `--no-hooks` and `--dry-run`) |
+| `post-build` | After a successful `cmod build` (skipped likewise) |
+| `pre-test` | Before `cmod test` compiles any test |
+| `post-test` | After the tests ran, whether they passed or not |
+| `pre-resolve` | Before `cmod resolve` (not before the resolution `build`, `add` or `update` do) |
+| `pre-publish` | Before `cmod publish` creates the tag |
 
 ## `[workspace]`
 
@@ -464,6 +601,8 @@ resolver = "2"
 fmt = { path = "../my-local-fmt" }  # Override for local development
 ```
 
+`resolver` is recorded; `"2"` is what `cmod init --workspace` writes.
+
 ## `[metadata]`
 
 Project metadata for discoverability.
@@ -480,6 +619,8 @@ homepage = "https://example.com"
 issues = "https://example.com/issues"
 ```
 
+Metadata for readers of the manifest; no command acts on it yet.
+
 ## `[ide]`
 
 IDE integration settings.
@@ -491,6 +632,10 @@ code_completion = true     # Enable code completion
 diagnostics = true         # Enable real-time diagnostics
 format_on_save = true      # Format files on save
 ```
+
+These keys are accepted, but neither cmod nor the editor extensions read
+them yet: the extensions have their own settings (see
+[IDE Integration](ide-integration.md#editor-configuration)).
 
 ## `[plugins]`
 
@@ -519,6 +664,25 @@ min_cpp_standard = "20"                  # Minimum C++ standard for ABI compat
 verified_platforms = ["x86_64-linux-gnu", "arm64-apple-darwin"]
 breaking_changes = ["Removed foo::bar() in v1.0"]
 ```
+
+Metadata for readers of the manifest; no command acts on it yet.
+
+## `[target]`
+
+Each `[target.<key>]` table applies when its key matches the build. The key
+is a `cfg(...)` expression or a literal target triple, and the table may
+hold four things:
+
+| Entry | Section |
+|---|---|
+| `dependencies` | [Target-Specific Dependencies](#target-specific-dependencies) |
+| `build` | [Conditional build settings](#conditional-build-settings) |
+| `configure` | [Generated headers](#generated-headers) |
+| `generate` | [Generator steps](#generator-steps) (entries for one compiler, platform or profile) |
+
+Any other key in a `[target.*]` table stops the manifest from loading,
+naming the table and the key (since v0.1.0-alpha.18; earlier versions
+ignored it).
 
 ## Target-Specific Dependencies
 
@@ -593,9 +757,10 @@ exclude = ["*_posix.cpp"]
 extra_flags = ["-DMYLIB_ENABLE_ASSERTIONS=1"]
 ```
 
-- A block may set only `sources`, `exclude`, `include_dirs`, `extra_flags`
-  and `assembly`. `type`, `optimization`, `lto` and the other `[build]` keys
-  are an error in a block, so a condition never changes what kind of
+- A block may set only `sources`, `exclude`, `include_dirs`, `extra_flags`,
+  `assembly`, `system_libs`, `frameworks`, `public_defines` and
+  `public_flags`. `type`, `optimization`, `lto` and the other `[build]`
+  keys are an error in a block, so a condition never changes what kind of
   artifact the package is.
 - Besides the platform keys above, a build block can test `profile`
   (`"debug"`, `"release"`), `compiler` (`"clang"`, `"gcc"`, `"msvc"`) and
