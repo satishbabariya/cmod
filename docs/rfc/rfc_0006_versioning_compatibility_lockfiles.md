@@ -115,6 +115,8 @@ Generated automatically by `cmod resolve` / `cmod build`.
 Example:
 
 ```toml
+version = 1
+
 [[package]]
 name = "github.com/acme/math"
 version = "1.4.2"
@@ -154,6 +156,10 @@ Properties:
 - Checked into VCS
 - Exact commits pinned
 - Includes toolchain identity
+- Starts with its format `version` (ADR 0010). A cmod refuses a lockfile
+  whose `version` is newer than the one it writes, or that has a key it does
+  not know, with an error that says a newer cmod wrote it; it neither reads
+  it nor replaces it. A change an older cmod would misread raises `version`.
 
 ---
 

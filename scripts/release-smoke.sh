@@ -77,6 +77,24 @@ grep -q '"bomFormat"' sbom.json || fail "sbom.json is not CycloneDX"
 "$CMOD" audit || true
 cd "$WORK"
 
+step "files from a newer cmod are refused, not misread (ADR 0010, B1)"
+mkdir formats && cd formats
+"$CMOD" init
+printf 'version = 99\nfuture_key = "x"\n' > cmod.lock
+cp cmod.lock lock.before
+for cmd in build resolve; do
+  if "$CMOD" $cmd > $cmd.log 2>&1; then fail "cmod $cmd accepted a version 99 cmod.lock"; fi
+  grep -q 'written by a newer cmod' $cmd.log || { cat $cmd.log; fail "cmod $cmd: no 'newer cmod' error"; }
+done
+cmp -s cmod.lock lock.before || fail "cmod resolve replaced a cmod.lock from a newer cmod"
+echo "ok: a version 99 cmod.lock is refused and left as it was"
+rm cmod.lock lock.before
+printf '\n[bulid]\nlto = true\n' >> cmod.toml
+if "$CMOD" build > build.log 2>&1; then fail "cmod build accepted a [bulid] table"; fi
+grep -q 'did you mean `build`' build.log || { cat build.log; fail "no suggestion for [bulid]"; }
+echo "ok: an unknown table in cmod.toml is refused"
+cd "$WORK"
+
 step "a workspace"
 cp -R "$REPO/examples/workspace" ws && cd ws
 rm -rf build cmod.lock

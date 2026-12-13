@@ -894,7 +894,7 @@ impl Resolver {
             // read, and the root's lock (or a fresh resolution) decides.
             let dep_lock_path = path.join("cmod.lock");
             let dep_lock = if at.checkout.is_none() && dep_lock_path.exists() {
-                Lockfile::load(&dep_lock_path).ok()
+                Some(Lockfile::load(&dep_lock_path)?)
             } else {
                 None
             };

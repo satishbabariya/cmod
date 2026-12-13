@@ -120,6 +120,10 @@ cmod add "github.com/acme/lib@^1.0" --features simd,logging
 - Dependency relationships
 - Activated features
 
+### Lockfiles from another cmod
+
+`cmod.lock` starts with its format `version` (`1`). A lockfile with a newer `version`, or with a key this cmod does not know, was written by a newer cmod: every command that reads it fails, exit code 2, and names this cmod's version, instead of reading it wrongly or resolving afresh and replacing it. Install the newer cmod to use it.
+
 ### When to commit `cmod.lock`
 
 **Always commit `cmod.lock` to version control.** It ensures that all collaborators and CI systems build with the exact same dependencies.

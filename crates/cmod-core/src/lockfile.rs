@@ -5,11 +5,17 @@ use std::path::Path;
 
 use crate::error::CmodError;
 
+/// The lockfile format this cmod reads and writes. A lockfile with
+/// another `version` is refused (see [`Lockfile::from_str`]); a change an
+/// older cmod would misread raises it.
+pub const LOCKFILE_VERSION: u32 = 1;
+
 /// The cmod.lock lockfile format.
 ///
 /// Locks exact dependency versions, commit hashes, and toolchain info
 /// for reproducible builds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Lockfile {
     /// Lockfile format version.
     pub version: u32,
@@ -25,6 +31,7 @@ pub struct Lockfile {
 
 /// A single locked dependency in the lockfile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockedPackage {
     /// Dependency key (e.g., `github.com/fmtlib/fmt`).
     pub name: String,
@@ -75,6 +82,7 @@ pub struct LockedPackage {
 
 /// Toolchain info locked in the lockfile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockedToolchain {
     #[serde(default)]
     pub compiler: Option<String>,
@@ -90,23 +98,88 @@ impl Lockfile {
     /// Create a new empty lockfile.
     pub fn new() -> Self {
         Lockfile {
-            version: 1,
+            version: LOCKFILE_VERSION,
             integrity: None,
             packages: Vec::new(),
         }
     }
 
-    /// Load a lockfile from disk.
+    /// Load a lockfile from disk. A file that cannot be read is
+    /// [`CmodError::LockfileNotFound`]; one this cmod cannot parse is
+    /// [`CmodError::InvalidLockfile`], with the path.
     pub fn load(path: &Path) -> Result<Self, CmodError> {
         let content = std::fs::read_to_string(path).map_err(|_| CmodError::LockfileNotFound)?;
-        Self::from_str(&content)
+        Self::from_str(&content).map_err(|e| match e {
+            CmodError::InvalidLockfile { reason } => CmodError::InvalidLockfile {
+                reason: format!("{}: {}", path.display(), reason),
+            },
+            e => e,
+        })
+    }
+
+    /// The lockfile at `path`, or `None` when there is none. A lockfile
+    /// that is there but cannot be read is an error, not `None`: a command
+    /// that went on without it would resolve afresh and replace it, losing
+    /// what a newer cmod wrote.
+    pub fn load_existing(path: &Path) -> Result<Option<Self>, CmodError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        Self::load(path).map(Some)
     }
 
     /// Parse a lockfile from a TOML string.
+    ///
+    /// The format `version` is read first: a lockfile from a newer cmod is
+    /// refused as such, before any key it has that this cmod does not know.
+    /// An unknown key in a lockfile of this version is refused too, as one
+    /// a newer cmod may have added.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(content: &str) -> Result<Self, CmodError> {
-        toml::from_str(content).map_err(|e| CmodError::LockfileIntegrity {
-            reason: e.to_string(),
+        let invalid = |reason: String| CmodError::InvalidLockfile { reason };
+        let table: toml::Table = content
+            .parse()
+            .map_err(|e: toml::de::Error| invalid(e.to_string()))?;
+        match table.get("version") {
+            Some(toml::Value::Integer(v)) if *v == i64::from(LOCKFILE_VERSION) => {}
+            Some(toml::Value::Integer(v)) if *v > i64::from(LOCKFILE_VERSION) => {
+                return Err(invalid(format!(
+                    "it is lockfile format version {}, written by a newer cmod; this cmod \
+                     ({}) reads version {}. Install a newer cmod to use it",
+                    v,
+                    env!("CARGO_PKG_VERSION"),
+                    LOCKFILE_VERSION
+                )));
+            }
+            Some(v) => {
+                return Err(invalid(format!(
+                    "`version = {}` is not a lockfile format version; this cmod ({}) reads \
+                     version {}",
+                    v,
+                    env!("CARGO_PKG_VERSION"),
+                    LOCKFILE_VERSION
+                )));
+            }
+            None => {
+                return Err(invalid(format!(
+                    "it has no format `version`; this cmod ({}) reads version {}",
+                    env!("CARGO_PKG_VERSION"),
+                    LOCKFILE_VERSION
+                )));
+            }
+        }
+        toml::from_str(content).map_err(|e: toml::de::Error| {
+            let msg = e.to_string();
+            if msg.contains("unknown field") {
+                invalid(format!(
+                    "{}\nThis cmod ({}) does not know that key: a newer cmod may have \
+                     written it. Install a newer cmod to use this lockfile",
+                    msg.trim_end(),
+                    env!("CARGO_PKG_VERSION")
+                ))
+            } else {
+                invalid(msg)
+            }
         })
     }
 
@@ -633,5 +706,80 @@ mod tests {
         let mut plain = lock.clone();
         plain.packages.iter_mut().for_each(|p| p.build_deps.clear());
         assert!(plain.build_only_packages(["calc"], []).is_empty());
+    }
+
+    fn invalid(content: &str) -> String {
+        match Lockfile::from_str(content) {
+            Err(CmodError::InvalidLockfile { reason }) => reason,
+            other => panic!("expected an invalid lockfile, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    /// ADR 0010, B1: a lockfile from a newer cmod is refused as such, before
+    /// the keys this cmod does not know.
+    #[test]
+    fn test_a_newer_lockfile_version_is_refused() {
+        let err = invalid("version = 99\nfuture_key = \"x\"\n");
+        assert!(
+            err.starts_with(
+                "it is lockfile format version 99, written by a newer cmod; this cmod ("
+            ),
+            "{err}"
+        );
+        assert!(
+            err.ends_with(") reads version 1. Install a newer cmod to use it"),
+            "{err}"
+        );
+        assert!(err.contains(env!("CARGO_PKG_VERSION")), "{err}");
+    }
+
+    #[test]
+    fn test_a_lockfile_without_a_known_version_is_refused() {
+        assert!(invalid("version = 0\n").contains("`version = 0` is not a lockfile format version"));
+        assert!(invalid("version = \"1\"\n").contains("is not a lockfile format version"));
+        assert!(invalid("[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n")
+            .starts_with("it has no format `version`"));
+    }
+
+    /// A key this version does not have may be one a newer cmod added
+    /// without raising `version`: refused, at the top and in a package.
+    #[test]
+    fn test_unknown_lockfile_keys_are_refused() {
+        let err = invalid("version = 1\nfuture_key = \"x\"\n");
+        assert!(err.contains("unknown field `future_key`"), "{err}");
+        assert!(err.contains("a newer cmod may have written it"), "{err}");
+        let err = invalid(
+            "version = 1\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nmirror = \"x\"\n",
+        );
+        assert!(err.contains("unknown field `mirror`"), "{err}");
+        let err = invalid(
+            "version = 1\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n\
+             [package.toolchain]\nabi = \"x\"\n",
+        );
+        assert!(err.contains("unknown field `abi`"), "{err}");
+    }
+
+    /// `load_existing`: no file is `None`; a file that cannot be read is an
+    /// error naming it, so a command does not resolve afresh over it.
+    #[test]
+    fn test_load_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cmod.lock");
+        assert!(Lockfile::load_existing(&path).unwrap().is_none());
+        Lockfile::new().save(&path).unwrap();
+        assert!(Lockfile::load_existing(&path).unwrap().is_some());
+        std::fs::write(&path, "version = 2\n").unwrap();
+        match Lockfile::load_existing(&path) {
+            Err(CmodError::InvalidLockfile { reason }) => {
+                assert!(
+                    reason.starts_with(&format!(
+                        "{}: it is lockfile format version 2",
+                        path.display()
+                    )),
+                    "{reason}"
+                )
+            }
+            other => panic!("expected an invalid lockfile, got {:?}", other.map(|_| ())),
+        }
     }
 }

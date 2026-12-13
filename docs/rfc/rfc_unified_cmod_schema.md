@@ -27,12 +27,12 @@ root = "src/lib.cppm"               # Primary module interface
 
 # === Dependencies ===
 [dependencies]
-github.com/fmtlib/fmt = "^10.2"     # Semantic version range
-github.com/acme/math = { version = ">=1.0.0", features = ["simd"] }
+"github.com/fmtlib/fmt" = "^10.2"     # Semantic version range
+"github.com/acme/math" = { version = ">=1.0.0", features = ["simd"] }
 local_utils = { path = "./utils", version = "0.1.0" }
 
 [dev-dependencies]
-github.com/catchorg/Catch2 = "^3.4"
+"github.com/catchorg/Catch2" = "^3.4"
 
 # Host tools that [[generate]] steps run (ADR 0006): [dependencies]
 # syntax, each a `type = "binary"` package. See "Build Dependencies".
@@ -79,13 +79,13 @@ public_flags = ["/utf-8"]           # Flags from a fixed list, for it and its us
 
 # === Target-Specific Dependencies (ADR 0003) ===
 [target.'cfg(target_os = "linux")'.dependencies]
-github.com/axboe/liburing = "^2.0"
+"github.com/axboe/liburing" = "^2.0"
 
 [target.'cfg(all(unix, target_arch = "aarch64"))'.dependencies]
-github.com/acme/neon-kernels = "^1.0"
+"github.com/acme/neon-kernels" = "^1.0"
 
 [target.x86_64-pc-windows-msvc.dependencies]  # A literal target triple
-github.com/acme/win-shim = "^1.0"
+"github.com/acme/win-shim" = "^1.0"
 
 # === Conditional Build Settings (ADR 0003) ===
 # Appended to [build] when the key matches; see "Target build blocks".
@@ -174,7 +174,7 @@ members = ["core", "utils", "cli"]
 exclude = ["examples/*"]
 
 [workspace.dependencies]
-github.com/fmtlib/fmt = "^10.2"     # Workspace-wide dependencies
+"github.com/fmtlib/fmt" = "^10.2"     # Workspace-wide dependencies
 
 # === Metadata (RFC-0017) ===
 [metadata]
@@ -893,6 +893,7 @@ outputs = ["AArch64GenAsmWriter.inc"]
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
 15. **A `[target.*]` table holds only `dependencies`, `build`, `configure` and `generate`**: any other key is an error when the manifest is loaded, naming the table and the key.
+16. **The top-level keys are this schema's sections** (ADR 0010): any other key is an error when the manifest is loaded, naming the nearest section when it looks like a typo (`[bulid]`: "did you mean `build`?").
 7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`, `system_libs`, `frameworks`, `public_defines` and `public_flags`**: any other key is an error when the manifest is loaded, naming the block.
 13. **`system_libs` and `frameworks` entries are names** (ADR 0007): in `[build]` and every `[target.*.build]` block, an entry that is empty, longer than 128 characters, starts with anything but an ASCII letter, digit or `_`, or holds anything but ASCII letters, digits and `_ . + -` is an error when the manifest is loaded, naming the table, the key and the entry.
 14. **`public_defines` entries are macro definitions and `public_flags` entries come from cmod's list** (ADR 0008): in `[build]` and every `[target.*.build]` block, a define that is not `NAME` or `NAME=VALUE` (see "Public Defines and Flags"), and a flag that is not in the list, is an error when the manifest is loaded, naming the table, the key and the entry.
