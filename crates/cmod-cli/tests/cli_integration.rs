@@ -4015,3 +4015,33 @@ fn test_an_unknown_manifest_table_is_an_error() {
         "{stderr}"
     );
 }
+
+/// #246: a new project does not pin `[build] optimization`, and a project
+/// that pins it to "debug" (as `cmod init` did before) is warned on
+/// `--release`, which it overrides. The warning comes before compiling, so
+/// the test needs no C++ toolchain.
+#[test]
+fn test_init_leaves_optimization_to_the_profile() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "opt"]);
+    let manifest_path = tmp.path().join("cmod.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    assert!(!manifest.contains("optimization"), "{manifest}");
+
+    let release = run_cmod(tmp.path(), &["build", "--release"]);
+    let stderr = String::from_utf8_lossy(&release.stderr);
+    assert!(!stderr.contains("overrides --release"), "{stderr}");
+
+    let pinned = manifest.replace("[build]\n", "[build]\noptimization = \"debug\"\n");
+    fs::write(&manifest_path, pinned).unwrap();
+    let release = run_cmod(tmp.path(), &["build", "--release"]);
+    let stderr = String::from_utf8_lossy(&release.stderr);
+    assert!(
+        stderr.contains("`[build] optimization = \"debug\"` overrides --release"),
+        "{stderr}"
+    );
+    // A debug build is what the line asks for: no warning.
+    let debug = run_cmod(tmp.path(), &["build"]);
+    let stderr = String::from_utf8_lossy(&debug.stderr);
+    assert!(!stderr.contains("overrides --release"), "{stderr}");
+}
