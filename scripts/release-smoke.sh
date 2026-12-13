@@ -8,9 +8,9 @@
 # Usage: scripts/release-smoke.sh <path-to-cmod> <expected-version>
 #   e.g. scripts/release-smoke.sh target/release/cmod 0.1.0-alpha.10
 #
-# Needs git, this clone's release tags (the previous release is installed
-# with install.sh to check an upgrade; or set CMOD_PREVIOUS=vX.Y.Z),
-# network access to github.com, and a Clang that builds C++20
+# Needs git, network access to github.com (the previous release, from this
+# clone's tags or origin's, is installed with install.sh to check an
+# upgrade; or set CMOD_PREVIOUS=vX.Y.Z), and a Clang that builds C++20
 # modules with its clang-scan-deps (CXX and SCAN_DEPS, or on PATH).
 # cmake and ninja are optional (the CMake export check is skipped without
 # them).
@@ -105,9 +105,17 @@ step "a project made by the previous release builds unchanged (ADR 0010, B2)"
 # The newest release tag before this version, or CMOD_PREVIOUS (a tag).
 # `sort -V` orders 0.1.0-alpha.9 before 0.1.0-alpha.10, but would put a
 # final 0.1.0 before its pre-releases: set CMOD_PREVIOUS there.
-PREV=${CMOD_PREVIOUS:-$(git -C "$REPO" tag --list 'v[0-9]*' | sort -V \
+# A shallow clone (CI's checkout) has no tags: then origin's.
+release_tags() {
+  local tags
+  tags=$(git -C "$REPO" tag --list 'v[0-9]*')
+  [ -n "$tags" ] || tags=$(git -C "$REPO" ls-remote --tags --refs origin \
+    | sed -n 's|.*refs/tags/\(v[0-9].*\)$|\1|p')
+  printf '%s\n' "$tags"
+}
+PREV=${CMOD_PREVIOUS:-$(release_tags | sort -V \
   | awk -v cur="v$VERSION" '$0 == cur {exit} {last=$0} END {print last}')}
-[ -n "$PREV" ] || fail "no release before $VERSION in this clone's tags: fetch them, or set CMOD_PREVIOUS"
+[ -n "$PREV" ] || fail "no release before $VERSION in this clone's or origin's tags: set CMOD_PREVIOUS"
 # Installed into this HOME, as a user upgrading would have it.
 sh "$REPO/install.sh" --version "$PREV" > install-prev.log 2>&1 \
   || { cat install-prev.log; fail "could not install $PREV"; }
