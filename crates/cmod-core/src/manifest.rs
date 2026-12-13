@@ -134,6 +134,36 @@ pub struct TargetSpec {
     pub unknown: BTreeMap<String, toml::Value>,
 }
 
+/// The top-level keys of `cmod.toml`: one per field of [`Manifest`], as
+/// spelt in the file. Any other is refused when the manifest is parsed, so
+/// a misspelt table is not silently ignored. A new field adds its key here.
+pub const MANIFEST_KEYS: &[&str] = &[
+    "package",
+    "module",
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+    "features",
+    "compat",
+    "toolchain",
+    "build",
+    "test",
+    "format",
+    "lint",
+    "workspace",
+    "cache",
+    "metadata",
+    "security",
+    "publish",
+    "hooks",
+    "ide",
+    "plugins",
+    "abi",
+    "target",
+    "configure",
+    "generate",
+];
+
 /// The keys a `[target.*]` table may have.
 pub const TARGET_KEYS: &[&str] = &["dependencies", "build", "configure", "generate"];
 
@@ -1956,10 +1986,34 @@ impl Manifest {
         }
     }
 
+    /// Parse `content`, refusing a top-level key that is not one of
+    /// [`MANIFEST_KEYS`] before anything else, so a misspelt `[pakage]` is
+    /// named as such rather than as a missing `[package]`.
     fn parse_toml(content: &str) -> Result<Self, CmodError> {
-        toml::from_str(content).map_err(|e| CmodError::InvalidManifest {
-            reason: e.to_string(),
-        })
+        let invalid = |reason: String| CmodError::InvalidManifest { reason };
+        let table: toml::Table = content
+            .parse()
+            .map_err(|e: toml::de::Error| invalid(e.to_string()))?;
+        let unknown: Vec<String> = table
+            .keys()
+            .filter(|k| !MANIFEST_KEYS.contains(&k.as_str()))
+            .map(|k| match crate::cfg::suggest(k, MANIFEST_KEYS) {
+                Some(s) => format!("`{}` is not a key of cmod.toml (did you mean `{}`?)", k, s),
+                None => format!(
+                    "`{}` is not a key of cmod.toml; it may have {}",
+                    k,
+                    MANIFEST_KEYS
+                        .iter()
+                        .map(|k| format!("`{}`", k))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            })
+            .collect();
+        if !unknown.is_empty() {
+            return Err(invalid(unknown.join("\n")));
+        }
+        toml::from_str(content).map_err(|e: toml::de::Error| invalid(e.to_string()))
     }
 
     /// Check every `[target.*]` key, reporting all problems at once:
@@ -5503,5 +5557,54 @@ json = "^3""#,
             ),
             "{err}"
         );
+    }
+
+    /// ADR 0010, B1: a top-level key cmod.toml does not have is an error,
+    /// with the nearest key when it looks like a typo of one.
+    #[test]
+    fn test_unknown_top_level_keys_are_an_error() {
+        let err = load_err(&manifest_with("[bulid]\nopt = 3"));
+        assert_eq!(
+            err, "`bulid` is not a key of cmod.toml (did you mean `build`?)",
+            "{err}"
+        );
+        // Named before the missing [package] it would otherwise be.
+        let err = load_err("[pakage]\nname = \"x\"\nversion = \"0.1.0\"\n");
+        assert_eq!(
+            err, "`pakage` is not a key of cmod.toml (did you mean `package`?)",
+            "{err}"
+        );
+        // Not close to any key: every key is listed. Several are reported
+        // at once, a key outside a table too.
+        let err = load_err(&format!(
+            "name = \"x\"\n{}",
+            manifest_with("[trust]\nmirrors = []")
+        ));
+        assert!(err.contains("`name` is not a key of cmod.toml"), "{err}");
+        assert!(
+            err.contains(
+                "`trust` is not a key of cmod.toml; it may have `package`, `module`, \
+                 `dependencies`"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("`configure`, `generate`"), "{err}");
+    }
+
+    /// Every top-level key the schema's full example uses is one cmod.toml
+    /// has: a field of [`Manifest`] left out of [`MANIFEST_KEYS`] would be
+    /// refused here.
+    #[test]
+    fn test_the_schema_example_has_only_known_keys() {
+        let rfc = include_str!("../../../docs/rfc/rfc_unified_cmod_schema.md");
+        let start = rfc.find("```toml\n").expect("the schema's example") + "```toml\n".len();
+        let example = &rfc[start..start + rfc[start..].find("```").unwrap()];
+        let table: toml::Table = example.parse().unwrap();
+        for key in table.keys() {
+            assert!(MANIFEST_KEYS.contains(&key.as_str()), "`{key}` is missing");
+        }
+        if let Err(CmodError::InvalidManifest { reason }) = Manifest::from_str(example) {
+            assert!(!reason.contains("is not a key of cmod.toml"), "{reason}");
+        }
     }
 }

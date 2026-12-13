@@ -110,7 +110,7 @@ pub fn run(
     }
 
     // Load existing lockfile if present
-    let existing_lock = Lockfile::load(&config.lockfile_path).ok();
+    let existing_lock = Lockfile::load_existing(&config.lockfile_path)?;
 
     // Resolve activated features for compiler defines
     let mut resolver = Resolver::new(config.deps_dir());

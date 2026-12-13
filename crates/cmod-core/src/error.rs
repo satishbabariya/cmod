@@ -54,6 +54,11 @@ pub enum CmodError {
     #[error("lockfile integrity check failed: {reason}")]
     LockfileIntegrity { reason: String },
 
+    /// A `cmod.lock` this cmod cannot read: not TOML, or not a format it
+    /// knows, such as one a newer cmod wrote.
+    #[error("invalid lockfile: {reason}")]
+    InvalidLockfile { reason: String },
+
     // Build errors
     #[error("build failed: {reason}")]
     BuildFailed { reason: String },
@@ -128,7 +133,8 @@ impl CmodError {
             | CmodError::UnresolvableConstraints { .. }
             | CmodError::LockfileNotFound
             | CmodError::LockfileOutdated
-            | CmodError::LockfileIntegrity { .. } => EXIT_RESOLUTION_ERROR,
+            | CmodError::LockfileIntegrity { .. }
+            | CmodError::InvalidLockfile { .. } => EXIT_RESOLUTION_ERROR,
 
             CmodError::SecurityViolation { .. } => EXIT_SECURITY_VIOLATION,
 
@@ -181,6 +187,9 @@ mod tests {
             CmodError::LockfileNotFound,
             CmodError::LockfileOutdated,
             CmodError::LockfileIntegrity {
+                reason: "bad".into(),
+            },
+            CmodError::InvalidLockfile {
                 reason: "bad".into(),
             },
         ];

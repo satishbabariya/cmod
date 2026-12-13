@@ -19,7 +19,7 @@ pub fn run(
     let cwd = std::env::current_dir()?;
     let config = Config::load(&cwd)?;
     // The lock before, which a change of build-time code is checked against.
-    let previous = Lockfile::load(&config.lockfile_path).ok();
+    let previous = Lockfile::load_existing(&config.lockfile_path)?;
 
     if patch_only {
         shell.status("Updating", "dependencies (patch-level only)...");
@@ -31,7 +31,7 @@ pub fn run(
 
     if let Some(ref dep_name) = name {
         // Update a single dependency: remove it from the lockfile and re-resolve
-        let mut existing_lock = Lockfile::load(&config.lockfile_path).unwrap_or_default();
+        let mut existing_lock = previous.clone().unwrap_or_default();
 
         // If --patch, remember the current version so we can validate later
         let old_version = if patch_only {
@@ -74,11 +74,7 @@ pub fn run(
         }
     } else {
         // Full re-resolve (ignore existing lockfile)
-        let existing_lock = if patch_only {
-            Lockfile::load(&config.lockfile_path).ok()
-        } else {
-            None
-        };
+        let existing_lock = if patch_only { previous.clone() } else { None };
 
         let mut lockfile = resolver.resolve(&config.manifest, None, false, false)?;
 

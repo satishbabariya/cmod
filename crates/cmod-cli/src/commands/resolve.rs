@@ -61,7 +61,7 @@ pub fn run(
         );
     }
 
-    let existing_lock = Lockfile::load(&config.lockfile_path).ok();
+    let existing_lock = Lockfile::load_existing(&config.lockfile_path)?;
 
     // Load trust database for TOFU verification
     let trust_db = TrustDb::load_default().unwrap_or_default();
@@ -127,7 +127,7 @@ fn resolve_workspace(
     let ws = WorkspaceManager::load(&config.root)?;
     let combined_manifest = resolution_manifest(config)?;
 
-    let existing_lock = Lockfile::load(&ws.lockfile_path()).ok();
+    let existing_lock = Lockfile::load_existing(&ws.lockfile_path())?;
     let trust_db = TrustDb::load_default().unwrap_or_default();
     let mut resolver = Resolver::new(config.deps_dir())
         .with_trust_db(trust_db)

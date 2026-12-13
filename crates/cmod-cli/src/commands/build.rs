@@ -1119,7 +1119,7 @@ fn build_path_dependencies(
         // Load the path dep's own lockfile so its git dependencies get built.
         // A host tool links its git packages itself (`build_module`).
         let dep_lockfile = if dep_config.lockfile_path.exists() && config.host.is_none() {
-            Lockfile::load(&dep_config.lockfile_path).ok()
+            Some(Lockfile::load(&dep_config.lockfile_path)?)
         } else {
             None
         };
@@ -2442,7 +2442,7 @@ pub(crate) fn root_package(
     shell: &Shell,
 ) -> Result<super::common::PackageCfg, CmodError> {
     let cfg = build_cfg_context(config, features, no_default_features);
-    let lockfile = Lockfile::load(&config.lockfile_path).ok();
+    let lockfile = Lockfile::load_existing(&config.lockfile_path)?;
     let vendor_dir = config.root.join("vendor");
     let deps_dir = config.deps_dir();
     super::common::PackageCfg::root(

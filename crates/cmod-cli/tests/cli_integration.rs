@@ -3954,3 +3954,64 @@ fn test_build_dependencies_without_steps_build_as_before() {
     let lock = fs::read_to_string(calc.join("cmod.lock")).unwrap();
     assert!(lock.contains("name = \"mkinc\""), "{lock}");
 }
+
+/// ADR 0010, B1: a lockfile a newer cmod wrote stops every command that
+/// reads or writes it, exit code 2, and none of them changes it or the
+/// manifest (`remove` reads it before editing `cmod.toml`).
+#[test]
+fn test_a_lockfile_from_a_newer_cmod_is_left_as_it_is() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "test"]);
+    let manifest_path = tmp.path().join("cmod.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replace(
+        "[dependencies]\n",
+        "[dependencies]\nutil = { path = \"util\" }\n",
+    );
+    fs::write(&manifest_path, &manifest).unwrap();
+    let lock = "version = 99\nfuture_key = \"x\"\n";
+    fs::write(tmp.path().join("cmod.lock"), lock).unwrap();
+
+    for args in [
+        &["resolve"][..],
+        &["update"],
+        &["remove", "util"],
+        &["add", "other", "--path", "other"],
+    ] {
+        let output = run_cmod(tmp.path(), args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("it is lockfile format version 99, written by a newer cmod"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("cmod.lock")).unwrap(),
+            lock,
+            "{args:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            manifest,
+            "{args:?}"
+        );
+    }
+}
+
+/// ADR 0010, B1: a misspelt top-level table fails to load, with the nearest
+/// table, instead of being ignored.
+#[test]
+fn test_an_unknown_manifest_table_is_an_error() {
+    let tmp = TempDir::new().unwrap();
+    run_cmod(tmp.path(), &["init", "--name", "test"]);
+    let manifest_path = tmp.path().join("cmod.toml");
+    let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+    manifest.push_str("\n[bulid]\nlto = true\n");
+    fs::write(&manifest_path, manifest).unwrap();
+    let output = run_cmod(tmp.path(), &["plan"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("`bulid` is not a key of cmod.toml (did you mean `build`?)"),
+        "{stderr}"
+    );
+}
