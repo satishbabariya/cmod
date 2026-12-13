@@ -72,9 +72,10 @@ pub struct BuildTimePackage {
     pub name: String,
     pub origin: Origin,
     pub roles: BTreeSet<Role>,
-    /// Its `[[generate]]` tool steps, as `(index, step)`, when its manifest
-    /// was read: a fetched package that is not on disk is known from
-    /// `cmod.lock` alone.
+    /// Its `[[generate]]` tool steps, those of every `[[target.*.generate]]`
+    /// block included, matching or not (ADR 0006, Amendment 1), as
+    /// `(index, step)`, when its manifest was read: a fetched package that
+    /// is not on disk is known from `cmod.lock` alone.
     pub steps: Vec<(usize, ToolStep)>,
     /// Its directory, canonical, when known: where its steps run and its
     /// tool builds from. A fetched package not on disk has none.
@@ -272,7 +273,7 @@ pub fn build_time_packages(
                 steps: node
                     .manifest
                     .iter()
-                    .flat_map(|m| m.tool_steps().map(|(i, s)| (i, s.clone())))
+                    .flat_map(|m| m.all_tool_steps())
                     .collect(),
                 dir: node.dir.as_deref().map(canonical),
                 checkout: node.checkout.clone(),

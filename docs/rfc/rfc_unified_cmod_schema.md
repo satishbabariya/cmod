@@ -130,6 +130,15 @@ inputs = ["include/llvm/IR/Intrinsics.td"]
 outputs = ["llvm/IR/IntrinsicEnums.inc"]
 depfile = true
 
+# Entries added when the key matches (ADR 0006, Amendment 1); see
+# "Conditional entries". Two blocks may write one output when their
+# conditions exclude each other.
+[[target.'cfg(compiler = "msvc")'.generate]]
+tool = "llvm-tblgen"
+args = ["-gen-asm-writer", "--long-string-literals=0", "{input}", "-o", "{output}"]
+inputs = ["lib/Target/AArch64/AArch64.td"]
+outputs = ["AArch64GenAsmWriter.inc"]
+
 # === Testing Configuration ===
 [test]
 framework = "catch2"                # catch2, gtest, custom
@@ -835,6 +844,46 @@ build for), naming `HOST_CXX`; and any MSVC cross build with steps (a
 `cl.exe` under `Host<a>\<b>` with `a` and `b` different, or another
 target), with `HOST_CXX` or not (ADR 0006, Open question 10).
 
+## Conditional Entries: `[[target.*.generate]]`
+
+A `[target.*]` table may hold `[[generate]]` entries of either form (ADR
+0006, Amendment 1), under the same keys and load-time rules:
+
+```toml
+[[target.'cfg(not(compiler = "msvc"))'.generate]]
+tool = "llvm-tblgen"
+args = ["-gen-asm-writer", "{input}", "-o", "{output}"]
+inputs = ["lib/Target/AArch64/AArch64.td"]
+outputs = ["AArch64GenAsmWriter.inc"]
+
+[[target.'cfg(compiler = "msvc")'.generate]]
+tool = "llvm-tblgen"
+args = ["-gen-asm-writer", "--long-string-literals=0", "{input}", "-o", "{output}"]
+inputs = ["lib/Target/AArch64/AArch64.td"]
+outputs = ["AArch64GenAsmWriter.inc"]
+```
+
+- **Blocks only add.** A build's entries are `[[generate]]`'s, then those
+  of each matching block, blocks in the order of their key strings. A
+  block cannot remove or replace a base entry.
+- **The context** is the one the package's `[target.*.build]` blocks are
+  evaluated in, so `compiler`, `profile` and `feature` can select an entry.
+- **Outputs.** A block may not write an output `[[generate]]` or the same
+  block writes: an error when the manifest is loaded. Two blocks may write
+  one output; when both match a build, the build fails naming the output
+  and both blocks.
+- **Every block counts, matching or not,** for the package's generated
+  include directory (so its consumers' include paths do not depend on the
+  context), for consent and `cmod audit`, for the host build check of a
+  cross build, and for `cmod tidy`. Only the matching blocks' tools are
+  built, and only their entries run. An output that a block wrote in an
+  earlier build, and that no entry writes now, is removed.
+- A block's step is named `[target.'<key>'.generate] step <n>
+  (`<first output>`)`, `<n>` counted from 1 within the block. `cmod build
+  --verbose` lists the matching blocks. `cmod emit-cmake` writes the entries
+  of the host's debug build and warns that CMake gets no conditions for
+  the blocks.
+
 ## Validation Rules
 
 1. **Module name must match `[module].name`**: The `export module` declaration must match the configured module name
@@ -843,14 +892,15 @@ target), with `HOST_CXX` or not (ADR 0006, Open question 10).
 4. **Compatibility constraints must be satisfiable**: Toolchain requirements must be compatible
 5. **Workspace configuration consistency**: Workspaces must have compatible member configurations
 6. **`[target.*]` keys must be valid**: checked when the manifest is loaded, with every problem reported at once and the manifest file named. A malformed `cfg(...)`, an unknown key or bare word (`taget_os`, `linux`), a `target_family`, `profile` or `compiler` value outside its set, an unquoted value, a `feature` not declared in `[features]`, a config key in a block with `dependencies`, and a key that is neither `cfg(...)` nor a target triple are all errors. None of them evaluates to `false`.
+15. **A `[target.*]` table holds only `dependencies`, `build`, `configure` and `generate`**: any other key is an error when the manifest is loaded, naming the table and the key.
 7. **`[target.*.build]` blocks set only `sources`, `exclude`, `include_dirs`, `extra_flags`, `assembly`, `system_libs`, `frameworks`, `public_defines` and `public_flags`**: any other key is an error when the manifest is loaded, naming the block.
 13. **`system_libs` and `frameworks` entries are names** (ADR 0007): in `[build]` and every `[target.*.build]` block, an entry that is empty, longer than 128 characters, starts with anything but an ASCII letter, digit or `_`, or holds anything but ASCII letters, digits and `_ . + -` is an error when the manifest is loaded, naming the table, the key and the entry.
 14. **`public_defines` entries are macro definitions and `public_flags` entries come from cmod's list** (ADR 0008): in `[build]` and every `[target.*.build]` block, a define that is not `NAME` or `NAME=VALUE` (see "Public Defines and Flags"), and a flag that is not in the list, is an error when the manifest is loaded, naming the table, the key and the entry.
 10. **`assembly` patterns name assembly files**: every pattern, in `[build]` or any `[target.*.build]` block, must match a file in the source directories of every context, and only `.S`, `.s` or `.asm` files; the files a build assembles must suit its compiler (`.asm` for MSVC, `.S` and `.s` for Clang and GCC). Checked on every build, naming the package, the manifest and the pattern or file.
 11. **`[security] build_tools` entries name one repository each**: in the root manifest, each entry must parse as a repository URL and have no `*`; otherwise the manifest fails to load, naming the entry. A dependency's `[security]` is not read.
 8. **Configure values are booleans, integers or strings**: any other value in `[configure]` or a `[target.*.configure]` block is an error when the manifest is loaded, naming the variable and the table.
-9. **`[[generate]]` paths stay inside the package**: a `template` or `output` that is empty, absolute, contains `..` or `\`, or names no file, and two entries with the same `output` (ignoring case), are errors when the manifest is loaded.
-11. **`[[generate]]` tool steps are checked when the manifest is loaded** (ADR 0006): `tool` is a `[build-dependencies]` key; `args` use only the placeholders of "Tool steps", with their rules; `inputs` and `outputs` follow the rules there. Each error names the step and the value.
+9. **`[[generate]]` paths stay inside the package**: a `template` or `output` that is empty, absolute, contains `..` or `\`, or names no file, and two entries with the same `output` (ignoring case), are errors when the manifest is loaded. The same holds for every `[[target.*.generate]]` block, whose entries are also checked against `[[generate]]`'s; two blocks that write one output fail only a build both match.
+11. **`[[generate]]` and `[[target.*.generate]]` tool steps are checked when the manifest is loaded** (ADR 0006): `tool` is a `[build-dependencies]` key; `args` use only the placeholders of "Tool steps", with their rules; `inputs` and `outputs` follow the rules there. Each error names the step and the value.
 12. **`[build-dependencies]` are binaries, without shared libraries or cycles** (ADR 0006): checked when the graph is resolved, naming the entry, the package or the cycle.
 
 ## Migration Path

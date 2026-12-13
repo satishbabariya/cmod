@@ -275,7 +275,9 @@ impl<'a> PackageGraph<'a> {
             if reach.on_host() {
                 self.host.check_may_run(name, &dir, true)?;
             }
-            if config.manifest.tool_steps().next().is_some() {
+            // A step in any block counts, matching or not (ADR 0006,
+            // Amendment 1, section 3).
+            if !config.manifest.all_tool_steps().is_empty() {
                 self.host.check_may_run(name, &dir, false)?;
             }
         }
@@ -313,9 +315,19 @@ impl<'a> PackageGraph<'a> {
                 self.cfg.triple()
             ));
         }
+        if let Some(config) = config
+            .as_ref()
+            .filter(|c| c.manifest.has_target_generate_blocks())
+        {
+            shell.warn(format!(
+                "{}: [[target.*.generate]] blocks are written as they apply to this host's \
+                 debug build ({}); CMake gets no conditions for them",
+                config.manifest.package.name,
+                self.cfg.triple()
+            ));
+        }
         if let Some(config) = config.as_ref().filter(|c| {
-            !c.manifest.generate.is_empty()
-                && c.manifest.target.values().any(|t| t.configure.is_some())
+            c.manifest.has_generate() && c.manifest.target.values().any(|t| t.configure.is_some())
         }) {
             shell.warn(format!(
                 "{}: [[generate]] headers are configured with the [configure] values of this \
@@ -377,7 +389,7 @@ impl<'a> PackageGraph<'a> {
         dir: &Path,
         shell: &Shell,
     ) -> Result<Vec<CmakeStep>, CmodError> {
-        let manifest = &config.manifest;
+        let manifest = &config.manifest.with_effective_generate(&self.cfg)?;
         let steps: Vec<(usize, ToolStep)> =
             manifest.tool_steps().map(|(i, s)| (i, s.clone())).collect();
         if steps.is_empty() {
@@ -1212,12 +1224,12 @@ fn comment_text(text: &str) -> String {
 /// fills with empty values. Each keeps the values of the variables its
 /// template uses, which the CMake file sets before `configure_file`.
 fn generated_headers(config: &Config, cfg: &CfgContext) -> Result<Vec<GeneratedHeader>, CmodError> {
-    if config.manifest.generate.is_empty() {
+    if !config.manifest.has_generate() {
         return Ok(Vec::new());
     }
     let vars = config.manifest.effective_configure(cfg)?;
     let mut headers = Vec::new();
-    for entry in &config.manifest.templates() {
+    for entry in &config.manifest.with_effective_generate(cfg)?.templates() {
         let template = config.root.join(&entry.template);
         let failed = |reason: String| CmodError::BuildFailed {
             reason: format!(

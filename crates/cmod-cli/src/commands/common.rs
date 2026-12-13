@@ -1653,7 +1653,8 @@ pub fn topo_sort_packages(packages: &[LockedPackage]) -> Vec<&LockedPackage> {
 /// when `manifest` has no `[[generate]]` entries: a package without them
 /// keeps its include path, and so its build flags, as they were.
 pub fn generated_include(dir: &Path, manifest: &Manifest, profile: Profile) -> Option<PathBuf> {
-    (!manifest.generate.is_empty())
+    manifest
+        .has_generate()
         .then(|| cmod_core::manifest::generated_include_dir(dir, profile))
 }
 
@@ -1664,7 +1665,9 @@ pub fn generated_include(dir: &Path, manifest: &Manifest, profile: Profile) -> O
 /// is listed whether or not it exists yet, so a consumer's flags do not
 /// change once it does.
 pub fn exported_include_dirs(config: &Config, build: &Build) -> Vec<PathBuf> {
-    (!config.manifest.generate.is_empty())
+    config
+        .manifest
+        .has_generate()
         .then(|| config.generated_include_dir())
         .into_iter()
         .chain(detect_include_dirs(&config.root, build))
@@ -1785,7 +1788,7 @@ fn collect_path_deps_of(
             compile_flags: dep_build.public_compile_flags(compiler),
             ..Default::default()
         });
-        if !dep_config.manifest.generate.is_empty() {
+        if dep_config.manifest.has_generate() {
             result.generators.push(DepGenerator {
                 root: dep_path.clone(),
                 manifest: dep_config.manifest.clone(),
@@ -1873,7 +1876,7 @@ pub fn collect_dep_artifacts(
         // And the defines and flags it passes on (ADR 0008), for the root's
         // compiler (ADR 0002)
         add_flags(&mut result.compile_flags, &public_flags(config, &dep_build));
-        if !dep_config.manifest.generate.is_empty() {
+        if dep_config.manifest.has_generate() {
             result.generators.push(DepGenerator {
                 root: dep_dir.clone(),
                 manifest: dep_config.manifest.clone(),
