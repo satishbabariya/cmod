@@ -167,30 +167,33 @@ pub const MANIFEST_KEYS: &[&str] = &[
 /// Serde names an unknown key as "unknown field `typ`, expected one of
 /// `type`, ...": add the nearest expected key when it looks like a typo.
 fn suggest_known_field(message: &str) -> String {
-    let Some(start) = message.find("unknown field `") else {
+    const MARK: &str = "unknown field `";
+    let Some(start) = message.find(MARK) else {
         return message.to_string();
     };
-    let rest = &message[start + "unknown field `".len()..];
-    let Some(end) = rest.find('`') else {
+    let after = start + MARK.len();
+    // The field name, up to its closing backtick; a quoted TOML key may hold
+    // a newline or a backtick, so anything unexpected leaves the message as
+    // it is.
+    let Some(end) = message[after..].find('`').map(|e| after + e) else {
         return message.to_string();
     };
-    let field = &rest[..end];
-    let line_end = rest.find('\n').unwrap_or(rest.len());
-    let expected: Vec<&str> = rest[end + 1..line_end]
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .collect();
+    let field = &message[after..end];
+    if field.contains('\n') {
+        return message.to_string();
+    }
+    let line_end = message[end..].find('\n').map_or(message.len(), |e| end + e);
+    let Some(list) = message.get(end + 1..line_end) else {
+        return message.to_string();
+    };
+    let expected: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
     match crate::cfg::suggest(field, &expected) {
-        Some(near) => {
-            let at = start + "unknown field `".len() + line_end;
-            format!(
-                "{} (did you mean `{}`?){}",
-                &message[..at],
-                near,
-                &message[at..]
-            )
-        }
+        Some(near) => format!(
+            "{} (did you mean `{}`?){}",
+            &message[..line_end],
+            near,
+            &message[line_end..]
+        ),
         None => message.to_string(),
     }
 }
@@ -5726,5 +5729,24 @@ json = "^3""#,
         .unwrap();
         assert!(matches!(m.dependencies["a"], Dependency::Simple(_)));
         assert!(matches!(m.dependencies["b"], Dependency::Detailed(_)));
+    }
+
+    /// A quoted key may hold a newline or a backtick: the error is reported
+    /// as it is, without a suggestion, and nothing panics.
+    #[test]
+    fn test_unknown_keys_with_odd_names_are_reported() {
+        for key in ["\"a\\nb\"", "\"ty`pe\"", "\"`\"", "\"\""] {
+            let err = load_err(&manifest_with(&format!("[build]\n{} = 1", key)));
+            assert!(err.contains("unknown field"), "{key}: {err}");
+        }
+        assert_eq!(
+            suggest_known_field("unknown field `a\nb`, expected `b`"),
+            "unknown field `a\nb`, expected `b`"
+        );
+        assert_eq!(suggest_known_field("unknown field `x"), "unknown field `x");
+        assert_eq!(
+            suggest_known_field("unknown field `typ`, expected one of `type`, `lto`\nmore"),
+            "unknown field `typ`, expected one of `type`, `lto` (did you mean `type`?)\nmore"
+        );
     }
 }
