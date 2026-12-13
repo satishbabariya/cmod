@@ -5596,7 +5596,9 @@ json = "^3""#,
     /// refused here.
     #[test]
     fn test_the_schema_example_has_only_known_keys() {
-        let rfc = include_str!("../../../docs/rfc/rfc_unified_cmod_schema.md");
+        // A Windows checkout may have CRLF line endings.
+        let rfc =
+            include_str!("../../../docs/rfc/rfc_unified_cmod_schema.md").replace("\r\n", "\n");
         let start = rfc.find("```toml\n").expect("the schema's example") + "```toml\n".len();
         let example = &rfc[start..start + rfc[start..].find("```").unwrap()];
         let table: toml::Table = example.parse().unwrap();
