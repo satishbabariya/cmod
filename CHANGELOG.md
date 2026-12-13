@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.20] - 2026-12-14
+
+Workspaces now work the way the guide says they do: `cmod test` at a workspace root runs every member's tests, a workspace keeps one `cmod.lock` for all its members, and `cmod update` or `cmod add` at the root no longer drop the members' dependencies from it. A dependency added to `cmod.toml` by hand is resolved by the next build. The release gate now builds a project made by the previous release, and runs every command ADR 0010 promises for beta.
+
 ### Added
 
 - **The release gate checks an upgrade** (ADR 0010, B2). `scripts/release-smoke.sh` installs the previous release, makes a project with a git dependency with it, and builds it with the new cmod, `--locked` and not, in the same build directory: `cmod.lock` and `cmod.toml` must come out byte for byte. `crates/cmod-core/tests/upgrade.rs` loads the manifest and lockfile each release adds under `tests/fixtures/upgrade/` (0.1.0-alpha.18's first) and writes the lockfile back unchanged.
@@ -17,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cmod test` at a workspace root runs the members' tests** (#247). Each member's tests looked for its modules in the member's own `build/`, which a workspace build never writes, so every test that imported one failed with "module not found". They now use what the workspace build made, under `build/<profile>/<member>/`: the member's modules, those of the members it depends on, and the workspace's git dependencies.
 - **A workspace build locks the members' dependencies.** When the root `cmod.toml` declared no dependency of its own, `cmod build` and `cmod test` at the root wrote no `cmod.lock` and never fetched a member's git dependency, so a member that imported one failed to build. They now resolve every member's dependencies into the root's `cmod.lock`, as `cmod resolve` does, and both lock the root's own `[dependencies]` too, which the workspace build gives every member but `cmod resolve` left out when the root is not a member. A workspace whose members depend only on each other by path still builds with `--locked` and no lockfile.
 - **A workspace has one lockfile** (#269). `cmod add`, `remove`, `update` and `resolve` run inside a member wrote a `cmod.lock` of the member's own and left the root's stale, so the next build at the root failed. They now change the workspace's. `cmod update` and `cmod add` at a workspace root resolved only the root's own dependencies and dropped every member's from `cmod.lock`; they now keep them.
-- **A build resolves what `cmod.toml` declares and `cmod.lock` lacks.** A dependency added to `cmod.toml` by hand was not resolved until `cmod resolve`: the build used the lockfile as it was and failed to compile. `cmod build`, `test` and `run` now resolve again first, as `cmod resolve` would, keeping the lockfile's pins; `--locked` still fails ("lockfile is outdated"), and `--offline` warns and builds with the lockfile as it is.
+- **A build resolves what `cmod.toml` declares and `cmod.lock` lacks.** A dependency added to `cmod.toml` by hand was not resolved until `cmod resolve`: the build used the lockfile as it was and failed to compile. `cmod build`, `test` and `run` now resolve again first, as `cmod resolve` would, keeping the lockfile's pins; `--locked` still fails ("lockfile is outdated"), and `--offline` and dry runs warn and build with the lockfile as it is.
 - **`cmod fmt` finds the clang-format beside the compiler.** With Homebrew's LLVM, which is not on `PATH`, it failed with "compiler not found: clang-format" although `cmod build` found the compiler next to it.
 
 ## [0.1.0-alpha.19] - 2026-12-13

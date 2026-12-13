@@ -18,7 +18,7 @@ When you run `cmod resolve`, cmod:
 3. Selects the best version matching your constraint
 4. Records the exact commit hash in `cmod.lock`
 
-`cmod build`, `test` and `run` resolve too, when there is no `cmod.lock` or when `cmod.toml` declares a dependency the lockfile lacks (one added by hand, say), keeping what the lockfile already pins. With `--locked` they fail instead; with `--offline` they warn and build with the lockfile as it is.
+`cmod build`, `test` and `run` resolve too, when there is no `cmod.lock` or when `cmod.toml` declares a dependency the lockfile lacks (one added by hand, say), keeping what the lockfile already pins. With `--locked` they fail instead; with `--offline`, and in a dry run, they warn and build with the lockfile as it is.
 
 ### One name, one package
 
