@@ -1381,6 +1381,12 @@ fn test_e2e_build_resolves_a_dependency_added_by_hand() {
     let out = run_cmod(&app, &["--locked", "resolve"]);
     assert!(!out.status.success(), "the lock covered a new dependency");
 
+    // A dry run says so, and writes nothing
+    let before = fs::read_to_string(app.join("cmod.lock")).unwrap();
+    let out = run_cmod_with_llvm(&app, &["build", "--dry-run"]);
+    assert!(stderr(&out).contains("cmod.lock lacks"), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(app.join("cmod.lock")).unwrap(), before);
+
     // Resolution comes before any compile: whether one is found or not
     let out = run_cmod_with_llvm(&app, &["build"]);
     assert!(stderr(&out).contains("Resolving"), "{}", stderr(&out));
@@ -1407,7 +1413,19 @@ fn test_e2e_lockfile_commands_use_the_workspace_lockfile() {
     for name in ["a", "b"] {
         write_lib_package(&root.join("crates").join(name), name);
     }
+    // `a` has a path dependency of its own, outside the members: resolved
+    // from the member, it is still found relative to `a`
+    write_lib_package(&root.join("c"), "c");
+    let a = fs::read_to_string(root.join("crates/a/cmod.toml")).unwrap();
+    fs::write(
+        root.join("crates/a/cmod.toml"),
+        format!("{a}\n[dependencies]\nclib = {{ path = \"../../c\" }}\n"),
+    )
+    .unwrap();
     let member = root.join("crates/b");
+    // The lock covers the workspace as `cmod --locked resolve` at the root
+    // checks it
+    let covered = || run_cmod(root, &["--locked", "resolve"]).status.success();
     let locked = |name: &str| {
         fs::read_to_string(root.join("cmod.lock"))
             .unwrap_or_default()
@@ -1417,6 +1435,8 @@ fn test_e2e_lockfile_commands_use_the_workspace_lockfile() {
     let out = run_cmod(&member, &["add", "alib", "--path", "../a"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(locked("alib"));
+    assert!(locked("clib"));
+    assert!(covered(), "add in a member left the lock outdated");
     assert!(!member.join("cmod.lock").exists());
 
     for (dir, args) in [
@@ -1429,6 +1449,12 @@ fn test_e2e_lockfile_commands_use_the_workspace_lockfile() {
         assert!(
             locked("alib"),
             "{:?} in {} dropped alib",
+            args,
+            dir.display()
+        );
+        assert!(
+            covered(),
+            "{:?} in {} left the lock outdated",
             args,
             dir.display()
         );

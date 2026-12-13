@@ -18,7 +18,7 @@ pub fn run(
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     // In a workspace member, the workspace's lockfile (#269)
-    let config = super::common::lockfile_owner(Config::load(&cwd)?, shell);
+    let config = super::common::lockfile_owner(Config::load(&cwd)?, shell)?;
     // The lock before, which a change of build-time code is checked against.
     let previous = Lockfile::load_existing(&config.lockfile_path)?;
 

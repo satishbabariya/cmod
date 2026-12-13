@@ -34,9 +34,11 @@ pub fn run(name: String, shell: &Shell) -> Result<(), CmodError> {
         None => None,
     };
     let still_declared = match &root {
-        Some(root) => super::resolve::resolution_manifest(root)?
-            .all_dependencies()
-            .contains_key(&name),
+        Some(root) => {
+            let manifest = super::resolve::resolution_manifest(root)?;
+            manifest.all_dependencies().contains_key(&name)
+                || manifest.build_dependencies.contains_key(&name)
+        }
         None => false,
     };
     if let (Some(mut lockfile), false) = (lockfile, still_declared) {

@@ -157,6 +157,7 @@ pub fn run(
                 .insert(dep_key.clone(), dependency);
             config.manifest.save_dependencies(&config.manifest_path)?;
             let resolved = Config::load_package(root).and_then(|ws| {
+                super::common::enter_workspace_root(&ws, shell)?;
                 let manifest = super::resolve::resolution_manifest(&ws)?;
                 let lockfile = resolver.resolve(&manifest, existing_lock.as_ref(), false, false)?;
                 super::host::check_build_tool_changes(

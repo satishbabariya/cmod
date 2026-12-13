@@ -46,7 +46,7 @@ pub fn run(
         shell,
     )?;
     // In a workspace member, the workspace's lockfile (#269)
-    let config = super::common::lockfile_owner(config, shell);
+    let config = super::common::lockfile_owner(config, shell)?;
 
     shell.status("Resolving", "dependencies...");
 
@@ -119,7 +119,9 @@ pub fn run(
 /// lockfile lacks what `cmod.toml` declares, and write it: as `cmod resolve`
 /// does, keeping what `existing` pins, with the trust database, and
 /// refusing a change to code run at build time (ADR 0006 section 9). With
-/// the build's features. Packages are fetched into `deps_dir`.
+/// the build's features; what `existing` locks that this resolution does
+/// not (another feature set's packages) is kept, pins and all, so switching
+/// features does not churn the lock. Packages are fetched into `deps_dir`.
 pub(crate) fn relock(
     config: &Config,
     manifest: &Manifest,
@@ -137,6 +139,11 @@ pub(crate) fn relock(
         &config.enabled_features,
         config.no_default_features,
     )?;
+    for pkg in &existing.packages {
+        if lockfile.find_package(&pkg.name).is_none() {
+            lockfile.packages.push(pkg.clone());
+        }
+    }
     super::host::check_build_tool_changes(config, Some(existing), &lockfile, false, shell)?;
     resolver.save_trust_db()?;
     lockfile.compute_integrity();

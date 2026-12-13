@@ -879,7 +879,8 @@ pub fn enclosing_workspace(config: &Config) -> Option<Config> {
 
 /// Whether the `cmod.toml` at `path` can be trusted as `reference`'s
 /// workspace: a regular file, not a link, owned by `reference`'s owner, in
-/// a directory that owner owns and others cannot write to, so no one else
+/// a directory that owner owns and no group or other user can write to, so
+/// no one else
 /// can put it there or swap it after this check. Always on platforms
 /// without Unix owners.
 fn owned_like(path: &Path, reference: &Path) -> bool {
@@ -897,7 +898,7 @@ fn owned_like(path: &Path, reference: &Path) -> bool {
                     && file.uid() == owner
                     && dir.is_dir()
                     && dir.uid() == owner
-                    && dir.mode() & 0o002 == 0
+                    && dir.mode() & 0o022 == 0
             }
             _ => false,
         }
@@ -910,18 +911,28 @@ fn owned_like(path: &Path, reference: &Path) -> bool {
 }
 
 /// `config`, or for a workspace member its workspace's: the package whose
-/// lockfile `cmod resolve` and `cmod update` write (#269).
-pub fn lockfile_owner(config: Config, shell: &Shell) -> Config {
+/// lockfile `cmod resolve` and `cmod update` write (#269). For a member,
+/// the process moves to the workspace root, as if run there: the resolver
+/// reads the root manifest's path dependencies from the directory it runs
+/// in.
+pub fn lockfile_owner(config: Config, shell: &Shell) -> Result<Config, CmodError> {
     match enclosing_workspace(&config) {
         Some(ws) => {
-            shell.verbose(
-                "Workspace",
-                format!("{} (its cmod.lock)", ws.root.display()),
-            );
-            ws
+            enter_workspace_root(&ws, shell)?;
+            Ok(ws)
         }
-        None => config,
+        None => Ok(config),
     }
+}
+
+/// Run from the root of the workspace `ws`, as [`lockfile_owner`] does.
+pub fn enter_workspace_root(ws: &Config, shell: &Shell) -> Result<(), CmodError> {
+    shell.verbose(
+        "Workspace",
+        format!("{} (its cmod.lock)", ws.root.display()),
+    );
+    std::env::set_current_dir(&ws.root)?;
+    Ok(())
 }
 
 /// The directory of a path dependency declared as `path` by the package in

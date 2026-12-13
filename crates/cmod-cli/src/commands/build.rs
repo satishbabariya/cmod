@@ -2722,10 +2722,12 @@ fn resolved_lockfile(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lo
     if dry_run && !config.lockfile_path.exists() {
         return Ok(Lockfile::new());
     }
-    ensure_resolved(config, shell)
+    ensure_resolved(config, shell, dry_run)
 }
 
-fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError> {
+/// The build's lockfile, resolved when there is none or when it lacks what
+/// `cmod.toml` declares; a `dry_run` never writes it.
+fn ensure_resolved(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lockfile, CmodError> {
     // Check for vendored dependencies
     let vendor_dir = config.root.join("vendor");
     let vendor_config = vendor_dir.join("config.toml");
@@ -2757,12 +2759,10 @@ fn ensure_resolved(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError
             // `cmod.toml` declares what the lockfile lacks: a dependency
             // added by hand, or in a workspace member. Resolve again, as
             // `cmod resolve` would, keeping what the lockfile pins.
-            // Offline, resolving could not fetch: say so, and build with
-            // the lockfile as it is
-            Err(CmodError::LockfileOutdated) if !config.locked && config.offline => {
-                shell.warn(
-                    "cmod.lock lacks what cmod.toml declares; run `cmod resolve` when online",
-                );
+            // Offline, resolving could not fetch, and a dry run writes
+            // nothing: say so, and build with the lockfile as it is
+            Err(CmodError::LockfileOutdated) if !config.locked && (config.offline || dry_run) => {
+                shell.warn("cmod.lock lacks what cmod.toml declares; run `cmod resolve`");
                 Ok(lockfile)
             }
             Err(CmodError::LockfileOutdated) if !config.locked => {
