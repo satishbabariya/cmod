@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.17] - 2026-12-13
+
+A fix for builds that compile the standard library module: its BMIs now reach only the packages with the build's language standard. The release gate's llvm-tblgen check now also builds LLVM's llvm-as, verify-uselistorder and opt with this cmod (56 library packages, with the AArch64 backend), compares what they write with CMake's build on Windows, Linux and macOS, and runs about 2,500 of upstream's tests with them.
+
 ### Fixed
 
 - **The standard library module's BMIs go only to packages with the build's language standard** (ADR 0009). Once a build had compiled the module, every later compile got its BMIs, a C++17 package among them, where MSVC is given `/reference std=...` built for C++20. Packages with another standard never get them now, whatever was built before them.
