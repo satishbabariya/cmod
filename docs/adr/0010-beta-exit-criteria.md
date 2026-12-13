@@ -128,7 +128,7 @@ Where no check exists yet, adding one is part of the criterion.
 
 | # | Criterion | Check | Today |
 |---|---|---|---|
-| B1 | An older cmod refuses a newer format. A `cmod.lock` whose `version` is newer than this cmod knows, or that has a key it does not know, is an error that names the release needed. An unknown top-level table in `cmod.toml` is an error that names the nearest known table. | Unit tests in `cmod-core`, and a `release-smoke.sh` step with each | **Not met**: both accepted by alpha.18 |
+| B1 | An older cmod refuses a newer format. A `cmod.lock` whose `version` is newer than this cmod knows, or that has a key it does not know, is an error that says a newer cmod wrote it and names this one's version. Commands that write the lockfile fail the same way, instead of replacing it. An unknown top-level table in `cmod.toml` is an error that names the nearest known table. | Unit tests in `cmod-core`, and a `release-smoke.sh` step with each | **Not met**: both accepted by alpha.18 |
 | B2 | Upgrading keeps a project building. A project resolved by the previous release builds `--locked` with the new one, and its lockfile is not rewritten. | No check yet. Add a fixture project with a lockfile written by the previous release, which `release-smoke.sh` builds `--locked`. Each beta replaces the fixture with its own. | **Not met** |
 | B3 | Every promised command (section 2) runs on the release binary. | No check yet. `release-smoke.sh` runs each, and a test fails if the script stops running one. | **Partly met**: 12 of 29 run today |
 | B4 | Experimental features say so (section 3). | No check yet. An integration test of `--help` and of the warning. | **Not met** |
