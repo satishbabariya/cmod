@@ -2,7 +2,7 @@
 
 cmod projects are configured through a `cmod.toml` manifest file at the project root. This document covers every available section and field.
 
-A top-level key that is not one of the sections below is an error when the manifest is loaded, so a misspelt section is not silently ignored: `[bulid]` fails with "`bulid` is not a key of cmod.toml (did you mean `build`?)".
+A key that is not one of those documented below is an error when the manifest is loaded, at the top level or inside a section, so a misspelt key is not silently ignored. `[bulid]` fails with "`bulid` is not a key of cmod.toml (did you mean `build`?)", and `typ = "binary"` in `[build]` with "unknown field `typ`, expected one of ... (did you mean `type`?)". Only the tables whose keys are yours, such as `[features]`, `[configure]`, the dependency tables and `[metadata.links]`, take any key.
 
 | Table | What it holds |
 |---|---|

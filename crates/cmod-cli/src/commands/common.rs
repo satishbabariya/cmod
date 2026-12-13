@@ -18,6 +18,27 @@ use cmod_core::types::{sanitize_package_name_for_path, Profile};
 
 /// Print a manifest's notes about `[target.*]` keys that still work but
 /// should change, such as the deprecated `target_os = "darwin"`.
+/// `[build] optimization` wins over the profile, so `optimization =
+/// "debug"` makes a `--release` build compile as a debug one. `cmod init`
+/// wrote that line before 0.1.0-alpha.19 (#246): say so when it applies.
+pub fn warn_optimization_override(
+    shell: &Shell,
+    manifest: &Manifest,
+    manifest_path: &Path,
+    profile: Profile,
+) {
+    use cmod_core::types::OptimizationLevel;
+    let pinned = manifest.build.as_ref().and_then(|b| b.optimization);
+    if profile == Profile::Release && pinned == Some(OptimizationLevel::Debug) {
+        shell.warn(format!(
+            "{}: `[build] optimization = \"debug\"` overrides --release, so this build \
+             compiles without optimization and without NDEBUG. Remove the line to let the \
+             profile decide (`cmod init` wrote it before 0.1.0-alpha.19)",
+            manifest_path.display()
+        ));
+    }
+}
+
 pub fn warn_cfg(shell: &Shell, manifest: &Manifest, manifest_path: &Path) {
     let warnings = manifest.cfg_warnings();
     if warnings.is_empty() {

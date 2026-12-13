@@ -92,7 +92,11 @@ rm cmod.lock lock.before
 printf '\n[bulid]\nlto = true\n' >> cmod.toml
 if "$CMOD" build > build.log 2>&1; then fail "cmod build accepted a [bulid] table"; fi
 grep -q 'did you mean `build`' build.log || { cat build.log; fail "no suggestion for [bulid]"; }
-echo "ok: an unknown table in cmod.toml is refused"
+sed -i.bak '/^\[bulid\]$/,$d' cmod.toml && rm -f cmod.toml.bak
+sed -i.bak 's/^type = "binary"$/typ = "binary"/' cmod.toml && rm -f cmod.toml.bak
+if "$CMOD" build > build.log 2>&1; then fail "cmod build accepted [build] typ"; fi
+grep -q 'did you mean `type`' build.log || { cat build.log; fail "no suggestion for typ"; }
+echo "ok: an unknown table, or key in a table, in cmod.toml is refused"
 cd "$WORK"
 
 step "a workspace"

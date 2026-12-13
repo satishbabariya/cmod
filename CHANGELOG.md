@@ -10,10 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **An older cmod refuses files a newer one wrote** (ADR 0010, B1). A `cmod.lock` whose format `version` is newer than this cmod reads, or that has a key it does not know, fails to load (exit code 2) with an error that says a newer cmod wrote it and names this cmod's version. Before, it was read without a word, and `cmod resolve`, `add`, `update` and `remove` treated a lockfile they could not read as missing and replaced it. Those commands, and `build`, `test` and `compile-commands`, now stop at such a lockfile.
-- **An unknown top-level key in `cmod.toml` is an error** (ADR 0010, B1), naming the nearest known key when it looks like a typo: `[bulid]` fails with "`bulid` is not a key of cmod.toml (did you mean `build`?)". It was ignored. A swap of two adjacent letters now counts as one edit for every "did you mean" suggestion, `cfg` keys included.
+- **An unknown key in `cmod.toml` is an error** (ADR 0010, B1), naming the nearest known key when it looks like a typo. At the top level, `[bulid]` fails with "`bulid` is not a key of cmod.toml (did you mean `build`?)". Inside a section, `typ = "binary"` in `[build]` or `brnach` in a dependency table fails with "unknown field `typ`, expected one of ... (did you mean `type`?)" (#248). Both were ignored. A swap of two adjacent letters now counts as one edit for every "did you mean" suggestion, `cfg` keys included.
 
 ### Fixed
 
+- **`cmod build --release` of a project made by `cmod init` is optimised** (#246). `init` wrote `[build] optimization = "debug"`, which wins over the profile, so a release build compiled with `-g -O0` and without `NDEBUG`. `init` no longer writes it, and `--release` warns when a manifest still pins `optimization = "debug"`; remove the line to let the profile decide.
 - The full example in the schema reference quotes its git dependency names (`"github.com/fmtlib/fmt" = ...`), so it is valid TOML.
 
 ## [0.1.0-alpha.18] - 2026-12-13

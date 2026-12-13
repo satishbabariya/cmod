@@ -46,6 +46,12 @@ pub fn run(
     } else {
         Profile::Debug
     };
+    super::common::warn_optimization_override(
+        shell,
+        &config.manifest,
+        &config.manifest_path,
+        config.profile,
+    );
     config.locked = locked;
     let no_hooks = no_hooks || dry_run.is_some();
     // Present tense for what a dry run does instead of building.
@@ -1774,7 +1780,9 @@ fn build_workspace(
     let ws = WorkspaceManager::load(&config.root)?;
     // The root's notes were printed when it was loaded.
     for member in ws.members.iter().filter(|m| m.path != config.root) {
-        super::common::warn_cfg(shell, &member.manifest, &member.path.join("cmod.toml"));
+        let path = member.path.join("cmod.toml");
+        super::common::warn_cfg(shell, &member.manifest, &path);
+        super::common::warn_optimization_override(shell, &member.manifest, &path, config.profile);
     }
 
     shell.status(

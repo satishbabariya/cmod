@@ -35,8 +35,9 @@ What alpha.18 does today, checked on 2026-12-13 with the published binary:
   with `version = 99` and an unknown key builds with `--locked` and exits
   0. Only `cmod verify` looks at `version`, and it only warns.
 - **A misspelled top-level manifest table is ignored.** `[bulid]` is
-  accepted and does nothing. Misspelled keys inside `[build]` or a
-  `[target.*]` table are already errors (alpha.18 made the latter one).
+  accepted and does nothing. A misspelled key inside a `[target.*]` table
+  is an error since alpha.18. Inside `[build]`, `[test]` and the other
+  tables, one is still ignored (#248).
 - **The release gates run only some of the commands.** The scripts run
   `init`, `add`, `build`, `run`, `test`, `deps`, `compile-commands`,
   `emit-cmake`, `verify`, `audit` and `sbom` on the release binary.
@@ -130,7 +131,7 @@ Where no check exists yet, adding one is part of the criterion.
 
 | # | Criterion | Check | Today |
 |---|---|---|---|
-| B1 | An older cmod refuses a newer format. A `cmod.lock` whose `version` is newer than this cmod knows, or that has a key it does not know, is an error that says a newer cmod wrote it and names this one's version. Commands that write the lockfile fail the same way, instead of replacing it. An unknown top-level table in `cmod.toml` is an error that names the nearest known table. | Unit tests in `cmod-core`, and a `release-smoke.sh` step with each | **Not met**: both accepted by alpha.18 |
+| B1 | An older cmod refuses a newer format. A `cmod.lock` whose `version` is newer than this cmod knows, or that has a key it does not know, is an error that says a newer cmod wrote it and names this one's version. Commands that write the lockfile fail the same way, instead of replacing it. An unknown key in `cmod.toml`, at the top level or inside a table (#248), is an error that names the nearest known key. | Unit tests in `cmod-core`, and a `release-smoke.sh` step with each | **Not met**: both accepted by alpha.18 |
 | B2 | Upgrading keeps a project building. A project resolved by the previous release builds `--locked` with the new one, and its lockfile is not rewritten. | No check yet. Add a fixture project with a lockfile written by the previous release, which `release-smoke.sh` builds `--locked`. Each beta replaces the fixture with its own. | **Not met** |
 | B3 | Every promised command (section 2) runs on the release binary. | No check yet. `release-smoke.sh` runs each, and a test fails if the script stops running one. | **Partly met**: 11 of 29 run today |
 | B4 | Experimental features say so (section 3). | No check yet. An integration test of `--help` and of the warning. | **Not met** |

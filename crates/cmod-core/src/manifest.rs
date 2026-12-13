@@ -164,6 +164,40 @@ pub const MANIFEST_KEYS: &[&str] = &[
     "generate",
 ];
 
+/// Serde names an unknown key as "unknown field `typ`, expected one of
+/// `type`, ...": add the nearest expected key when it looks like a typo.
+fn suggest_known_field(message: &str) -> String {
+    const MARK: &str = "unknown field `";
+    let Some(start) = message.find(MARK) else {
+        return message.to_string();
+    };
+    let after = start + MARK.len();
+    // The field name, up to its closing backtick; a quoted TOML key may hold
+    // a newline or a backtick, so anything unexpected leaves the message as
+    // it is.
+    let Some(end) = message[after..].find('`').map(|e| after + e) else {
+        return message.to_string();
+    };
+    let field = &message[after..end];
+    if field.contains('\n') {
+        return message.to_string();
+    }
+    let line_end = message[end..].find('\n').map_or(message.len(), |e| end + e);
+    let Some(list) = message.get(end + 1..line_end) else {
+        return message.to_string();
+    };
+    let expected: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
+    match crate::cfg::suggest(field, &expected) {
+        Some(near) => format!(
+            "{} (did you mean `{}`?){}",
+            &message[..line_end],
+            near,
+            &message[line_end..]
+        ),
+        None => message.to_string(),
+    }
+}
+
 /// The keys a `[target.*]` table may have.
 pub const TARGET_KEYS: &[&str] = &["dependencies", "build", "configure", "generate"];
 
@@ -760,6 +794,7 @@ pub const TARGET_BUILD_KEYS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Package {
     pub name: String,
     pub version: String,
@@ -778,13 +813,14 @@ pub struct Package {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Module {
     pub name: String,
     pub root: PathBuf,
 }
 
 /// A dependency can be specified as a simple version string or an expanded table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Dependency {
     /// Simple version string: `"^1.2"`
@@ -793,7 +829,28 @@ pub enum Dependency {
     Detailed(DetailedDependency),
 }
 
+/// A string is a version requirement; a table is read strictly, so an
+/// unknown key in it is named (an untagged enum would only say that no form
+/// matched).
+impl<'de> Deserialize<'de> for Dependency {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match toml::Value::deserialize(deserializer)? {
+            toml::Value::String(version) => Ok(Dependency::Simple(version)),
+            value @ toml::Value::Table(_) => value
+                .try_into::<DetailedDependency>()
+                .map(Dependency::Detailed)
+                .map_err(|e| D::Error::custom(e.message())),
+            other => Err(D::Error::custom(format!(
+                "a dependency is a version requirement (\"^1.2\") or a table, not a {}",
+                other.type_str()
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetailedDependency {
     #[serde(default)]
     pub version: Option<String>,
@@ -860,6 +917,7 @@ impl Dependency {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Compat {
     #[serde(default)]
     pub cpp: Option<String>,
@@ -872,6 +930,7 @@ pub struct Compat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Toolchain {
     #[serde(default)]
     pub compiler: Option<Compiler>,
@@ -888,6 +947,7 @@ pub struct Toolchain {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Build {
     #[serde(default, rename = "type")]
     pub build_type: Option<BuildType>,
@@ -1005,6 +1065,7 @@ impl Build {
 
 /// Configuration for distributed builds in cmod.toml `[build.distributed]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DistributedBuildConfig {
     /// Whether distributed builds are enabled.
     #[serde(default)]
@@ -1026,6 +1087,7 @@ pub struct DistributedBuildConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Test {
     #[serde(default)]
     pub framework: Option<String>,
@@ -1046,6 +1108,7 @@ pub struct Test {
 
 /// Formatting configuration (`[format]` section in cmod.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Format {
     /// Additional directories to format (merged with src_dirs).
     #[serde(default)]
@@ -1057,6 +1120,7 @@ pub struct Format {
 
 /// Linting configuration (`[lint]` section in cmod.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Lint {
     /// Additional directories to lint (merged with src_dirs).
     #[serde(default)]
@@ -1073,6 +1137,7 @@ pub struct Lint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Workspace {
     #[serde(default)]
     pub name: Option<String>,
@@ -1098,6 +1163,7 @@ pub struct Workspace {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Cache {
     #[serde(default)]
     pub local_path: Option<PathBuf>,
@@ -1127,6 +1193,7 @@ pub struct Cache {
 
 /// Project metadata for discoverability and documentation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Metadata {
     #[serde(default)]
     pub category: Option<String>,
@@ -1142,6 +1209,7 @@ pub struct Metadata {
 
 /// IDE integration configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Ide {
     /// LSP server mode: "auto", "on", "off".
     #[serde(default)]
@@ -1159,6 +1227,7 @@ pub struct Ide {
 
 /// Plugin entry in the `[plugins]` section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginEntry {
     /// Path to the plugin directory or executable.
     #[serde(default)]
@@ -1173,6 +1242,7 @@ pub struct PluginEntry {
 /// Used to track ABI compatibility between modules and detect breaking
 /// changes during dependency resolution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AbiConfig {
     /// ABI version string for this module (e.g., "1.0").
     /// Bumped when ABI-breaking changes are made.
@@ -1197,6 +1267,7 @@ pub struct AbiConfig {
 
 /// Security configuration for the project.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Security {
     /// Signing configuration (GPG key ID, SSH key path, etc.).
     #[serde(default)]
@@ -1262,6 +1333,7 @@ impl Security {
 
 /// Publish configuration for distributing the module.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Publish {
     /// Target registry (Git URL or custom server).
     #[serde(default)]
@@ -1282,6 +1354,7 @@ pub struct Publish {
 /// Shell commands executed at specific points in the build lifecycle.
 /// Hooks run in the project root directory and fail the build on non-zero exit.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Hooks {
     /// Command to run before building starts.
     #[serde(default, rename = "pre-build")]
@@ -2013,7 +2086,8 @@ impl Manifest {
         if !unknown.is_empty() {
             return Err(invalid(unknown.join("\n")));
         }
-        toml::from_str(content).map_err(|e: toml::de::Error| invalid(e.to_string()))
+        toml::from_str(content)
+            .map_err(|e: toml::de::Error| invalid(suggest_known_field(&e.to_string())))
     }
 
     /// Check every `[target.*]` key, reporting all problems at once:
@@ -2723,7 +2797,8 @@ pub fn default_manifest(name: &str) -> Manifest {
         }),
         build: Some(Build {
             build_type: Some(BuildType::Binary),
-            optimization: Some(OptimizationLevel::Debug),
+            // No `optimization`: it would override the profile, so a
+            // `--release` build would compile as a debug one (#246).
             lto: Some(false),
             parallel: Some(true),
             incremental: Some(true),
@@ -5608,5 +5683,80 @@ json = "^3""#,
         if let Err(CmodError::InvalidManifest { reason }) = Manifest::from_str(example) {
             assert!(!reason.contains("is not a key of cmod.toml"), "{reason}");
         }
+    }
+
+    /// #246: `cmod init` leaves optimization to the profile, so a
+    /// `--release` build of a new project is optimised.
+    #[test]
+    fn test_default_manifest_does_not_pin_optimization() {
+        let manifest = default_manifest("hello");
+        assert_eq!(manifest.build.as_ref().unwrap().optimization, None);
+        assert!(!manifest.to_toml_string().unwrap().contains("optimization"));
+    }
+
+    /// ADR 0010, B1 (#248): an unknown key inside a table is an error too,
+    /// with the nearest key when it looks like a typo.
+    #[test]
+    fn test_unknown_keys_inside_tables_are_an_error() {
+        let err = load_err(&manifest_with("[build]\ntyp = \"binary\""));
+        assert!(err.contains("unknown field `typ`"), "{err}");
+        assert!(err.contains("(did you mean `type`?)"), "{err}");
+        let err = load_err(&manifest_with("[test]\nframwork = \"catch2\""));
+        assert!(err.contains("unknown field `framwork`"), "{err}");
+        assert!(err.contains("(did you mean `framework`?)"), "{err}");
+        // Nothing close: no suggestion, the expected keys are listed.
+        let err = load_err(&manifest_with("[toolchain]\nwarnings = true"));
+        assert!(
+            err.contains("unknown field `warnings`, expected one of"),
+            "{err}"
+        );
+        assert!(!err.contains("did you mean"), "{err}");
+        // In a nested table.
+        let err = load_err(&manifest_with("[build.distributed]\nworkerz = []"));
+        assert!(err.contains("unknown field `workerz`"), "{err}");
+    }
+
+    /// A dependency table is read strictly: the unknown key is named, not
+    /// "did not match any variant".
+    #[test]
+    fn test_unknown_dependency_keys_are_an_error() {
+        let err = load_err(&manifest_with(
+            "[dependencies]\nfmt = { git = \"https://github.com/fmtlib/fmt\", brnach = \"main\" }",
+        ));
+        assert!(err.contains("unknown field `brnach`"), "{err}");
+        assert!(err.contains("(did you mean `branch`?)"), "{err}");
+        let err = load_err(&manifest_with("[dependencies]\nfmt = 10"));
+        assert!(
+            err.contains(
+                "a dependency is a version requirement (\"^1.2\") or a table, not a integer"
+            ),
+            "{err}"
+        );
+        // Both forms still load.
+        let m = Manifest::from_str(&manifest_with(
+            "[dependencies]\na = \"^1.0\"\nb = { path = \"b\" }",
+        ))
+        .unwrap();
+        assert!(matches!(m.dependencies["a"], Dependency::Simple(_)));
+        assert!(matches!(m.dependencies["b"], Dependency::Detailed(_)));
+    }
+
+    /// A quoted key may hold a newline or a backtick: the error is reported
+    /// as it is, without a suggestion, and nothing panics.
+    #[test]
+    fn test_unknown_keys_with_odd_names_are_reported() {
+        for key in ["\"a\\nb\"", "\"ty`pe\"", "\"`\"", "\"\""] {
+            let err = load_err(&manifest_with(&format!("[build]\n{} = 1", key)));
+            assert!(err.contains("unknown field"), "{key}: {err}");
+        }
+        assert_eq!(
+            suggest_known_field("unknown field `a\nb`, expected `b`"),
+            "unknown field `a\nb`, expected `b`"
+        );
+        assert_eq!(suggest_known_field("unknown field `x"), "unknown field `x");
+        assert_eq!(
+            suggest_known_field("unknown field `typ`, expected one of `type`, `lto`\nmore"),
+            "unknown field `typ`, expected one of `type`, `lto` (did you mean `type`?)\nmore"
+        );
     }
 }
