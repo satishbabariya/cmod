@@ -4754,6 +4754,81 @@ fn test_real_consent_a_refused_update_runs_no_new_step() {
     assert_eq!(run_app(&app), "mul=2");
 }
 
+/// ADR 0008, #233: `a` declares `b` only for another platform, and the
+/// root uses `b` directly, so `b` is built. The lock's edges are the union
+/// of `a`'s target blocks: `b`'s `public_defines` used to reach `a`'s
+/// compile all the same. A package that gets them fails with `#error`.
+#[test]
+fn test_real_git_public_defines_skip_a_dependency_for_another_platform() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let b = tmp.path().join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[("b.cpp", "int b_f() { return 2; }\n")],
+        &[],
+    );
+    let manifest = fs::read_to_string(b.join("cmod.toml")).unwrap();
+    fs::write(
+        b.join("cmod.toml"),
+        format!("{manifest}public_defines = [\"B_ON\"]\n"),
+    )
+    .unwrap();
+    tag_v1(&b);
+    let a = tmp.path().join("a");
+    write_package(
+        &a,
+        "a",
+        "static-lib",
+        &[(
+            "a.cpp",
+            "#ifdef B_ON\n#error \"b's definitions reached a package that does not use b here\"\n\
+             #endif\nint a_f() { return 1; }\n",
+        )],
+        &[],
+    );
+    let other = if cfg!(windows) { "unix" } else { "windows" };
+    let manifest = fs::read_to_string(a.join("cmod.toml")).unwrap();
+    fs::write(
+        a.join("cmod.toml"),
+        format!(
+            "{manifest}\n[target.'cfg({other})'.dependencies]\n{}\n",
+            git_dep("b", &b)
+        ),
+    )
+    .unwrap();
+    tag_v1(&a);
+    let root = tmp.path().join("root");
+    write_package(
+        &root,
+        "root",
+        "binary",
+        &[(
+            "main.cpp",
+            "#ifndef B_ON\n#error \"B_ON did not reach the root\"\n#endif\n\
+             int a_f();\nint b_f();\nint main() { return a_f() + b_f() == 3 ? 0 : 1; }\n",
+        )],
+        &[git_dep("a", &a), git_dep("b", &b)],
+    );
+
+    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(root.join("cmod.lock")).unwrap();
+    assert!(
+        lock.contains("deps = [\"b\"]"),
+        "a's edge to b is not locked:\n{lock}"
+    );
+    let run = Command::new(root.join("build/debug/root"))
+        .status()
+        .unwrap();
+    assert!(run.success());
+}
+
 /// ADR 0008: `b`'s `public_defines` reach `a`'s compile and, through `a`,
 /// the root's, git packages all; `b` compiles with them too. A package
 /// that does not see them fails with `#error`. `z`, which the root also

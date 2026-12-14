@@ -1359,8 +1359,12 @@ fn build_vendored_dependencies(
         // And the defines and flags it passes to them (ADR 0008): its own,
         // then those of the packages it uses. Its own compile gets these,
         // not those of other packages that happen to be built before it.
+        // The lock's edges are the union of the package's target blocks:
+        // only those it declares for this build's target pass theirs on
+        // (#233).
+        let declared = dep_config.manifest.dependencies_for(&dep_pkg.cfg);
         let mut public = super::common::public_flags(&dep_config, &dep_pkg.build);
-        for dep in &pkg.deps {
+        for dep in pkg.deps.iter().filter(|d| declared.contains_key(*d)) {
             if let Some(flags) = public_of.get(dep) {
                 super::common::add_flags(&mut public, flags);
             }

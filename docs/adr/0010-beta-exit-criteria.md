@@ -147,7 +147,7 @@ Where no check exists yet, adding one is part of the criterion.
 |---|---|---|
 | #231 MSVC never uses `cl /scanDependencies` | Yes | MSVC builds read imports from the source text, which misses imports behind `#if`. The graph can be wrong for a promised toolchain. |
 | #232 compile-commands has no std BMI through a path dependency | Yes | `compile-commands` is promised, and its entries are wrong for that project shape. |
-| #233 public settings from a dependency declared for another platform | Yes | Fixing it adds per-target edges to the lockfile, a format change best made before B1's promise. |
+| #233 public settings from a dependency declared for another platform | Yes | It was expected to need per-target edges in the lockfile, a format change best made before B1's promise. It did not: the build reads the package's own `cmod.toml` for the target's edges, and the format is unchanged. |
 | #234 a setting for the Windows subsystem | No | It is a new key; adding one later breaks nothing. |
 | #236 a library compiled twice for host tools | No | The output is correct; the cost is time. |
 | #52 VS Code Marketplace | No | It waits on a publisher account, and `lsp` is experimental. |
@@ -166,7 +166,7 @@ It stays on the validation track (#22), and beta does not wait for it.
 
 - The release after the last criterion is met is `v0.1.0-beta.1`, through
   the same gate as every alpha, plus the checks added for B1–B4, B8 and B9.
-- B1 and #233 change the formats, so they land before beta. After beta, a
+- B1 changes the formats, so it lands before beta (#233 turned out not to). After beta, a
   lockfile change is a `version` bump that an older cmod reports.
 - Experimental commands stay in the binary. Labelling them costs one line of
   output, and the users who depend on them today keep them.
