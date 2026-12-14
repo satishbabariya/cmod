@@ -208,7 +208,8 @@ Set `framework = "custom"` (or omit the field) for any other framework or hand-w
 - `cmod resolve` locks them in `cmod.lock` with the rest of the graph, and `cmod --locked` checks they are there.
 - `cmod build` and `cmod run` never build or link them, and the package's own sources never see their headers or defines.
 - `cmod test` builds them after the package, and gives each test their modules, include directories, `public_defines` and `public_flags` (ADR 0008), and links their libraries and the system libraries they name (ADR 0007).
-- A package that depends on yours does not resolve your dev-dependencies.
+- A package that depends on yours does not resolve your dev-dependencies, and `cmod sbom` marks them `excluded`, as it does tools.
+- A package listed in both `[dependencies]` and `[dev-dependencies]` is one package, built as `[dependencies]` declares it: features only the `[dev-dependencies]` entry asks for are not used, and a warning says so.
 
 In a workspace, each member's dev-dependencies are locked in the workspace's `cmod.lock` (a path is relative to the member, as in `[dependencies]`), and reach that member's tests only.
 

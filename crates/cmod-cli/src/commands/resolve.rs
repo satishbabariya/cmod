@@ -284,9 +284,21 @@ fn add_dev_dependencies(
 /// members (or the root) declaring one build-dependency differently is an
 /// error naming both: the lock holds one package per name.
 pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError> {
+    combined_manifest(config, true)
+}
+
+/// [`resolution_manifest`] without `[dev-dependencies]`: what the package,
+/// or the workspace, ships (`cmod sbom`).
+pub(crate) fn shipped_manifest(config: &Config) -> Result<Manifest, CmodError> {
+    combined_manifest(config, false)
+}
+
+fn combined_manifest(config: &Config, dev: bool) -> Result<Manifest, CmodError> {
     if !config.manifest.is_workspace() {
         let mut manifest = config.manifest.clone();
-        add_dev_dependencies(&mut manifest, &config.manifest, "the package")?;
+        if dev {
+            add_dev_dependencies(&mut manifest, &config.manifest, "the package")?;
+        }
         return Ok(manifest);
     }
     let ws = WorkspaceManager::load(&config.root)?;
@@ -294,13 +306,15 @@ pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError
     combined.dependencies = ws.all_dependencies()?;
     // Every member's `[dev-dependencies]`, and the root's, for their tests
     // (#256): rebased below with the other path dependencies
-    add_dev_dependencies(&mut combined, &config.manifest, "the workspace root")?;
-    for member in &ws.members {
-        add_dev_dependencies(
-            &mut combined,
-            &member.manifest,
-            &format!("member '{}'", member.name),
-        )?;
+    if dev {
+        add_dev_dependencies(&mut combined, &config.manifest, "the workspace root")?;
+        for member in &ws.members {
+            add_dev_dependencies(
+                &mut combined,
+                &member.manifest,
+                &format!("member '{}'", member.name),
+            )?;
+        }
     }
     // The root's own `[dependencies]`, which the workspace build gives
     // every member, whether the root is a member or not

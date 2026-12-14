@@ -1680,15 +1680,18 @@ impl BuildPackages {
         })
     }
 
-    /// The packages of `lockfile` the build uses, dependencies first: every
-    /// package but those only another target needs
-    /// ([`DependencyWalk::inactive`]). `lockfile` is the build's, or a path
+    /// The packages of `lockfile` the build uses, dependencies first: those
+    /// the walk reached, but not those only another target needs
+    /// ([`DependencyWalk::inactive`]). A package no manifest it read
+    /// declares is left out: in a workspace member, whose lockfile is the
+    /// workspace's (#271), another member's dependencies and
+    /// dev-dependencies (#256). `lockfile` is the build's, or a path
     /// dependency's own, which is filtered by the same walk.
     pub fn packages<'a>(&self, lockfile: &'a Lockfile) -> Vec<&'a LockedPackage> {
         let inactive = self.walk.inactive(lockfile);
         topo_sort_packages(&lockfile.packages)
             .into_iter()
-            .filter(|pkg| !inactive.contains(&pkg.name))
+            .filter(|pkg| self.walk.active.contains(&pkg.name) && !inactive.contains(&pkg.name))
             .collect()
     }
 
@@ -2870,7 +2873,9 @@ mod tests {
             names.sort();
             names
         };
-        assert_eq!(short(picked.packages(&lock)), ["base", "orphan"]);
+        // `orphan`, which no manifest the walk read declares (another
+        // workspace member's, #271, or a dev-dependency, #256), is left out
+        assert_eq!(short(picked.packages(&lock)), ["base"]);
 
         let base = lock.find_package("github.com/acme/base").unwrap();
         let found = picked

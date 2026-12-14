@@ -527,6 +527,10 @@ fn compile_tests(
 
     // Git dependencies (from lockfile)
     let (deps_config, deps_pkg) = built.deps;
+    let mut prebuilt = super::build::Prebuilt {
+        artifacts: super::common::DepArtifacts::default(),
+        names: Default::default(),
+    };
     if let Some(lockfile) =
         cmod_core::lockfile::Lockfile::load_existing(&deps_config.lockfile_path)?
     {
@@ -536,6 +540,13 @@ fn compile_tests(
             &lockfile,
             backend.bmi_extension(),
         )?;
+        prebuilt.names = deps_pkg
+            .packages
+            .packages(&lockfile)
+            .into_iter()
+            .map(|p| p.name.clone())
+            .collect();
+        prebuilt.artifacts = dep_artifacts.clone();
         link.merge(&dep_artifacts.link);
         super::common::add_flags(&mut public, &dep_artifacts.compile_flags);
 
@@ -555,6 +566,7 @@ fn compile_tests(
     // Its `[dev-dependencies]`, built for its tests only (#256)
     let dev = super::build::build_dev_dependencies(
         config,
+        &prebuilt,
         &opts.features,
         opts.no_default_features,
         opts.locked,

@@ -2228,6 +2228,17 @@ fn test_real_git_dev_dependencies_are_locked_and_built_for_tests_only() {
     )
     .unwrap();
     tag_v1(&checker);
+    // A regular dependency the test pass must not compile again, though
+    // `checker` comes before it
+    let dreg = tmp.path().join("dreg");
+    write_package(
+        &dreg,
+        "dreg",
+        "static-lib",
+        &[("dreg.cpp", "int dreg_f() { return 0; }\n")],
+        &[],
+    );
+    tag_v1(&dreg);
     let lib = tmp.path().join("lib");
     write_package(
         &lib,
@@ -2236,9 +2247,9 @@ fn test_real_git_dev_dependencies_are_locked_and_built_for_tests_only() {
         &[(
             "lib.cpp",
             "#ifdef CHECKER_ON\n#error \"a dev-dependency reached the library's build\"\n#endif\n\
-             int lib_f() { return 2; }\n",
+             int dreg_f();\nint lib_f() { return 2 + dreg_f(); }\n",
         )],
-        &[],
+        &[git_dep("dreg", &dreg)],
     );
     let manifest = fs::read_to_string(lib.join("cmod.toml")).unwrap();
     fs::write(
@@ -2268,6 +2279,21 @@ fn test_real_git_dev_dependencies_are_locked_and_built_for_tests_only() {
     }
     let output = run_cmod_with_local_git(&lib, &["--locked", "resolve", "--untrusted"]);
     assert!(output.status.success(), "{}", stderr(&output));
+    // The SBOM lists them as locked but not shipped
+    let output = run_cmod_with_local_git(&lib, &["sbom"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let bom: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let scope = |name: &str| {
+        bom["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .map(|c| c["scope"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(scope("checker").as_deref(), Some("excluded"), "{bom}");
+    assert_eq!(scope("inner").as_deref(), Some("excluded"), "{bom}");
+    assert_eq!(scope("dreg").as_deref(), Some(""), "{bom}");
 
     // A package that uses `lib` does not lock what `lib` tests with
     let manifest = fs::read_to_string(lib.join("cmod.toml")).unwrap();
@@ -2310,6 +2336,21 @@ fn test_real_git_dev_dependencies_are_locked_and_built_for_tests_only() {
         stderr(&output)
     );
 
+    // Testing again compiles nothing: the regular dependency is not built
+    // again with the dev-dependency's headers
+    let output = run_cmod_with_local_git_and_llvm(&lib, &["test", "--untrusted", "-v"]);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let log = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        !log.contains("Compiled"),
+        "a second test compiled again:\n{log}"
+    );
+
     let output = run_cmod_with_local_git_and_llvm(&lib, &["build", "--untrusted"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let log = format!("{}{}", stdout(&output), stderr(&output));
@@ -2317,6 +2358,131 @@ fn test_real_git_dev_dependencies_are_locked_and_built_for_tests_only() {
         !log.contains("Compiled") && !log.contains("Linked"),
         "testing changed the package's build:\n{log}"
     );
+}
+
+/// In a workspace a member's tests get its own dev-dependencies only
+/// (#256), at the root and in the member, and a build in a member uses
+/// its own git packages only (#271), though the workspace's `cmod.lock`
+/// holds every member's. `b` has a regular dependency and a
+/// dev-dependency, each with a public define. (A build at the root still
+/// gives every member every member's git packages: #278.)
+#[test]
+fn test_real_git_workspace_member_gets_only_its_own_packages() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let lib_with_define = |name: &str, define: &str| {
+        let dir = tmp.path().join(name);
+        write_package(
+            &dir,
+            name,
+            "static-lib",
+            &[(
+                &format!("{name}.cpp"),
+                &format!("int {name}_f() {{ return 1; }}\n"),
+            )],
+            &[],
+        );
+        fs::create_dir_all(dir.join("include")).unwrap();
+        fs::write(
+            dir.join(format!("include/{name}.h")),
+            format!("int {name}_f();\n"),
+        )
+        .unwrap();
+        let manifest = fs::read_to_string(dir.join("cmod.toml")).unwrap();
+        fs::write(
+            dir.join("cmod.toml"),
+            format!("{manifest}public_defines = [\"{define}\"]\n"),
+        )
+        .unwrap();
+        tag_v1(&dir);
+        dir
+    };
+    let achk = lib_with_define("achk", "A_CHK");
+    let breg = lib_with_define("breg", "B_REG");
+    let bchk = lib_with_define("bchk", "B_CHK");
+    let root = tmp.path().join("w");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        "[package]\nname = \"w\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"a\", \"b\"]\n",
+    )
+    .unwrap();
+    let not_b = "#if defined(B_CHK) || __has_include(\"bchk.h\")\n\
+                 #error \"b's dev-dependency reached a\"\n#endif\n";
+    let a = root.join("a");
+    write_package(
+        &a,
+        "a",
+        "static-lib",
+        &[("a.cpp", &format!("{not_b}int a_f() {{ return 1; }}\n"))],
+        &[],
+    );
+    let manifest = fs::read_to_string(a.join("cmod.toml")).unwrap();
+    fs::write(
+        a.join("cmod.toml"),
+        format!(
+            "{manifest}\n[dev-dependencies]\n{}\n",
+            git_dep("achk", &achk)
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(a.join("tests")).unwrap();
+    fs::write(
+        a.join("tests/a_test.cpp"),
+        format!("#include \"achk.h\"\n{not_b}int main() {{ return achk_f() == 1 ? 0 : 1; }}\n"),
+    )
+    .unwrap();
+    let b = root.join("b");
+    write_package(
+        &b,
+        "b",
+        "static-lib",
+        &[("b.cpp", "int breg_f();\nint b_f() { return breg_f(); }\n")],
+        &[git_dep("breg", &breg)],
+    );
+    let manifest = fs::read_to_string(b.join("cmod.toml")).unwrap();
+    fs::write(
+        b.join("cmod.toml"),
+        format!(
+            "{manifest}\n[dev-dependencies]\n{}\n",
+            git_dep("bchk", &bchk)
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(b.join("tests")).unwrap();
+    fs::write(
+        b.join("tests/b_test.cpp"),
+        "#include \"bchk.h\"\nint main() { return bchk_f() == 1 ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let not_breg = "#ifdef B_REG\n#error \"b's dependency reached a's own build\"\n#endif\n";
+    for (dir, args, src) in [
+        (&root, ["test", "--untrusted"], None),
+        (&a, ["build", "--untrusted"], Some(not_breg)),
+        (&a, ["test", "--untrusted"], None),
+    ] {
+        if let Some(check) = src {
+            fs::write(
+                a.join("src/a.cpp"),
+                format!("{not_b}{check}int a_f() {{ return 1; }}\n"),
+            )
+            .unwrap();
+        }
+        let output = run_cmod_with_local_git_and_llvm(dir, &args);
+        assert!(
+            output.status.success(),
+            "{args:?} in {}: {}{}",
+            dir.display(),
+            stdout(&output),
+            stderr(&output)
+        );
+    }
 }
 
 /// `root -> a -> b`, git packages where `a` calls `b`: `root` and the
