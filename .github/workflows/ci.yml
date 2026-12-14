@@ -504,4 +504,6 @@ jobs:
       - run: npm audit --audit-level=moderate
       - run: npm run lint
       - run: npm run compile
+      # The version checks that pick a cmod binary (#262), without an editor
+      - run: npm run test:unit
       - run: npx vsce package

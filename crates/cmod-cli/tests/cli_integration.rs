@@ -4316,3 +4316,20 @@ fn test_experimental_commands_say_so() {
     let promised = run(&["status"]);
     assert!(!promised.contains("experimental"), "{promised}");
 }
+
+/// #262: the VS Code extension downloads the cmod its package.json names
+/// when it finds none at least as new. It named 0.1.0-alpha.3 for fifteen
+/// releases; each release now sets it to the workspace's version.
+#[test]
+fn test_vscode_extension_wants_this_cmod() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let package: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("editors/vscode/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        package["cmod"]["binaryVersion"].as_str(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "set cmod.binaryVersion in editors/vscode/package.json to the release's version"
+    );
+}

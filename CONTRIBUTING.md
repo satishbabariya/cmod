@@ -105,6 +105,9 @@ Releases follow a branch + changelog pattern (maintainers only):
 
 1. Branch `release/vX.Y.Z`, bump the workspace `version` in `Cargo.toml`
    (regenerating `Cargo.lock`), and document the release in `CHANGELOG.md`.
+   Set `cmod.binaryVersion` in `editors/vscode/package.json` to the same
+   version: the VS Code extension downloads that cmod when it finds none at
+   least as new, and a test fails while they differ.
    That section is the GitHub release's body (`scripts/release-notes.sh`,
    which the Release workflow runs): behaviour changes, `### Changed`, come
    first, and a tag without a section is not released.

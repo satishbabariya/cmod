@@ -6,6 +6,7 @@ import * as http from 'http';
 import * as crypto from 'crypto';
 import * as cp from 'child_process';
 import { createGunzip, inflateRawSync } from 'zlib';
+import { isAtLeast } from './version';
 
 /**
  * Reads the expected cmod version from package.json.
@@ -312,23 +313,25 @@ export class BinaryManager {
         const managedPath = path.join(this.binDir, binaryName);
         if (fs.existsSync(managedPath)) {
             const version = this.getVersion(managedPath);
-            if (version && version.includes(EXPECTED_VERSION)) {
+            if (isAtLeast(version, EXPECTED_VERSION)) {
                 this.outputChannel.appendLine(`Using managed cmod binary: ${managedPath} (${version})`);
                 return managedPath;
             }
-            this.outputChannel.appendLine(`Managed binary version mismatch (got ${version}, want ${EXPECTED_VERSION}), will re-download.`);
+            this.outputChannel.appendLine(`Managed binary is older than ${EXPECTED_VERSION} (got ${version}), will re-download.`);
         }
 
         // 4. System PATH
         const systemPath = this.findOnPath(binaryName);
         if (systemPath) {
             const version = this.getVersion(systemPath);
-            if (version && version.includes(EXPECTED_VERSION)) {
+            // That version or a newer one (#262): users upgrade cmod
+            // without waiting for the extension
+            if (isAtLeast(version, EXPECTED_VERSION)) {
                 this.outputChannel.appendLine(`Using system cmod binary: ${systemPath} (${version})`);
                 return systemPath;
             }
-            // System binary exists but wrong version — still try auto-download
-            this.outputChannel.appendLine(`System cmod version mismatch (got ${version}, want ${EXPECTED_VERSION}).`);
+            // Older than the extension needs: download that version
+            this.outputChannel.appendLine(`System cmod is older than ${EXPECTED_VERSION} (got ${version}).`);
         }
 
         // 5. Auto-download
