@@ -1695,6 +1695,15 @@ impl BuildPackages {
             .collect()
     }
 
+    /// Every package the walk read the manifest of, with its directory: the
+    /// roots, and the path and git packages the build uses.
+    pub fn read_packages(&self) -> impl Iterator<Item = (&Path, &Manifest)> {
+        self.walk
+            .manifests
+            .iter()
+            .map(|(dir, m)| (dir.as_path(), m))
+    }
+
     /// The directory of `pkg`, a package of `config`'s lockfile: the one
     /// the walk found when `config` is the package the walk started from,
     /// so it is not looked for (and a vendored copy not verified) twice,

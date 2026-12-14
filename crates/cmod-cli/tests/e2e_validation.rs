@@ -7035,6 +7035,67 @@ fn test_e2e_import_std_builds_the_standard_library_module_once() {
     assert!(db.contains("-fmodule-file=std="), "{db}");
 }
 
+/// ADR 0009, #232: only a path dependency's module imports `std`, and the
+/// program imports that module. `compile-commands`, which builds no
+/// dependency, still builds the std module and names its BMI in the
+/// program's entry, as the build would give it; it did not, as nothing it
+/// compiled imported `std`.
+#[test]
+fn test_e2e_compile_commands_names_std_imported_only_by_a_path_dependency() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let lib = tmp.path().join("greet");
+    fs::create_dir_all(lib.join("src")).unwrap();
+    fs::write(
+        lib.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"greet\"\nversion = \"0.1.0\"\n\n{}\n\
+             [module]\nname = \"local.greet\"\nroot = \"src/greet.cppm\"\n\n\
+             [build]\ntype = \"static-lib\"\n",
+            std_toolchain()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        lib.join("src/greet.cppm"),
+        "export module local.greet;\nimport std;\n\
+         export std::string greet(std::string_view who) { return std::string(\"hello \") + std::string(who); }\n",
+    )
+    .unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{}\n\
+             [build]\ntype = \"binary\"\n\n[dependencies]\ngreet = {{ path = \"../greet\" }}\n",
+            std_toolchain()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.cpp"),
+        "import local.greet;\nint main() { return greet(\"std\").empty() ? 1 : 0; }\n",
+    )
+    .unwrap();
+
+    let cc = run_cmod_with_llvm(&app, &["compile-commands"]);
+    if no_std_module(&cc) {
+        eprintln!("Skipping: this toolchain has no std module");
+        return;
+    }
+    assert!(cc.status.success(), "{}", stderr(&cc));
+    let db = fs::read_to_string(app.join("compile_commands.json")).unwrap();
+    assert!(db.contains("-fmodule-file=std="), "{db}");
+
+    // And the build agrees: it links and runs
+    let build = run_cmod_with_llvm(&app, &["build"]);
+    assert!(build.status.success(), "{}", stderr(&build));
+}
+
 /// ADR 0009: a package that imports `std` with another standard than the
 /// build's is refused, naming it, before the mismatch reaches Clang.
 #[test]
