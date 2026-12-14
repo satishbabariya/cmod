@@ -1,0 +1,34 @@
+name: MSVC scan probe (temporary, #231)
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: Probe cl /scanDependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          New-Item -ItemType Directory p | Out-Null; Set-Location p
+          New-Item -ItemType Directory inc | Out-Null
+          Set-Content inc/h.h "#pragma once`n#define FROM_H 1"
+          Set-Content b.ixx "export module b;`nexport int g() { return 2; }"
+          Set-Content a.ixx "module;`n#include `"h.h`"`n#include <vector>`nexport module a;`nimport b;`n#if FROM_H`nimport c;`n#endif`n#if 0`nimport hidden;`n#endif`nexport int f() { return g(); }"
+          Set-Content m.cpp "#include `"h.h`"`nimport a;`nint main() { return f(); }"
+          function show($label) { Write-Host "=== $label (exit $LASTEXITCODE)" }
+          cl; show "cl with no arguments"
+          cl /nologo /std:c++20 /EHsc /Iinc /scanDependencies a.json /TP /interface a.ixx; show "interface scan"
+          if (Test-Path a.json) { Get-Content a.json }
+          cl /nologo /std:c++20 /EHsc /Iinc /scanDependencies m.json /TP m.cpp; show "implementation scan"
+          if (Test-Path m.json) { Get-Content m.json }
+          cl /nologo /std:c++20 /EHsc /Iinc /scanDependencies a2.json /sourceDependencies a2.src.json /TP /interface a.ixx; show "scan + sourceDependencies"
+          if (Test-Path a2.json) { Get-Content a2.json }
+          if (Test-Path a2.src.json) { Get-Content a2.src.json }
+          cl /nologo /std:c++20 /EHsc /Iinc /scanDependencies a3.json /showIncludes /TP /interface a.ixx; show "scan + showIncludes"
+          if (Test-Path a3.json) { Get-Content a3.json }
+          cl /nologo /std:c++20 /EHsc /Iinc /scanDependencies - /TP /interface a.ixx; show "scan to stdout"
+          cl /nologo /std:c++20 /EHsc /Iinc /scanDependencies a4.json /TP /interface /Fo:a.obj a.ixx; show "scan with /Fo"
+          if (Test-Path a4.json) { Get-Content a4.json }
+          Get-ChildItem
