@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.21] - 2026-12-14
+
+`[dev-dependencies]` now work: they are locked with the rest of the graph, built for `cmod test`, and kept out of the package's own build and of the packages that use it. Every command run inside a workspace member uses the workspace's `cmod.lock`, and a git dependency no longer gets the public settings of a package it declares only for another platform. The lockfile format does not change.
+
 ### Changed
 
 - **`cmod.lock` holds `[dev-dependencies]`** (#256). A project that declares dev-dependencies and has a `cmod.lock` from 0.1.0-alpha.20 or earlier: `--locked` commands report the lockfile as outdated, and the next `cmod build` or `cmod test` without `--locked` resolves them into it, as `cmod resolve` does. Run `cmod resolve` once and commit the lockfile.
