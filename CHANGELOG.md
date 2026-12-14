@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`[build] parallel` and `[build] incremental` take effect** (#249). They were accepted and ignored. `parallel = false` now compiles one unit at a time, as `--jobs 1` (an explicit `--jobs` still wins), and `incremental = false` rebuilds everything on every build, as `--force`. `cmod init` writes both as `true`, which changes nothing.
+- **`[workspace] resolver`, `[compat] llvm` and `[compat] abi` are deprecated** (#249). Nothing reads them: a manifest that sets one now loads with a warning naming it, and a later release will refuse them. `cmod init --workspace` no longer writes `resolver = "2"`; delete the line from existing workspaces.
+- **`[abi]`, `[ide]`, `[metadata]` and `[publish] tags`/`include`/`exclude` are experimental** (#249, ADR 0010 section 3), like the features they belong to: nothing reads them yet, and the guide and the schema RFC say so.
+
 - **A GitHub release's notes are its CHANGELOG.md section** (ADR 0010, B8). The Release workflow publishes the tag's section, behaviour changes first, instead of GitHub's list of pull requests, and fails when there is none. `RELEASE.md`, last written for 0.1.0-alpha.4, is removed.
 - **Experimental commands say so** (ADR 0010, section 3 and B4). `cmod --help` labels `search`, `publish`, `plugin`, `migrate`, `lsp`, `registry` and `cache push`, `pull`, `export`, `import` and `inspect` "(experimental)", and the `--distributed`, `--workers`, `--remote-cache` and `verify --signatures` options too. Running one prints a warning line on stderr ("`cmod publish` is experimental: it may change in any release"), as does a build that uses a remote cache. The guide marks each. They work as before; beta does not promise them.
 

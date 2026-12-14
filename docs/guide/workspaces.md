@@ -32,7 +32,6 @@ edition = "2023"
 name = "my-workspace"
 members = []
 exclude = []
-resolver = "2"
 
 [workspace.dependencies]
 
@@ -92,7 +91,6 @@ name = "my-workspace"            # Workspace name
 version = "0.1.0"                # Unified version (optional, applied to all members)
 members = ["core", "utils", "app"]  # Member directories (globs allowed: "libs/*")
 exclude = ["experimental/*"]     # Directories to exclude, with what is inside them
-resolver = "2"                   # Dependency resolver version
 ```
 
 A member is named by its `[package] name`, wherever its directory is: `libs/util` with `name = "util"` is the member `util`, as `cmod run -p`, `cmod test -p` and `cmod workspace list` show it; a member with no name is named after its directory. Two members may not share a name, and a name may not contain `/`, `\` or `:`.

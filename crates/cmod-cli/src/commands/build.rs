@@ -54,6 +54,15 @@ pub fn run(
         config.profile,
     );
     config.locked = locked;
+    // `[build] parallel = false` builds one job at a time, unless `--jobs`
+    // says otherwise, and `incremental = false` rebuilds everything, as
+    // `--force` (#249)
+    let declared = config.default_build().ok();
+    let jobs = match declared.as_ref().and_then(|b| b.parallel) {
+        Some(false) if jobs == 0 => 1,
+        _ => jobs,
+    };
+    let force = force || declared.as_ref().and_then(|b| b.incremental) == Some(false);
     let no_hooks = no_hooks || dry_run.is_some();
     // Present tense for what a dry run does instead of building.
     let building = if dry_run.is_some() {

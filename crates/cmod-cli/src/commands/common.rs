@@ -39,8 +39,11 @@ pub fn warn_optimization_override(
     }
 }
 
+/// Warn about `manifest`'s `[target.*]` keys that cannot match, and the
+/// keys it sets that are deprecated (#249).
 pub fn warn_cfg(shell: &Shell, manifest: &Manifest, manifest_path: &Path) {
-    let warnings = manifest.cfg_warnings();
+    let mut warnings = manifest.cfg_warnings();
+    warnings.extend(manifest.deprecation_warnings());
     if warnings.is_empty() {
         return;
     }

@@ -1627,6 +1627,46 @@ fn test_e2e_workspace_member_dev_dependencies_reach_its_tests_only() {
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
 }
 
+/// #249: `[build] parallel = false` compiles one unit at a time, as
+/// `--jobs 1` (no "Parallelism" line), and `incremental = false` rebuilds
+/// everything every time, as `--force`. A deprecated key warns.
+#[test]
+fn test_e2e_build_parallel_and_incremental_take_effect() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("app");
+    fs::create_dir_all(&dir).unwrap();
+    let out = run_cmod(&dir, &["init", "--name", "app"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let manifest = fs::read_to_string(dir.join("cmod.toml")).unwrap();
+    assert!(manifest.contains("parallel = true") && manifest.contains("incremental = true"));
+    fs::write(
+        dir.join("cmod.toml"),
+        manifest
+            .replace("parallel = true", "parallel = false")
+            .replace("incremental = true", "incremental = false")
+            .replace("[compat]\n", "[compat]\nllvm = \">=17\"\n"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let out = run_cmod_with_llvm(&dir, &["-v", "--no-cache", "build"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let log = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(
+            log.contains("Compiled"),
+            "incremental = false did not rebuild:\n{log}"
+        );
+        assert!(
+            !log.contains("Parallelism"),
+            "parallel = false ran jobs in parallel:\n{log}"
+        );
+        assert!(log.contains("`[compat] llvm` does nothing"), "{log}");
+    }
+}
+
 /// A workspace whose members depend only on each other by path pins
 /// nothing: `--locked` builds it without a lockfile, as before it locked
 /// the members' dependencies.

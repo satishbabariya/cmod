@@ -228,8 +228,6 @@ Compatibility constraints.
 ```toml
 [compat]
 cpp = ">=20"                        # Minimum C++ standard
-llvm = ">=17"                       # Minimum LLVM version
-abi = "itanium"                     # ABI variant: "itanium" or "msvc"
 platforms = ["linux", "macos"]      # Supported platforms
 ```
 
@@ -238,8 +236,9 @@ platforms = ["linux", "macos"]      # Supported platforms
   `cxx_standard` when it is resolved. When your `[toolchain] target` is
   set, a dependency fails to resolve if none of its `platforms` occurs in
   that triple.
-- `llvm` and `abi` are recorded for readers of the manifest; no command
-  acts on them yet.
+- `llvm` and `abi` are deprecated: no command reads them, loading a
+  manifest that sets one warns, and a later release will refuse them
+  (#249). Delete them.
 
 ## `[toolchain]`
 
@@ -276,8 +275,8 @@ Build configuration.
 type = "binary"          # "binary" (default), "static-lib", or "shared-lib"
 optimization = "speed"   # "debug", "release", "size" or "speed" (default: from the profile)
 lto = false              # Link-time optimization (default: false)
-parallel = true          # Accepted; no effect (use -j)
-incremental = true       # Accepted; no effect (use --force)
+parallel = true          # false: one compile at a time, as --jobs 1 (unless --jobs is given)
+incremental = true       # false: rebuild everything every time, as --force
 sources = ["src/"]       # Source directories (default: ["src"])
 exclude = ["*_test.cc"]  # Glob patterns to exclude from source discovery
 include_dirs = ["include/", "third_party/"]  # Additional include directories
@@ -608,7 +607,6 @@ name = "my-workspace"
 version = "0.1.0"                # Unified version for all members (optional)
 members = ["core", "utils", "app"]
 exclude = ["experimental/*"]
-resolver = "2"
 
 [workspace.dependencies]
 "github.com/fmtlib/fmt" = "^10.2"
@@ -617,11 +615,14 @@ resolver = "2"
 fmt = { path = "../my-local-fmt" }  # Override for local development
 ```
 
-`resolver` is recorded; `"2"` is what `cmod init --workspace` writes.
+`resolver` is deprecated: no command reads it, loading a manifest that
+sets it warns, and a later release will refuse it (#249). `cmod init
+--workspace` wrote `resolver = "2"` before 0.1.0-alpha.22; delete it.
 
 ## `[metadata]`
 
-Project metadata for discoverability.
+Project metadata for discoverability. **Experimental** (ADR 0010, section 3): no
+command reads it yet, and it may change in any release.
 
 ```toml
 [metadata]
@@ -639,7 +640,8 @@ Metadata for readers of the manifest; no command acts on it yet.
 
 ## `[ide]`
 
-IDE integration settings.
+IDE integration settings. **Experimental** (ADR 0010, section 3): no
+command reads it yet, and it may change in any release.
 
 ```toml
 [ide]
@@ -670,7 +672,8 @@ capabilities = ["build-hook"]
 
 ## `[abi]`
 
-ABI compatibility metadata for BMI distribution.
+ABI compatibility metadata for BMI distribution. **Experimental** (ADR 0010, section 3): no
+command reads it yet, and it may change in any release.
 
 ```toml
 [abi]
