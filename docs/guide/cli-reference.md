@@ -72,12 +72,12 @@ cmod build [OPTIONS]
 | `--release` | | Build in release mode |
 | `--jobs <N>` | `-j` | Maximum parallel compilation jobs (0 = auto, default: 0) |
 | `--force` | | Force rebuild, ignoring incremental state |
-| `--remote-cache <URL>` | | Remote cache URL (overrides `[cache].shared_url`) |
+| `--remote-cache <URL>` | | Remote cache URL (overrides `[cache].shared_url`). Experimental (ADR 0010) |
 | `--no-hooks` | | Skip pre-build and post-build hooks |
 | `--verify` | | Verify lockfile integrity and package hashes before building |
 | `--timings` | | Display per-module compile timings |
-| `--distributed` | | Enable distributed build across remote workers |
-| `--workers <URLS>` | | Worker endpoints for distributed builds (comma-separated) |
+| `--distributed` | | Enable distributed build across remote workers. Experimental (ADR 0010) |
+| `--workers <URLS>` | | Worker endpoints for distributed builds (comma-separated). Experimental (ADR 0010) |
 | `--dry-run` | `-n` | Print each build step and whether it would run, and why; build and write nothing |
 
 **Examples:**
@@ -315,6 +315,8 @@ cmod vendor [--sync]
 
 ### `cmod search`
 
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
+
 Search for modules by name.
 
 ```
@@ -485,6 +487,8 @@ cmod cache gc
 
 ### `cmod cache push`
 
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
+
 Push local cache entries to the remote cache. See [Remote Caching](caching.md#remote-caching).
 
 ```
@@ -497,6 +501,8 @@ cmod cache push [--remote <URL>]
 
 ### `cmod cache pull`
 
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
+
 Pull the cache entries of the packages in `cmod.lock` from the remote cache.
 
 ```
@@ -508,6 +514,8 @@ cmod cache pull [--remote <URL>]
 | `--remote <URL>` | Remote cache URL (overrides `[cache].shared_url`) |
 
 ### `cmod cache inspect`
+
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
 
 Inspect a specific cache entry.
 
@@ -522,6 +530,8 @@ cmod cache inspect <MODULE> <KEY>
 
 ### `cmod cache export`
 
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
+
 Export a cached module as a BMI package.
 
 ```
@@ -535,6 +545,8 @@ cmod cache export <MODULE> <KEY> <OUTPUT>
 | `<OUTPUT>` | Output directory |
 
 ### `cmod cache import`
+
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
 
 Import a BMI package into the local cache.
 
@@ -560,7 +572,7 @@ cmod verify [--signatures]
 
 | Option | Description |
 |--------|-------------|
-| `--signatures` | Also check commit signatures (GPG/SSH) |
+| `--signatures` | Also check commit signatures (GPG/SSH). Experimental (ADR 0010) |
 
 ### `cmod audit`
 
@@ -658,6 +670,8 @@ directory is dropped; a member a glob matches is added to `exclude` instead.
 
 ### `cmod publish`
 
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
+
 Publish a release by creating a Git tag.
 
 ```
@@ -699,6 +713,8 @@ The SBOM is CycloneDX 1.5 JSON. See [Security](security.md#software-bill-of-mate
 
 ### `cmod registry validate`
 
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
+
 Validate a registry `index.json` against governance policy (the same rules
 `cmod publish` submissions face). Used by the cmod-registry validation CI.
 
@@ -720,6 +736,8 @@ version rows may never be removed relative to the base revision (yanks flip
 ## Migration
 
 ### `cmod migrate cmake`
+
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
 
 Generate a `cmod.toml` from the `CMakeLists.txt` in the current directory (or the directory `--path` names). It fails if a `cmod.toml` already exists.
 
@@ -750,6 +768,8 @@ Paths may be written relative to the project or with `${CMAKE_CURRENT_SOURCE_DIR
 
 ### `cmod plugin list`
 
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
+
 List discovered plugins.
 
 ```
@@ -757,6 +777,8 @@ cmod plugin list
 ```
 
 ### `cmod plugin run`
+
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
 
 Run a plugin by name, optionally passing arguments.
 
@@ -778,6 +800,8 @@ See the [Plugin Development Guide](plugins.md) for authoring plugins.
 ## LSP Server
 
 ### `cmod lsp`
+
+> **Experimental** ([ADR 0010](https://github.com/satishbabariya/cmod/blob/main/docs/adr/0010-beta-exit-criteria.md), section 3): it may change in any release, and running it prints a warning saying so.
 
 Start the LSP server for IDE integration. Communicates via JSON-RPC over stdin/stdout.
 

@@ -510,10 +510,15 @@ compression = true                       # Compress with zstd before upload (def
 is relative to the directory cmod runs in. See [Build Cache](caching.md).
 The remote settings (`shared_url`, `auth_token_env`, `timeout`, `retries`,
 `compression`) are described in [Remote Caching](caching.md#remote-caching).
+They are **experimental** (ADR 0010, section 3): they may change in any
+release, and a build that uses a remote cache warns so.
 
 ## `[security]`
 
-Security and signing configuration.
+Security and signing configuration. Signing and signature checks
+(`signing_key`, `signing_backend`, `oidc_issuer`, `certificate_identity`,
+and `cmod verify --signatures`) are **experimental** (ADR 0010, section 3):
+they may change in any release.
 
 ```toml
 [security]
@@ -539,7 +544,8 @@ build_tools = ["github.com/acme/mkinc"]              # Fetched packages that may
 
 ## `[publish]`
 
-Publishing configuration for releases.
+Publishing configuration for releases, for `cmod publish`, which is
+**experimental** (ADR 0010, section 3): it may change in any release.
 
 ```toml
 [publish]
@@ -649,7 +655,8 @@ them yet: the extensions have their own settings (see
 
 ## `[plugins]`
 
-Plugin configuration. Each key is a plugin name.
+Plugin configuration. Each key is a plugin name. Plugins are
+**experimental** (ADR 0010, section 3): they may change in any release.
 
 ```toml
 [plugins.my-linter]

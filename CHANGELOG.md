@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **A GitHub release's notes are its CHANGELOG.md section** (ADR 0010, B8). The Release workflow publishes the tag's section, behaviour changes first, instead of GitHub's list of pull requests, and fails when there is none. `RELEASE.md`, last written for 0.1.0-alpha.4, is removed.
+- **Experimental commands say so** (ADR 0010, section 3 and B4). `cmod --help` labels `search`, `publish`, `plugin`, `migrate`, `lsp`, `registry` and `cache push`, `pull`, `export`, `import` and `inspect` "(experimental)", and the `--distributed`, `--workers`, `--remote-cache` and `verify --signatures` options too. Running one prints a warning line on stderr ("`cmod publish` is experimental: it may change in any release"), as does a build that uses a remote cache. The guide marks each. They work as before; beta does not promise them.
 
 ### Fixed
 

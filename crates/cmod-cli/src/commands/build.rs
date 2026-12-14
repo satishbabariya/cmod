@@ -78,6 +78,13 @@ pub fn run(
             .as_ref()
             .and_then(|c| c.shared_url.clone())
     });
+    if effective_remote_url.is_some() {
+        // ADR 0010 section 3
+        shell.warn(
+            "the remote cache (`[cache] shared_url`, `--remote-cache`) is experimental: it may \
+             change in any release (ADR 0010)",
+        );
+    }
 
     let profile_name = match config.profile {
         Profile::Debug => "debug",
