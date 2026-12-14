@@ -72,8 +72,10 @@ pub fn run(
         .with_trust_db(trust_db)
         .with_untrusted(untrusted);
 
+    // With the package's `[dev-dependencies]` (#256)
+    let manifest = resolution_manifest(&config)?;
     let lockfile = resolver.resolve_with_features(
-        &config.manifest,
+        &manifest,
         existing_lock.as_ref(),
         locked,
         offline,
@@ -242,6 +244,39 @@ pub(crate) fn activate_optional(
     Ok(())
 }
 
+/// Lock `of`'s `[dev-dependencies]` with `manifest`'s dependencies (#256):
+/// `cmod test` builds with them, and `cmod.lock` pins them as it pins the
+/// rest. Only the root's, or a workspace's members': a dependency's own are
+/// never resolved, as `Manifest::all_dependencies` leaves them out. One
+/// also in `[dependencies]` must be the same requirement.
+fn add_dev_dependencies(
+    manifest: &mut Manifest,
+    of: &Manifest,
+    who: &str,
+) -> Result<(), CmodError> {
+    for (name, dep) in &of.dev_dependencies {
+        match manifest.dependencies.get(name) {
+            Some(other) if other.version_req() != dep.version_req() => {
+                return Err(CmodError::VersionConflict {
+                    name: name.clone(),
+                    reason: format!(
+                        "{} requires '{}' in [dev-dependencies] but '{}' elsewhere; a lockfile \
+                         holds one package per name",
+                        who,
+                        dep.version_req().unwrap_or("*"),
+                        other.version_req().unwrap_or("*"),
+                    ),
+                })
+            }
+            Some(_) => {}
+            None => {
+                manifest.dependencies.insert(name.clone(), dep.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The manifest `config`'s lockfile is resolved from: the package's own,
 /// or for a workspace a synthetic one with every member's dependencies and
 /// build-dependencies (ADR 0006). A member's path build-dependency is
@@ -249,12 +284,38 @@ pub(crate) fn activate_optional(
 /// members (or the root) declaring one build-dependency differently is an
 /// error naming both: the lock holds one package per name.
 pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError> {
+    combined_manifest(config, true)
+}
+
+/// [`resolution_manifest`] without `[dev-dependencies]`: what the package,
+/// or the workspace, ships (`cmod sbom`).
+pub(crate) fn shipped_manifest(config: &Config) -> Result<Manifest, CmodError> {
+    combined_manifest(config, false)
+}
+
+fn combined_manifest(config: &Config, dev: bool) -> Result<Manifest, CmodError> {
     if !config.manifest.is_workspace() {
-        return Ok(config.manifest.clone());
+        let mut manifest = config.manifest.clone();
+        if dev {
+            add_dev_dependencies(&mut manifest, &config.manifest, "the package")?;
+        }
+        return Ok(manifest);
     }
     let ws = WorkspaceManager::load(&config.root)?;
     let mut combined = config.manifest.clone();
     combined.dependencies = ws.all_dependencies()?;
+    // Every member's `[dev-dependencies]`, and the root's, for their tests
+    // (#256): rebased below with the other path dependencies
+    if dev {
+        add_dev_dependencies(&mut combined, &config.manifest, "the workspace root")?;
+        for member in &ws.members {
+            add_dev_dependencies(
+                &mut combined,
+                &member.manifest,
+                &format!("member '{}'", member.name),
+            )?;
+        }
+    }
     // The root's own `[dependencies]`, which the workspace build gives
     // every member, whether the root is a member or not
     for (name, dep) in &config.manifest.dependencies {
@@ -295,7 +356,12 @@ pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError
             continue;
         }
         let rel = dir.strip_prefix(&root).unwrap_or(&dir);
-        for (name, dep) in &member.manifest.all_dependencies() {
+        let declared = member
+            .manifest
+            .all_dependencies()
+            .into_iter()
+            .chain(member.manifest.dev_dependencies.clone());
+        for (name, dep) in &declared.collect::<Vec<_>>() {
             let Some(path) = dep.path() else {
                 continue;
             };

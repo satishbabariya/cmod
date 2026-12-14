@@ -9,7 +9,7 @@ A key that is not one of those documented below is an error when the manifest is
 | [`[package]`](#package) | Name, version and other metadata (required) |
 | [`[module]`](#module) | The C++20 module the package exports |
 | [`[dependencies]`](#dependencies) | Packages the code uses |
-| [`[dev-dependencies]`](#dev-dependencies) | Packages for `cmod test` (not fetched yet) |
+| [`[dev-dependencies]`](#dev-dependencies) | Packages only `cmod test` builds and links |
 | [`[build-dependencies]`](#build-dependencies) | Host tools that `[[generate]]` steps run (ADR 0006) |
 | [`[features]`](#features) | Feature flags |
 | [`[compat]`](#compat) | C++ standard and platforms a package supports |
@@ -137,16 +137,15 @@ simd_accel = { version = "^1.0", optional = true }
 
 ## `[dev-dependencies]`
 
-Dependencies meant only for `cmod test`, in the same format as
-`[dependencies]`. cmod reads this table but does not resolve, fetch or
-link what it lists yet, so a test cannot use these packages. Declare a
-test framework under `[dependencies]` instead (as `cmod add` does): tests
-are built with the package's dependencies. See
-[Test Frameworks](testing.md#test-frameworks).
+Dependencies only `cmod test` uses, in the same format as
+`[dependencies]`. They are locked in `cmod.lock`, built for the tests
+and linked into them, never into the package's own programs and
+libraries, and a package that depends on this one does not resolve
+them. See [Dev-Dependencies](testing.md#dev-dependencies).
 
 ```toml
 [dev-dependencies]
-"github.com/acme/test-utils" = "^1.0"   # Read, but not fetched
+"github.com/acme/test-utils" = "^1.0"
 ```
 
 ## `[build-dependencies]`

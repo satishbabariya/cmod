@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cmod_build::compiler::BackendConfig;
@@ -754,6 +755,7 @@ pub(crate) fn build_module(
                 remote_url,
                 no_cache,
                 dry_run,
+                None,
             )?
         } else {
             build_vendored_dependencies(
@@ -767,6 +769,7 @@ pub(crate) fn build_module(
                 remote_url,
                 no_cache,
                 dry_run,
+                None,
             )?
         };
         dep_artifacts.merge(&ven_artifacts);
@@ -1250,6 +1253,16 @@ fn build_path_dependencies(
     Ok((artifacts, outputs))
 }
 
+/// Git packages a build already made, which [`build_vendored_dependencies`]
+/// is not given again but whose artifacts the packages it builds use:
+/// `cmod test`'s regular dependencies, for its dev-dependencies (#256).
+pub(crate) struct Prebuilt {
+    /// Their artifacts, as `cmod test` collected them.
+    pub artifacts: super::common::DepArtifacts,
+    /// Their names in the lockfile.
+    pub names: BTreeSet<String>,
+}
+
 /// Build vendored/resolved git dependencies and collect their artifacts.
 ///
 /// Iterates over `packages`, in topological order (so transitive deps are
@@ -1275,13 +1288,20 @@ fn build_vendored_dependencies(
     remote_url: &Option<String>,
     no_cache: bool,
     dry_run: &Option<Arc<DryRunReport>>,
+    prebuilt: Option<&Prebuilt>,
 ) -> Result<super::common::DepArtifacts, CmodError> {
-    let mut artifacts = super::common::DepArtifacts::default();
+    let mut artifacts = prebuilt.map(|p| p.artifacts.clone()).unwrap_or_default();
     // Each package's public defines and flags with those of the packages it
     // depends on, transitively (ADR 0008). Packages come dependencies first,
     // so a package's dependencies are here before it is.
     let mut public_of: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
+    // A package already built passes on what all of them do
+    if let Some(p) = prebuilt {
+        for name in &p.names {
+            public_of.insert(name.clone(), p.artifacts.compile_flags.clone());
+        }
+    }
 
     // Find (or fetch, with `find`) a dependency on disk. A dry run only
     // looks: a missing or stale checkout is reported, never cloned or
@@ -1838,6 +1858,7 @@ fn build_workspace(
             remote_url,
             no_cache,
             dry_run,
+            None,
         )?
     } else {
         super::common::DepArtifacts::default()
@@ -2442,6 +2463,103 @@ pub(crate) fn build_cfg_context(
             .manifest
             .activated_features(features, !no_default_features),
     )
+}
+
+/// Build the `[dev-dependencies]` of the package of `config` (#256) and
+/// give back what its tests compile and link with: theirs, and those of
+/// the packages they use. `cmod build` leaves them out
+/// ([`super::common::BuildPackages`]); `cmod test` builds them here, after
+/// the package, with the walk the build makes but from a manifest that
+/// declares them too, so their features, checkouts and build tools are
+/// found as for any dependency. Only what that walk reaches is built (in a
+/// workspace, not another member's), and not the git packages the build
+/// already made (`prebuilt`), which are neither compiled again nor given
+/// the dev-dependencies' include directories. Nothing for a package
+/// without dev-dependencies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_dev_dependencies(
+    config: &Config,
+    prebuilt: &Prebuilt,
+    features: &[String],
+    no_default_features: bool,
+    locked: bool,
+    offline: bool,
+    no_cache: bool,
+    shell: &Shell,
+) -> Result<super::common::DepArtifacts, CmodError> {
+    if config.manifest.dev_dependencies.is_empty() {
+        return Ok(super::common::DepArtifacts::default());
+    }
+    let mut dev = Config::load_package(&config.root)?;
+    if let Some(root) = &config.workspace_root {
+        dev.join_workspace(root.clone());
+    }
+    dev.profile = config.profile;
+    dev.target = config.target.clone();
+    dev.verbosity = config.verbosity;
+    dev.locked = locked;
+    dev.offline = offline;
+    dev.no_cache = no_cache;
+    dev.enabled_features = features.to_vec();
+    dev.no_default_features = no_default_features;
+    let features_of = |dep: &cmod_core::manifest::Dependency| match dep {
+        cmod_core::manifest::Dependency::Detailed(d) => d.features.clone(),
+        _ => Vec::new(),
+    };
+    for (name, dep) in &config.manifest.dev_dependencies {
+        match dev.manifest.dependencies.get(name) {
+            // One package per name: built as `[dependencies]` declares it
+            Some(regular)
+                if features_of(dep)
+                    .iter()
+                    .any(|f| !features_of(regular).contains(f)) =>
+            {
+                shell.warn(format!(
+                    "the features [dev-dependencies] asks of '{name}' are not used: it is built \
+                 as [dependencies] declares it"
+                ))
+            }
+            Some(_) => {}
+            None => {
+                dev.manifest.dependencies.insert(name.clone(), dep.clone());
+            }
+        }
+    }
+    let lockfile = Lockfile::load_existing(&dev.lockfile_path)?;
+    let cfg = build_cfg_context(&dev, features, no_default_features);
+    let pkg = super::common::PackageCfg::root(
+        &dev,
+        cfg,
+        lockfile.as_ref(),
+        dep_checkout(&dev, shell, false),
+        shell,
+        super::common::MissingConsent::Fail,
+    )?;
+    let (mut artifacts, _) =
+        build_path_dependencies(&dev, &pkg, shell, 0, false, &None, no_cache, &None)?;
+    if let Some(lockfile) = &lockfile {
+        let dev_only: Vec<&LockedPackage> = pkg
+            .packages
+            .packages(lockfile)
+            .into_iter()
+            .filter(|p| !prebuilt.names.contains(&p.name))
+            .collect();
+        let fetched = build_vendored_dependencies(
+            &dev,
+            &pkg,
+            dev_only,
+            dep_checkout(&dev, shell, false),
+            shell,
+            0,
+            false,
+            &None,
+            no_cache,
+            &None,
+            Some(prebuilt),
+        )?;
+        artifacts.merge(&fetched);
+    }
+    Ok(artifacts)
 }
 
 /// The root package of a build that is not run (`cmod test` after its

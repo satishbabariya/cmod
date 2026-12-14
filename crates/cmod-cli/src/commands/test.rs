@@ -527,6 +527,10 @@ fn compile_tests(
 
     // Git dependencies (from lockfile)
     let (deps_config, deps_pkg) = built.deps;
+    let mut prebuilt = super::build::Prebuilt {
+        artifacts: super::common::DepArtifacts::default(),
+        names: Default::default(),
+    };
     if let Some(lockfile) =
         cmod_core::lockfile::Lockfile::load_existing(&deps_config.lockfile_path)?
     {
@@ -536,6 +540,13 @@ fn compile_tests(
             &lockfile,
             backend.bmi_extension(),
         )?;
+        prebuilt.names = deps_pkg
+            .packages
+            .packages(&lockfile)
+            .into_iter()
+            .map(|p| p.name.clone())
+            .collect();
+        prebuilt.artifacts = dep_artifacts.clone();
         link.merge(&dep_artifacts.link);
         super::common::add_flags(&mut public, &dep_artifacts.compile_flags);
 
@@ -549,6 +560,36 @@ fn compile_tests(
 
         for inc_dir in &dep_artifacts.include_dirs {
             dep_include_flags.push(format!("-I{}", inc_dir.display()));
+        }
+    }
+
+    // Its `[dev-dependencies]`, built for its tests only (#256)
+    let dev = super::build::build_dev_dependencies(
+        config,
+        &prebuilt,
+        &opts.features,
+        opts.no_default_features,
+        opts.locked,
+        opts.offline,
+        opts.no_cache,
+        shell,
+    )?;
+    link.merge(&dev.link);
+    super::common::add_flags(&mut public, &dev.compile_flags);
+    for (mod_name, pcm_path) in &dev.pcms {
+        if !bmis.iter().any(|(name, _)| name == mod_name) {
+            bmis.push((mod_name.clone(), pcm_path.clone()));
+        }
+    }
+    for obj in &dev.objs {
+        if !obj_files.contains(obj) {
+            obj_files.push(obj.clone());
+        }
+    }
+    for inc_dir in &dev.include_dirs {
+        let flag = format!("-I{}", inc_dir.display());
+        if !dep_include_flags.contains(&flag) {
+            dep_include_flags.push(flag);
         }
     }
 

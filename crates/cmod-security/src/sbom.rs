@@ -3,7 +3,7 @@
 //! Generates a CycloneDX-compatible JSON SBOM from a manifest and lockfile,
 //! documenting all direct and transitive dependencies for supply chain transparency.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -144,9 +144,34 @@ pub fn generate_sbom(manifest: &Manifest, lockfile: &Lockfile) -> Result<Sbom, C
 
     // Packages only `[build-dependencies]` reach (ADR 0006): tools, not
     // part of what the root ships.
-    let build_only = lockfile.build_only_packages(
+    let mut build_only = lockfile.build_only_packages(
         manifest.all_dependencies().keys().map(String::as_str),
         manifest.build_dependencies.keys().map(String::as_str),
+    );
+    // And the packages nothing `manifest` declares reaches, such as those
+    // only its `[dev-dependencies]` use: locked, but not shipped.
+    let mut reached = BTreeSet::new();
+    let mut todo: Vec<&str> = manifest
+        .all_dependencies()
+        .into_keys()
+        .chain(manifest.build_dependencies.keys().cloned())
+        .collect::<Vec<_>>()
+        .iter()
+        .filter_map(|name| lockfile.find_package(name).map(|p| p.name.as_str()))
+        .collect();
+    while let Some(name) = todo.pop() {
+        if reached.insert(name.to_string()) {
+            if let Some(pkg) = lockfile.find_package(name) {
+                todo.extend(pkg.deps.iter().chain(&pkg.build_deps).map(String::as_str));
+            }
+        }
+    }
+    build_only.extend(
+        lockfile
+            .packages
+            .iter()
+            .filter(|p| !reached.contains(&p.name))
+            .map(|p| p.name.clone()),
     );
 
     // Build components from lockfile
