@@ -30,6 +30,6 @@ pub fn create_member_config(
         host_dir: None,
         host_cxx: None,
         host_scan_deps: None,
-        workspace_root: None,
+        workspace_root: Some(parent_config.lock_root().to_path_buf()),
     })
 }

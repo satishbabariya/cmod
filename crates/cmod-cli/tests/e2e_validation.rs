@@ -1524,6 +1524,30 @@ fn test_e2e_member_build_uses_the_workspace_lockfile() {
     assert!(locked("clib"), "the other member's dependency was dropped");
     assert!(covered(), "the member's build left the lock outdated");
 
+    // An optional dependency the member's default features turn on: the
+    // root's features never name it, and it is locked all the same
+    write_lib_package(&root.join("f"), "f");
+    append("b", "flib = { path = \"../../f\", optional = true }");
+    let path = member.join("cmod.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{manifest}\n[features]\ndefault = [\"flib\"]\n"),
+    )
+    .unwrap();
+    build();
+    assert!(
+        locked("flib"),
+        "the member's optional dependency was not locked"
+    );
+    assert!(locked("clib") && locked("elib"));
+    let out = run_cmod_with_llvm(&member, &["--locked", "build"]);
+    assert!(
+        !stderr(&out).contains("outdated"),
+        "the member's lock is still outdated: {}",
+        stderr(&out)
+    );
+
     // A member lockfile from an earlier cmod is ignored, with a warning
     fs::write(member.join("cmod.lock"), "version = 1\n").unwrap();
     let out = build();

@@ -222,6 +222,26 @@ fn resolve_workspace(
     Ok(())
 }
 
+/// Make the optional dependencies of `combined` that `member`'s features
+/// (its defaults unless `no_default_features`, and `features`) turn on
+/// required, so a workspace's lockfile holds what its members build with.
+pub(crate) fn activate_optional(
+    combined: &mut Manifest,
+    member: &Manifest,
+    features: &[String],
+    no_default_features: bool,
+) -> Result<(), CmodError> {
+    let on = cmod_resolver::features::resolve_features(member, features, no_default_features)?;
+    for name in &on.activated_optional_deps {
+        if let Some(cmod_core::manifest::Dependency::Detailed(d)) =
+            combined.dependencies.get_mut(name)
+        {
+            d.optional = false;
+        }
+    }
+    Ok(())
+}
+
 /// The manifest `config`'s lockfile is resolved from: the package's own,
 /// or for a workspace a synthetic one with every member's dependencies and
 /// build-dependencies (ADR 0006). A member's path build-dependency is
@@ -256,6 +276,14 @@ pub(crate) fn resolution_manifest(config: &Config) -> Result<Manifest, CmodError
         }
     }
     let root = config.root.canonicalize().unwrap_or(config.root.clone());
+    // A member's default features turn on its optional dependencies; the
+    // root's `[features]` never name them
+    for member in &ws.members {
+        let dir = member.path.canonicalize().unwrap_or(member.path.clone());
+        if dir != root {
+            activate_optional(&mut combined, &member.manifest, &[], false)?;
+        }
+    }
     // A member's path dependency is relative to the member, and the
     // combined manifest is resolved from the workspace root: rebase it, or
     // `../calc` in member `app` names a directory beside the workspace,

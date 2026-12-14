@@ -1052,6 +1052,12 @@ fn build_path_dependencies(
         // Load the dependency's config and propagate the active profile so
         // release builds of the parent produce release path-dep artifacts.
         let mut dep_config = Config::load_package(&dep_path)?;
+        // In a workspace member, the dependency's git packages are the
+        // workspace's too: a lockfile of its own, a sibling member's from
+        // an earlier cmod, is not read (#271).
+        if let Some(root) = &config.workspace_root {
+            dep_config.join_workspace(root.clone());
+        }
         dep_config.profile = config.profile;
         dep_config.locked = config.locked;
         dep_config.offline = config.offline;
@@ -2768,7 +2774,7 @@ fn ensure_resolved(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lock
             Err(CmodError::LockfileOutdated) if !config.locked => {
                 shell.status("Resolving", "dependencies cmod.lock lacks");
                 if config.workspace_root.is_some() {
-                    return resolve_workspace(config, shell, dry_run);
+                    return resolve_workspace(config, shell);
                 }
                 let deps_dir = if is_vendored {
                     vendor_dir
@@ -2782,7 +2788,7 @@ fn ensure_resolved(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lock
             Err(_) => Ok(lockfile),
         }
     } else if config.workspace_root.is_some() {
-        resolve_workspace(config, shell, dry_run)
+        resolve_workspace(config, shell)
     } else {
         // A workspace's lockfile covers its members' dependencies too, as
         // `cmod resolve` resolves them: the root may declare none.
@@ -2793,9 +2799,11 @@ fn ensure_resolved(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lock
 
 /// [`ensure_resolved`] for a workspace member that needs resolving: its
 /// lockfile is the workspace's, which covers every member, so resolve the
-/// workspace from its root, as `cmod resolve` run there would (#271). With
-/// the root's own features: a member's are not the workspace's.
-fn resolve_workspace(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lockfile, CmodError> {
+/// workspace from its root, as `cmod resolve` run there would (#271), with
+/// the optional dependencies the member's features turn on (the root's own
+/// features do not reach a member's). Keeps what the lockfile pins. A dry
+/// run never gets here: it builds with the lockfile as it is.
+fn resolve_workspace(config: &Config, shell: &Shell) -> Result<Lockfile, CmodError> {
     let root = config.workspace_root.as_deref().unwrap_or(&config.root);
     let mut ws = Config::load_package(root)?;
     ws.locked = config.locked;
@@ -2808,7 +2816,26 @@ fn resolve_workspace(config: &Config, shell: &Shell, dry_run: bool) -> Result<Lo
         "Workspace",
         format!("{} (its cmod.lock)", ws.root.display()),
     );
-    ensure_resolved(&ws, shell, dry_run)
+    let mut manifest = super::resolve::resolution_manifest(&ws)?;
+    super::resolve::activate_optional(
+        &mut manifest,
+        &config.manifest,
+        &config.enabled_features,
+        config.no_default_features,
+    )?;
+    let vendor_dir = ws.vendor_dir();
+    let is_vendored = vendor_dir.join("config.toml").exists();
+    if ws.lockfile_path.exists() {
+        let lockfile = Lockfile::load(&ws.lockfile_path)?;
+        let deps_dir = if is_vendored {
+            vendor_dir
+        } else {
+            ws.deps_dir()
+        };
+        super::resolve::relock(&ws, &manifest, &lockfile, deps_dir, shell)
+    } else {
+        auto_resolve(&ws, &manifest, is_vendored.then_some(vendor_dir), shell)
+    }
 }
 
 /// [`ensure_resolved`] without a lockfile: resolve `manifest` (the
