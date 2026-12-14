@@ -4123,3 +4123,58 @@ fn test_release_smoke_runs_every_promised_command() {
         );
     }
 }
+
+/// ADR 0010, B8: a GitHub release's body is its CHANGELOG.md section,
+/// which `scripts/release-notes.sh` prints for the Release workflow. It
+/// prints the newest release's, and fails for a version without a section
+/// and for a section whose behaviour changes are not first.
+#[cfg(unix)]
+#[test]
+fn test_release_notes_are_the_changelog_section() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let changelog = fs::read_to_string(repo.join("CHANGELOG.md")).unwrap();
+    let newest = changelog
+        .lines()
+        .filter_map(|l| l.strip_prefix("## ["))
+        .filter_map(|l| l.split(']').next())
+        .find(|v| *v != "Unreleased")
+        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new("sh")
+            .arg(repo.join("scripts/release-notes.sh"))
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[&format!("v{newest}")]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let notes = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !notes.trim().is_empty() && !notes.contains("## ["),
+        "{notes}"
+    );
+    assert!(!run(&["v99.0.0"]).status.success());
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("CHANGELOG.md");
+    let path = path.to_str().unwrap();
+    fs::write(
+        path,
+        "## [1.0.0]\n\n### Added\n\n- a\n\n### Changed\n\n- b\n\n## [0.9.0]\n\n- old\n",
+    )
+    .unwrap();
+    assert!(!run(&["1.0.0", path]).status.success());
+    fs::write(
+        path,
+        "## [1.0.0]\n\n### Changed\n\n- b\n\n### Added\n\n- a\n\n## [0.9.0]\n\n- old\n",
+    )
+    .unwrap();
+    let out = run(&["1.0.0", path]);
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("old"));
+}

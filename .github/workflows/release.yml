@@ -111,11 +111,16 @@ jobs:
           sha256sum "cmod-$TAG"-*.tar.gz "cmod-$TAG"-*.zip > "checksums-$TAG.sha256"
           cat "checksums-$TAG.sha256"
 
+      # The release body is the tag's CHANGELOG.md section, behaviour
+      # changes first (ADR 0010, B8): no section, no release.
+      - name: Release notes from CHANGELOG.md
+        run: scripts/release-notes.sh "$TAG" > release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          generate_release_notes: true
+          body_path: release-notes.md
           prerelease: ${{ contains(env.TAG, '-alpha') || contains(env.TAG, '-beta') || contains(env.TAG, '-rc') }}
           files: |
             cmod-${{ env.TAG }}-*.tar.gz

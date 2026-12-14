@@ -20,7 +20,6 @@ cmod/
 ├── CONTRIBUTING.md                        # Contributor guide
 ├── SECURITY.md                            # Security policy
 ├── CHANGELOG.md                           # Release notes
-├── RELEASE.md                             # Release process
 ├── install.sh                             # Binary install script
 ├── rust-toolchain.toml                    # Pinned Rust toolchain
 ├── rustfmt.toml                           # Formatter config
