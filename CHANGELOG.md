@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.22] - 2026-12-14
+
+Every beta criterion of ADR 0010 now has the check that shows it, run before each release. MSVC builds find imports with `cl /scanDependencies`, so `#if` decides which imports count. Experimental commands say so. `[build] parallel` and `incremental` take effect, and three manifest keys that did nothing are deprecated. A release's notes are its CHANGELOG section, GCC 14 joins the ecosystem check, and the VS Code extension uses a current cmod.
+
 ### Changed
 
 - **`[build] parallel` and `[build] incremental` take effect** (#249). They were accepted and ignored. `parallel = false` now compiles one unit at a time, as `--jobs 1` (an explicit `--jobs` still wins), and `incremental = false` rebuilds everything on every build, as `--force`. `cmod init` writes both as `true`, which changes nothing.
