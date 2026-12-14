@@ -48,10 +48,13 @@ jobs:
           - name: Linux x86-64, Clang 18
             os: ubuntu-24.04
           # ADR 0010 section 4 and B5: GCC 14, for the programs that do not
-          # import `std` (GCC 14 has no std module).
+          # import `std` (GCC 14 has no std module). Not maths: g++-14
+          # crashes compiling its modules (internal compiler error in
+          # write_location, cp/module.cc), a GCC bug.
           - name: Linux x86-64, GCC 14
             os: ubuntu-24.04
             compiler: gcc
+            skip: maths
           - name: macOS arm64, LLVM Clang
             os: macos-latest
           - name: Windows x86-64, MSVC
@@ -131,7 +134,15 @@ jobs:
         env:
           ECOSYSTEM_BRANCH: ${{ inputs.ports_branch }}
           CONSUMERS: ${{ inputs.consumers }}
+          SKIP: ${{ matrix.skip }}
         run: |
+          # Every consumer but those this leg skips, unless some are named
+          if [ -z "$CONSUMERS" ] && [ -n "$SKIP" ]; then
+            for d in ecosystem/*/; do
+              c=$(basename "$d")
+              case " $SKIP " in *" $c "*) echo "skipped: $c" ;; *) CONSUMERS="$CONSUMERS $c" ;; esac
+            done
+          fi
           "$CMOD" --version
           if [ "$ECOSYSTEM_COMPILER" = msvc ]; then (cl 2>&1 | head -1) || true; else "$CXX" --version | head -1; fi
           # On Windows, the projects live under a directory whose name is not
