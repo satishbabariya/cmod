@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A GitHub release's notes are its CHANGELOG.md section** (ADR 0010, B8). The Release workflow publishes the tag's section, behaviour changes first, instead of GitHub's list of pull requests, and fails when there is none. `RELEASE.md`, last written for 0.1.0-alpha.4, is removed.
+
 ### Fixed
 
 - **`cmod compile-commands` names the std module's BMI when only a dependency imports `std`** (#232, ADR 0009). It builds no dependency, so it learned that the build needs `std` only from the package's own sources: a program that imported a path or git dependency's module, which itself imports `std`, got entries without the std BMI, and clangd could not load the module. It now reads the dependencies' sources for `import std;` and `import std.compat;` too.

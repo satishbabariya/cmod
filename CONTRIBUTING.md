@@ -105,6 +105,9 @@ Releases follow a branch + changelog pattern (maintainers only):
 
 1. Branch `release/vX.Y.Z`, bump the workspace `version` in `Cargo.toml`
    (regenerating `Cargo.lock`), and document the release in `CHANGELOG.md`.
+   That section is the GitHub release's body (`scripts/release-notes.sh`,
+   which the Release workflow runs): behaviour changes, `### Changed`, come
+   first, and a tag without a section is not released.
 2. Write the release post, `blog/vX-Y-Z.md` (dots as dashes, e.g.
    `v0-1-0-alpha-19.md`): what changed, behaviour changes and upgrade
    steps, fixes, how it was tested, links. The site lists it at `/blog`
