@@ -2185,7 +2185,7 @@ impl<'a> SourceScan<'a> {
             false,
         )?;
         let runs = std::process::Command::new(probe.command.get_program())
-            .arg("--version")
+            .args(backend.scan_probe_args())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -2254,14 +2254,15 @@ impl<'a> SourceScan<'a> {
         // scanner read: leave the headers unknown, so it scans again.
         let headers = std::fs::read_to_string(depfile).ok().and_then(|content| {
             let cwd = std::env::current_dir().ok()?;
-            cmod_build::depfile::header_list(
-                source,
-                cmod_build::depfile::parse_make_depfile(&content),
-                &cwd,
-            )
-            .iter()
-            .map(|path| HeaderState::observe(path).filter(|h| h.mtime.is_some_and(|m| m < started)))
-            .collect()
+            // Make syntax, or MSVC's `/sourceDependencies` JSON
+            let entries = cmod_build::depfile::parse_msvc_source_dependencies(&content)
+                .unwrap_or_else(|| cmod_build::depfile::parse_make_depfile(&content));
+            cmod_build::depfile::header_list(source, entries, &cwd)
+                .iter()
+                .map(|path| {
+                    HeaderState::observe(path).filter(|h| h.mtime.is_some_and(|m| m < started))
+                })
+                .collect()
         });
         Ok((imports, headers))
     }

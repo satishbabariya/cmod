@@ -31,6 +31,13 @@ pub trait CompilerBackend: Send + Sync {
         None
     }
 
+    /// The arguments that run the scanner of [`CompilerBackend::scan_command`]
+    /// to check it is there: `--version`, which `cl` does not take (it runs
+    /// with none, printing its banner).
+    fn scan_probe_args(&self) -> &'static [&'static str] {
+        &["--version"]
+    }
+
     /// The commands that build `unit`, in the order they run: what
     /// [`CompilerBackend::compile`] runs, and what `compile_commands.json`
     /// lists (the first command, the one that reads the source). Building
@@ -1020,6 +1027,11 @@ pub fn parse_p1689_imports(output: &str) -> Result<Vec<String>, CmodError> {
         for rule in rules {
             if let Some(requires) = rule.get("requires").and_then(|v| v.as_array()) {
                 for req in requires {
+                    // A header unit (`import <vector>;`) has a lookup
+                    // method; the source-text path skips them too.
+                    if req.get("lookup-method").is_some() {
+                        continue;
+                    }
                     if let Some(name) = req.get("logical-name").and_then(|v| v.as_str()) {
                         imports.push(name.to_string());
                     }
@@ -1759,6 +1771,44 @@ fn msvc_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 impl CompilerBackend for MsvcBackend {
+    /// `cl /scanDependencies` (#231): P1689 into a file next to `depfile`
+    /// (cl prints the source's name on stdout), and the headers it read
+    /// into `depfile` with `/sourceDependencies`, the JSON the compile
+    /// writes too. Imports behind `#if` and macros are decided as the
+    /// compile decides them. A C source has no modules: not scanned.
+    fn scan_command(&self, source: &Path, depfile: &Path, as_module: bool) -> Option<ScanCommand> {
+        if is_c_source(source) {
+            return None;
+        }
+        let p1689 = depfile.with_extension("p1689.json");
+        let mut command = Command::new(&self.cl_path);
+        command.args(self.common_flags());
+        // A source of any extension is C++; an interface is scanned as one,
+        // as it is compiled (`interface_args`).
+        command.arg("/TP");
+        let interface = matches!(
+            source.extension().and_then(|e| e.to_str()),
+            Some("ixx" | "cppm")
+        );
+        if as_module || interface {
+            command.arg("/interface");
+        }
+        command
+            .arg("/scanDependencies")
+            .arg(&p1689)
+            .arg("/sourceDependencies")
+            .arg(depfile)
+            .arg(source);
+        Some(ScanCommand {
+            command,
+            p1689_file: Some(p1689),
+        })
+    }
+
+    fn scan_probe_args(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     fn unit_commands(&self, unit: &CompileUnit<'_>) -> Result<Vec<UnitCommand>, CmodError> {
         Ok(vec![match unit.kind {
             UnitKind::Interface { bmi } => UnitCommand::new(
@@ -2300,6 +2350,84 @@ mod tests {
         assert!(flags.contains(&"/DFOO=1".to_string()));
         assert!(flags.contains(&"/Od".to_string()));
         assert!(!flags.contains(&"/DNDEBUG".to_string()));
+    }
+
+    /// #231: MSVC scans with `cl /scanDependencies`, with the compile's
+    /// flags, the P1689 in a file beside the depfile and the headers in
+    /// the depfile (`/sourceDependencies`); interfaces with `/interface`;
+    /// a C source is not scanned. The probe runs `cl` with no arguments.
+    #[test]
+    fn test_msvc_scans_with_scan_dependencies() {
+        let cfg = BackendConfig {
+            cxx_standard: "20".to_string(),
+            extra_flags: vec!["/Iinc".to_string()],
+            ..Default::default()
+        };
+        let backend = MsvcBackend::from_config(&cfg);
+        let args = |scan: &ScanCommand| -> Vec<String> {
+            scan.command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let depfile = Path::new("scan/scan.d");
+        let scan = backend
+            .scan_command(Path::new("src/a.cpp"), depfile, false)
+            .unwrap();
+        let a = args(&scan);
+        assert_eq!(scan.command.get_program(), backend.cl_path.as_os_str());
+        assert!(a.contains(&"/std:c++20".to_string()) && a.contains(&"/Iinc".to_string()));
+        let at = |flag: &str| a.iter().position(|x| x == flag).unwrap();
+        assert_eq!(a[at("/scanDependencies") + 1], "scan/scan.p1689.json");
+        assert_eq!(a[at("/sourceDependencies") + 1], "scan/scan.d");
+        assert_eq!(a.last().unwrap(), "src/a.cpp");
+        assert!(!a.contains(&"/interface".to_string()));
+        assert_eq!(
+            scan.p1689_file.as_deref(),
+            Some(Path::new("scan/scan.p1689.json"))
+        );
+
+        for (source, as_module) in [
+            ("src/a.cppm", false),
+            ("src/a.ixx", false),
+            ("src/a.cc", true),
+        ] {
+            let scan = backend
+                .scan_command(Path::new(source), depfile, as_module)
+                .unwrap();
+            assert!(args(&scan).contains(&"/interface".to_string()), "{source}");
+        }
+        assert!(backend
+            .scan_command(Path::new("src/c.c"), depfile, false)
+            .is_none());
+        assert!(backend.scan_probe_args().is_empty());
+        assert_eq!(
+            ClangBackend::from_config(&BackendConfig::default()).scan_probe_args(),
+            ["--version"]
+        );
+    }
+
+    /// The P1689 `cl /scanDependencies` wrote on the Windows runner for an
+    /// interface that includes headers and imports `b`, `c` (behind an
+    /// `#if` that holds) and a header unit; `hidden`, behind `#if 0`, is
+    /// not there.
+    #[test]
+    fn test_parse_p1689_from_msvc_skips_header_units() {
+        let json = r#"{
+            "version": 1,
+            "revision": 0,
+            "rules": [{
+                "primary-output": "a.obj",
+                "outputs": ["a.json", "a.ifc"],
+                "provides": [{"logical-name": "a", "source-path": "d:\\a\\p\\a.ixx", "is-interface": true}],
+                "requires": [
+                    {"logical-name": "b"},
+                    {"logical-name": "c"},
+                    {"logical-name": "<vector>", "lookup-method": "include-angle"}
+                ]
+            }]
+        }"#;
+        assert_eq!(parse_p1689_imports(json).unwrap(), ["b", "c"]);
     }
 
     /// A release build defines NDEBUG under MSVC too, so `assert` is off as
@@ -3195,14 +3323,6 @@ mod tests {
             .included_headers(&dir.join("src/main.cpp"), &obj)
             .unwrap();
         assert_eq!(headers, vec![dir.join("include/a.h")]);
-    }
-
-    #[test]
-    fn test_msvc_has_no_scan_command() {
-        let backend = MsvcBackend::from_config(&BackendConfig::default());
-        assert!(backend
-            .scan_command(Path::new("m.ixx"), Path::new("0.d"), true)
-            .is_none());
     }
 
     #[test]

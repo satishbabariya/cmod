@@ -360,6 +360,32 @@ jobs:
           test -z "$(find build/debug/obj -name '*extra_cpp*')"
           test -z "$(find build/debug/obj build/debug/pcm -mindepth 1 -type d)"
 
+      # #231: imports come from cl /scanDependencies, which follows the
+      # preprocessor (the import behind #if 0 is not one), and its headers
+      # from /sourceDependencies. A source whose scan failed would fall back
+      # to its text and be missing from the scan state.
+      - name: Imports follow the preprocessor (MSVC scanner)
+        shell: bash
+        run: |
+          set -ex
+          CMOD=$GITHUB_WORKSPACE/target/debug/cmod
+          mkdir /c/scanproj && cd /c/scanproj
+          $CMOD init --name scandemo
+          sed -i 's/compiler = "clang"/compiler = "msvc"/' cmod.toml
+          cat > src/main.cpp <<'CPP'
+          #include <cstdio>
+          import local.scandemo;
+          #if 0
+          import hidden.module;
+          #endif
+          int main() { std::printf("ok\n"); return 0; }
+          CPP
+          $CMOD build --verbose
+          ./build/debug/scandemo | tr -d '\r' | grep -qx ok
+          cat build/debug/.cmod-scan-state.json
+          grep -q 'main.cpp' build/debug/.cmod-scan-state.json
+          grep -qi 'cstdio' build/debug/.cmod-scan-state.json
+
       # ADR 0009: std.ixx from VCToolsInstallDir, built once and linked.
       - name: import std (MSVC)
         shell: bash
