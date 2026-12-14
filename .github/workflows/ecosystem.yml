@@ -47,6 +47,11 @@ jobs:
         include:
           - name: Linux x86-64, Clang 18
             os: ubuntu-24.04
+          # ADR 0010 section 4 and B5: GCC 14, for the programs that do not
+          # import `std` (GCC 14 has no std module).
+          - name: Linux x86-64, GCC 14
+            os: ubuntu-24.04
+            compiler: gcc
           - name: macOS arm64, LLVM Clang
             os: macos-latest
           - name: Windows x86-64, MSVC
@@ -62,7 +67,10 @@ jobs:
       - name: Install the compiler
         if: runner.os != 'Windows'
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
+          if [ "$ECOSYSTEM_COMPILER" = gcc ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q g++-14
+            echo "CXX=g++-14" >> "$GITHUB_ENV"
+          elif [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update -q && sudo apt-get install -y -q clang-18 clang-tools-18
             echo "CXX=clang++-18" >> "$GITHUB_ENV"
             echo "SCAN_DEPS=clang-scan-deps-18" >> "$GITHUB_ENV"
