@@ -4178,3 +4178,86 @@ fn test_release_notes_are_the_changelog_section() {
     assert!(out.status.success());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("old"));
 }
+
+/// The anchor GitHub and the site give a Markdown heading: lower case,
+/// punctuation but `-` and `_` dropped, spaces as `-`.
+fn heading_anchor(heading: &str) -> String {
+    heading
+        .trim_start_matches('#')
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
+/// ADR 0010, B9: the guide documents every command and every top-level
+/// manifest key. Each subcommand `cmod --help` lists has a heading in
+/// `docs/guide/cli-reference.md` (`### \`cmod <name>`), and each key
+/// cmod.toml accepts (`MANIFEST_KEYS`) has a row in the table at the top
+/// of `docs/guide/configuration.md` whose link is one of its headings.
+#[test]
+fn test_guide_documents_every_command_and_manifest_key() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    let help = Command::new(env!("CARGO_BIN_EXE_cmod"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout).into_owned();
+    let commands: Vec<&str> = help
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| l.starts_with("  "))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|c| *c != "help")
+        .collect();
+    assert!(commands.len() > 20, "{help}");
+    let reference = fs::read_to_string(repo.join("docs/guide/cli-reference.md")).unwrap();
+    let missing: Vec<&&str> = commands
+        .iter()
+        .filter(|c| {
+            !reference.lines().any(|l| {
+                l.strip_prefix("### `cmod ").is_some_and(|rest| {
+                    rest.starts_with(&format!("{c}`")) || rest.starts_with(&format!("{c} "))
+                })
+            })
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "commands without a heading in docs/guide/cli-reference.md: {missing:?}"
+    );
+
+    let config = fs::read_to_string(repo.join("docs/guide/configuration.md")).unwrap();
+    let anchors: Vec<String> = config
+        .lines()
+        .filter(|l| l.starts_with('#'))
+        .map(heading_anchor)
+        .collect();
+    let mut undocumented = Vec::new();
+    for key in cmod_core::manifest::MANIFEST_KEYS {
+        // A link to its section in a row of the table, which may name
+        // two tables (`[format]` and `[lint]` share one)
+        let anchor = [format!("[`[{key}]`](#"), format!("[`[[{key}]]`](#")]
+            .iter()
+            .find_map(|link| {
+                config
+                    .lines()
+                    .filter(|l| l.starts_with('|'))
+                    .find_map(|l| l.split_once(link.as_str()).map(|(_, rest)| rest))
+            })
+            .and_then(|rest| rest.split(')').next());
+        match anchor {
+            Some(a) if anchors.iter().any(|h| h == a) => {}
+            _ => undocumented.push(*key),
+        }
+    }
+    assert!(
+        undocumented.is_empty(),
+        "cmod.toml keys without a row linking to a heading in docs/guide/configuration.md: \
+         {undocumented:?}"
+    );
+}
