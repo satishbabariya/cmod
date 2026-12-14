@@ -7,7 +7,7 @@ use cmod_resolver::Resolver;
 /// Run `cmod remove <name>` — remove a dependency.
 pub fn run(name: String, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let mut config = Config::load(&cwd)?;
+    let mut config = super::common::load_config(&cwd, shell)?;
     // The lockfile: the package's, or its workspace's (#269)
     let workspace = super::common::enclosing_workspace(&config);
     let lockfile_path = match &workspace {

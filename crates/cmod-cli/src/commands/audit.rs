@@ -1,4 +1,3 @@
-use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
 use cmod_core::shell::{Shell, Verbosity};
@@ -7,7 +6,7 @@ use cmod_security::audit::{audit_dependencies, Severity};
 /// Run `cmod audit` — audit dependencies for security and quality issues.
 pub fn run(shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     shell.status("Auditing", "dependencies...");
 

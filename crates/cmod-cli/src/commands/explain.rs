@@ -3,7 +3,6 @@ use std::sync::Arc;
 use cmod_build::graph::ModuleNode;
 use cmod_build::incremental::RebuildReason;
 use cmod_build::runner::{self, DryRunEntry, DryRunReport};
-use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::shell::{Shell, Verbosity};
 use cmod_core::types::Profile;
@@ -23,7 +22,7 @@ pub struct BuildFlags {
 /// Run `cmod explain <module>` — explain why a module would be rebuilt.
 pub fn run(module_name: String, shell: &Shell, flags: &BuildFlags) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let mut config = Config::load(&cwd)?;
+    let mut config = super::common::load_config(&cwd, shell)?;
     config.target = flags.target.clone();
     let verbose = shell.verbosity() == Verbosity::Verbose;
 

@@ -26,7 +26,7 @@ pub fn run(
     shell: &Shell,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let mut config = Config::load(&cwd)?;
+    let mut config = super::common::load_config(&cwd, shell)?;
 
     // Validate the dependency specifier is not empty
     let trimmed = dep.trim();

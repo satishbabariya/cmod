@@ -41,7 +41,7 @@ pub struct PluginResponse {
 /// Run `cmod plugin list` — list discovered plugins.
 pub fn list(shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     let plugins = discover_plugins(&config);
 
@@ -85,7 +85,7 @@ fn parse_plugin_args(raw_args: &[String]) -> BTreeMap<String, String> {
 /// Run `cmod plugin run <name>` — execute a plugin.
 pub fn run_plugin(name: &str, raw_args: &[String], shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     let plugins = discover_plugins(&config);
     let plugin = plugins

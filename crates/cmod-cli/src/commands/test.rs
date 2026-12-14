@@ -173,7 +173,7 @@ pub fn run(
     )?;
 
     let cwd = std::env::current_dir()?;
-    let mut config = Config::load(&cwd)?;
+    let mut config = super::common::load_config(&cwd, shell)?;
     config.profile = if opts.release {
         Profile::Release
     } else {

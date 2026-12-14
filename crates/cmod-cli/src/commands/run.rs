@@ -22,7 +22,7 @@ pub fn run(
     no_default_features: bool,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     // For workspace projects, validate the target member BEFORE building
     if config.manifest.is_workspace() {

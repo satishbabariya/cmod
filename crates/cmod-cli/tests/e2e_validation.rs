@@ -1466,6 +1466,78 @@ fn test_e2e_lockfile_commands_use_the_workspace_lockfile() {
     assert!(!locked("alib"));
 }
 
+/// A build run inside a workspace member uses the workspace's `cmod.lock`
+/// (#271): it resolves the workspace from its root and writes the root's
+/// lockfile, keeping what the other members lock, and never one of its
+/// own. A lockfile the member has from an earlier cmod is not read.
+#[test]
+fn test_e2e_member_build_uses_the_workspace_lockfile() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+    // Each member has a path dependency outside the members
+    for name in ["c", "d", "e"] {
+        write_lib_package(&root.join(name), name);
+    }
+    let append = |member: &str, line: &str| {
+        let path = root.join("crates").join(member).join("cmod.toml");
+        let manifest = fs::read_to_string(&path).unwrap();
+        let manifest = if manifest.contains("[dependencies]\n") {
+            manifest.replace("[dependencies]\n", &format!("[dependencies]\n{line}\n"))
+        } else {
+            format!("{manifest}\n[dependencies]\n{line}\n")
+        };
+        fs::write(path, manifest).unwrap();
+    };
+    append("a", "clib = { path = \"../../c\" }");
+    append("b", "dlib = { path = \"../../d\" }");
+    let member = root.join("crates/b");
+    let locked = |name: &str| {
+        fs::read_to_string(root.join("cmod.lock"))
+            .unwrap_or_default()
+            .contains(&format!("name = \"{name}\""))
+    };
+    let covered = || run_cmod(root, &["--locked", "resolve"]).status.success();
+    let build = || {
+        let out = run_cmod_with_llvm(&member, &["build"]);
+        if has_llvm_clang() {
+            assert!(out.status.success(), "{}", stderr(&out));
+        }
+        out
+    };
+
+    // No lockfile: the member's build resolves the whole workspace
+    build();
+    assert!(!member.join("cmod.lock").exists());
+    assert!(
+        locked("dlib") && locked("clib"),
+        "the workspace was not locked"
+    );
+    assert!(covered(), "the member's build left the lock outdated");
+
+    // A dependency added to the member by hand: locked in the root's
+    // lockfile, with what the other member locks
+    append("b", "elib = { path = \"../../e\" }");
+    build();
+    assert!(!member.join("cmod.lock").exists());
+    assert!(locked("elib"), "the member's new dependency was not locked");
+    assert!(locked("clib"), "the other member's dependency was dropped");
+    assert!(covered(), "the member's build left the lock outdated");
+
+    // A member lockfile from an earlier cmod is ignored, with a warning
+    fs::write(member.join("cmod.lock"), "version = 1\n").unwrap();
+    let out = build();
+    assert!(
+        stderr(&out).contains("is not used"),
+        "no warning for the member's own lockfile: {}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(member.join("cmod.lock")).unwrap(),
+        "version = 1\n"
+    );
+}
+
 /// A workspace whose members depend only on each other by path pins
 /// nothing: `--locked` builds it without a lockfile, as before it locked
 /// the members' dependencies.

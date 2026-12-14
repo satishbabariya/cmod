@@ -253,11 +253,7 @@ fn dependency_modules(config: &Config) -> BTreeMap<String, String> {
     for (name, dep) in &config.manifest.dependencies_for(&cfg) {
         let dir = match dep.path() {
             Some(path) => Some(config.root.join(path)),
-            None => super::common::find_dep_on_disk(
-                &config.root.join("vendor"),
-                &config.deps_dir(),
-                name,
-            ),
+            None => super::common::find_dep_on_disk(&config.vendor_dir(), &config.deps_dir(), name),
         };
         let Some(dep_config) = dir
             .filter(|d| d.join("cmod.toml").is_file())
@@ -305,7 +301,7 @@ pub fn run(
     shell: &Shell,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     // Outside a build: the default context's settings.
     let sources = runner::discover_build_sources(&config.root, &config.default_build()?)?;

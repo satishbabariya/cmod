@@ -1,11 +1,10 @@
-use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::shell::Shell;
 
 /// Run `cmod search` — search for modules by name pattern.
 pub fn run(query: &str, local_only: bool, offline: bool, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     let pattern = query.to_lowercase();
     let mut found = Vec::new();

@@ -30,7 +30,7 @@ pub fn run(
     allow_build_tools: bool,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
     super::common::warn_cfg(shell, &config.manifest, &config.manifest_path);
 
     // Run pre-resolve hook: the package's own, never a workspace root's

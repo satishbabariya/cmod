@@ -39,7 +39,7 @@ use super::host::HostBuilds;
 /// Run `cmod emit-cmake`.
 pub fn run(shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     let roots: Vec<PathBuf> = if config.manifest.is_workspace() {
         WorkspaceManager::load(&config.root)?
@@ -196,7 +196,7 @@ impl<'a> PackageGraph<'a> {
     /// this fails with the build's consent error.
     fn new(root: &'a Config, lockfile: Option<&'a Lockfile>) -> Result<Self, CmodError> {
         let cfg = super::build::build_cfg_context(root, &[], false);
-        let (vendor_dir, deps_dir) = (root.root.join("vendor"), root.deps_dir());
+        let (vendor_dir, deps_dir) = (root.vendor_dir(), root.deps_dir());
         let mut checkout =
             |pkg: &cmod_core::lockfile::LockedPackage| -> Result<Option<PathBuf>, CmodError> {
                 Ok(locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir))
@@ -443,8 +443,7 @@ impl<'a> PackageGraph<'a> {
             ));
             return None;
         };
-        let checkout =
-            locked_checkout_on_disk(pkg, &self.root.root.join("vendor"), &self.root.deps_dir());
+        let checkout = locked_checkout_on_disk(pkg, &self.root.vendor_dir(), &self.root.deps_dir());
         if checkout.is_none() {
             shell.warn(format!(
                 "{}: not checked out at the locked commit, so it has no target; \
