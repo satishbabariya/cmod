@@ -935,6 +935,44 @@ pub fn enter_workspace_root(ws: &Config, shell: &Shell) -> Result<(), CmodError>
     Ok(())
 }
 
+/// Run in `dir` until dropped, then in the directory it was entered from.
+pub struct InDir(PathBuf);
+
+impl InDir {
+    pub fn enter(dir: &Path) -> Result<Self, CmodError> {
+        let back = std::env::current_dir()?;
+        std::env::set_current_dir(dir)?;
+        Ok(InDir(back))
+    }
+}
+
+impl Drop for InDir {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+/// The configuration of the package in `dir` or the nearest directory
+/// above it, as [`Config::load`] finds it. In a workspace member, with the
+/// workspace's lockfile, dependency checkouts and vendored copies (#271);
+/// a lockfile of the member's own, written by an earlier cmod, is not
+/// read, and a warning says so.
+pub fn load_config(dir: &Path, shell: &Shell) -> Result<Config, CmodError> {
+    let mut config = Config::load(dir)?;
+    if let Some(ws) = enclosing_workspace(&config) {
+        let own = config.lockfile_path.clone();
+        config.join_workspace(ws.root);
+        if own.is_file() {
+            shell.warn(format!(
+                "{} is not used: a workspace member uses the workspace's {}; delete it",
+                own.display(),
+                config.lockfile_path.display()
+            ));
+        }
+    }
+    Ok(config)
+}
+
 /// The directory of a path dependency declared as `path` by the package in
 /// `declarer_dir`, in one spelling however it is reached (`app/../leaf`
 /// and `app/../mid/../leaf` are the same package): symbolic links and `..`
@@ -1672,7 +1710,7 @@ impl BuildPackages {
         cfg: &CfgContext,
         lockfile: Option<&Lockfile>,
     ) -> Result<Self, CmodError> {
-        let vendor_dir = config.root.join("vendor");
+        let vendor_dir = config.vendor_dir();
         let deps_dir = config.deps_dir();
         BuildPackages::new(config, cfg, lockfile, |pkg| {
             Ok(find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name))
@@ -1986,7 +2024,7 @@ pub fn collect_dep_artifacts(
 ) -> Result<DepArtifacts, CmodError> {
     let mut result = DepArtifacts::default();
 
-    let vendor_dir = config.root.join("vendor");
+    let vendor_dir = config.vendor_dir();
     let deps_dir = config.deps_dir();
     for pkg in root.packages.packages(lockfile) {
         if pkg.source.as_deref() != Some("git") {

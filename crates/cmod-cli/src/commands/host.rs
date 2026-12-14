@@ -777,6 +777,9 @@ pub struct HostContext {
 pub struct HostBuilds {
     /// The root package's directory.
     root: PathBuf,
+    /// Where the root's dependencies are fetched to: its `build/deps` and
+    /// `vendor`, or its workspace's ([`Config::lock_root`]).
+    fetched_dirs: [PathBuf; 2],
     /// The root's compiler family, which builds the tools too.
     compiler: Compiler,
     /// The root's context.
@@ -858,6 +861,7 @@ impl HostBuilds {
         let build_time = find_build_time(config, cfg, &packages, lockfile)?;
         Ok(HostBuilds {
             root: config.root.clone(),
+            fetched_dirs: [config.deps_dir(), config.vendor_dir()],
             compiler: super::build::manifest_compiler(config),
             target_cfg: cfg.clone(),
             packages,
@@ -975,11 +979,10 @@ impl HostBuilds {
                     Role::Tool { .. } | Role::InClosureOf { .. } => as_tool,
                 })
         });
-        let fetched_dirs = [
-            self.root.join("build").join("deps"),
-            self.root.join("vendor"),
-        ];
-        let in_fetched_dir = fetched_dirs.iter().any(|f| dir.starts_with(canonical(f)));
+        let in_fetched_dir = self
+            .fetched_dirs
+            .iter()
+            .any(|f| dir.starts_with(canonical(f)));
         match found {
             Some(p) if matches!(p.origin, Origin::Local { .. }) && !in_fetched_dir => Ok(()),
             Some(p) if matches!(p.origin, Origin::Fetched { .. }) => {
@@ -1744,7 +1747,7 @@ pub fn on_disk_build_time(
     }
     let roots = super::common::build_roots(config)?;
     let found = build_time_packages(&roots, &packages, Some(lockfile), None)?;
-    let vendor_dir = config.root.join("vendor");
+    let vendor_dir = config.vendor_dir();
     let deps_dir = config.deps_dir();
     packages.add_checkouts(checkouts_to_find(&found, Some(lockfile)), |pkg| {
         Ok(super::common::locked_checkout_on_disk(

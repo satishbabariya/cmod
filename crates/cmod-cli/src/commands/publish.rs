@@ -24,7 +24,7 @@ pub fn run(
     shell: &Shell,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     let name = &config.manifest.package.name;
     let version = &config.manifest.package.version;
@@ -456,6 +456,7 @@ mod tests {
             host_dir: None,
             host_cxx: None,
             host_scan_deps: None,
+            workspace_root: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);
@@ -487,6 +488,7 @@ mod tests {
             host_dir: None,
             host_cxx: None,
             host_scan_deps: None,
+            workspace_root: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);
@@ -528,6 +530,7 @@ mod tests {
             host_dir: None,
             host_cxx: None,
             host_scan_deps: None,
+            workspace_root: None,
         };
 
         let shell = cmod_core::shell::Shell::new(cmod_core::shell::Verbosity::Normal);

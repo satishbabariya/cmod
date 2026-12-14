@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::Path;
 
-use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::shell::{format_bytes, Shell};
 
@@ -17,7 +16,7 @@ use cmod_core::shell::{format_bytes, Shell};
 /// - Source files
 pub fn run(shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     shell.status("Cleaning", &config.manifest.package.name);
 

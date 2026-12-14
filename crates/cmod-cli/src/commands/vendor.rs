@@ -12,12 +12,12 @@ use super::common::{sha256_hex, verify_vendored, VendorChecksum, VENDOR_CHECKSUM
 /// Run `cmod vendor` — vendor dependencies for offline builds.
 pub fn run(sync: bool, offline: bool, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let mut config = Config::load(&cwd)?;
+    let mut config = super::common::load_config(&cwd, shell)?;
     config.offline = offline;
 
     let lockfile = Lockfile::load(&config.lockfile_path)?;
 
-    let vendor_dir = config.root.join("vendor");
+    let vendor_dir = config.vendor_dir();
 
     if sync {
         shell.status("Syncing", "vendor directory...");

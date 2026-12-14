@@ -68,6 +68,13 @@ pub struct Config {
     /// (beside `HOST_CXX`, else `SCAN_DEPS` or beside `CXX`), and always
     /// for a build for the target.
     pub host_scan_deps: Option<PathBuf>,
+
+    /// The root of the workspace the package is a member of, when a
+    /// command runs in a member (see [`Config::join_workspace`]): the
+    /// lockfile, the checkouts in `build/deps` and `vendor` are the
+    /// workspace's. `None` for a package on its own and for a workspace
+    /// root.
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl Config {
@@ -136,6 +143,7 @@ impl Config {
             host_dir: None,
             host_cxx: None,
             host_scan_deps: None,
+            workspace_root: None,
         })
     }
 
@@ -175,9 +183,31 @@ impl Config {
             .join("cmod")
     }
 
-    /// Dependency sources directory (where fetched deps are checked out).
+    /// Use the lockfile, the dependency checkouts and the vendored copies
+    /// of the workspace whose root is `root`, as every command run in a
+    /// member does (#271). The member's own build output stays under its
+    /// [`Config::build_dir`].
+    pub fn join_workspace(&mut self, root: PathBuf) {
+        self.lockfile_path = root.join("cmod.lock");
+        self.workspace_root = Some(root);
+    }
+
+    /// The directory whose `cmod.lock`, `build/deps` and `vendor` the
+    /// package uses: its workspace's root, or its own.
+    pub fn lock_root(&self) -> &Path {
+        self.workspace_root.as_deref().unwrap_or(&self.root)
+    }
+
+    /// Dependency sources directory (where fetched deps are checked out):
+    /// `build/deps` under [`Config::lock_root`].
     pub fn deps_dir(&self) -> PathBuf {
-        self.root.join("build").join("deps")
+        self.lock_root().join("build").join("deps")
+    }
+
+    /// The vendored dependencies (`cmod vendor`): `vendor` under
+    /// [`Config::lock_root`].
+    pub fn vendor_dir(&self) -> PathBuf {
+        self.lock_root().join("vendor")
     }
 
     /// Source directory (legacy, prefer `default_src_dirs()` or a build's

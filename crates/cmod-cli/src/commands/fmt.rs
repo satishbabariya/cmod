@@ -9,7 +9,7 @@ use cmod_workspace::WorkspaceManager;
 /// Run `cmod fmt` — format C++ module sources using clang-format.
 pub fn run(check: bool, package: Option<String>, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     if config.manifest.is_workspace() {
         return fmt_workspace(&config, check, package, shell);

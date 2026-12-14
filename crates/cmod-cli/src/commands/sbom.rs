@@ -1,4 +1,3 @@
-use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
 use cmod_core::shell::Shell;
@@ -7,7 +6,7 @@ use cmod_security::sbom;
 /// Run `cmod sbom` — generate a Software Bill of Materials.
 pub fn run(output_path: Option<String>, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     // Load the lockfile
     let lockfile = if config.lockfile_path.exists() {

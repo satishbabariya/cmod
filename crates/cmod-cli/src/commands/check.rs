@@ -10,7 +10,7 @@ use cmod_core::types::ModuleId;
 /// Run `cmod check` — validate module naming, identity, structure, and semantics.
 pub fn run(shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
 

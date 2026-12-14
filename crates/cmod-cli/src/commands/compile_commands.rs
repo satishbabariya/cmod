@@ -27,7 +27,7 @@ pub fn run(
     no_default_features: bool,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let mut config = Config::load(&cwd)?;
+    let mut config = super::common::load_config(&cwd, shell)?;
 
     if let Some(t) = target_override {
         config.target = Some(t);

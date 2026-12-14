@@ -167,7 +167,7 @@ pub fn push(remote_override: Option<String>, shell: &Shell) -> Result<(), CmodEr
 /// manifest's `[cache].shared_url`.
 pub fn pull(remote_override: Option<String>, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     let remote_url = remote_override.or_else(|| {
         config

@@ -7,7 +7,7 @@ use cmod_workspace::WorkspaceManager;
 /// Run `cmod lint` — static analysis and style checks on C++ module sources.
 pub fn run(deny_warnings: bool, package: Option<String>, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     if config.manifest.is_workspace() {
         return lint_workspace(&config, deny_warnings, package, shell);

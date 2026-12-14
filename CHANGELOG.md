@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Every command in a workspace member uses the workspace's `cmod.lock`** (#271). `cmod build`, `test` and `run` inside a member read and wrote a `cmod.lock` of the member's own, and fetched into the member's `build/deps`, so the member could build with other commits than the workspace. They, and `deps`, `verify`, `sbom`, `vendor`, `tidy` and the other commands that read the lockfile, now use the workspace root's `cmod.lock`, `build/deps` and `vendor`; a build that needs to resolve resolves the workspace from its root. The member's build output stays in its own `build/`. A `cmod.lock` left inside a member is no longer read, and a warning says so.
+- **A workspace's lockfile holds the optional dependencies its members' features turn on.** `cmod resolve` at a workspace root, and a build, resolved the members' dependencies with the root's `[features]`, which never name a member's optional dependency, so one a member turns on by default was not locked and `--locked` builds of the member failed with "lockfile is outdated".
+
 ## [0.1.0-alpha.20] - 2026-12-14
 
 Workspaces now work the way the guide says they do: `cmod test` at a workspace root runs every member's tests, a workspace keeps one `cmod.lock` for all its members, and `cmod update` or `cmod add` at the root no longer drop the members' dependencies from it. A dependency added to `cmod.toml` by hand is resolved by the next build. The release gate now builds a project made by the previous release, and runs every command ADR 0010 promises for beta.

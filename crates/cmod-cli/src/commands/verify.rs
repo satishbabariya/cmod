@@ -11,7 +11,7 @@ use cmod_security::verify::{verify_all_packages, SignatureStatus};
 /// Run `cmod verify` — verify integrity and correctness.
 pub fn run(shell: &Shell, check_signatures: bool) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     shell.status("Verifying", "project...");
     let mut errors = Vec::new();
@@ -196,11 +196,9 @@ fn validate_lockfile(
                     continue;
                 }
 
-                let Some(repo_path) = super::common::find_dep_on_disk(
-                    &config.root.join("vendor"),
-                    &deps_dir,
-                    &pkg.name,
-                ) else {
+                let Some(repo_path) =
+                    super::common::find_dep_on_disk(&config.vendor_dir(), &deps_dir, &pkg.name)
+                else {
                     shell.verbose("Skipping", format!("{} — not checked out", pkg.name));
                     continue;
                 };

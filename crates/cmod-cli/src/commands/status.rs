@@ -1,6 +1,5 @@
 use cmod_build::runner;
 use cmod_cache::ArtifactCache;
-use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::Lockfile;
 use cmod_core::shell::{format_bytes, Shell, Verbosity};
@@ -9,7 +8,7 @@ use cmod_workspace::WorkspaceManager;
 /// Run `cmod status` — show project state overview.
 pub fn run(shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
     let verbose = shell.verbosity() == Verbosity::Verbose;
 
     println!(

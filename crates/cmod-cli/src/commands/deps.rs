@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::lockfile::{LockedPackage, Lockfile};
 use cmod_core::manifest::Manifest;
@@ -70,7 +69,7 @@ pub fn run(
     shell: &Shell,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     let lockfile =
         Lockfile::load(&config.lockfile_path).map_err(|_| CmodError::LockfileNotFound)?;

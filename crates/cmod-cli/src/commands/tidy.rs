@@ -11,7 +11,7 @@ use cmod_core::shell::Shell;
 /// Run `cmod tidy` — find and optionally remove unused dependencies.
 pub fn run(apply: bool, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd)?;
+    let config = super::common::load_config(&cwd, shell)?;
 
     // Every platform's sources, not only the host's: a dependency used
     // only by another target's `[target.*.build]` sources is used, and
@@ -280,9 +280,7 @@ fn dep_dir_on_disk(
 ) -> Option<std::path::PathBuf> {
     match dep.path() {
         Some(path) => Some(config.root.join(path)).filter(|d| d.is_dir()),
-        None => {
-            super::common::find_dep_on_disk(&config.root.join("vendor"), &config.deps_dir(), name)
-        }
+        None => super::common::find_dep_on_disk(&config.vendor_dir(), &config.deps_dir(), name),
     }
 }
 
@@ -497,6 +495,7 @@ mod tests {
             host_dir: None,
             host_cxx: None,
             host_scan_deps: None,
+            workspace_root: None,
         }
     }
 
