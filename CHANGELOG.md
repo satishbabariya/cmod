@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cmod compile-commands` names the std module's BMI when only a dependency imports `std`** (#232, ADR 0009). It builds no dependency, so it learned that the build needs `std` only from the package's own sources: a program that imported a path or git dependency's module, which itself imports `std`, got entries without the std BMI, and clangd could not load the module. It now reads the dependencies' sources for `import std;` and `import std.compat;` too.
+
 ## [0.1.0-alpha.21] - 2026-12-14
 
 `[dev-dependencies]` now work: they are locked with the rest of the graph, built for `cmod test`, and kept out of the package's own build and of the packages that use it. Every command run inside a workspace member uses the workspace's `cmod.lock`, and a git dependency no longer gets the public settings of a package it declares only for another platform. The lockfile format does not change.

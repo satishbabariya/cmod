@@ -164,7 +164,11 @@ fn package_commands(
     // clangd finds the BMI the commands name (ADR 0009)
     if let Some(std) = root.std.ensure(
         &config.manifest.package.name,
-        graph.external_imports.values().flatten(),
+        graph
+            .external_imports
+            .values()
+            .flatten()
+            .chain(&std_imports_of_packages(root)),
         &backend_cfg,
         &backend.kind(),
         shell,
@@ -301,6 +305,9 @@ fn workspace_commands(
     }
 
     let mut commands = Vec::new();
+    // What the workspace's dependencies import of std: a member that uses
+    // one that imports it needs its BMI (#232)
+    let dependency_std = std_imports_of_packages(root);
     let mut member_pcms: HashMap<String, HashMap<String, PathBuf>> = HashMap::new();
     let mut member_include_dirs: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for member in ws.build_order()? {
@@ -334,7 +341,11 @@ fn workspace_commands(
         graph.validate()?;
         if let Some(std) = root.std.ensure(
             &member.name,
-            graph.external_imports.values().flatten(),
+            graph
+                .external_imports
+                .values()
+                .flatten()
+                .chain(&dependency_std),
             &mb.backend_cfg,
             &backend.kind(),
             shell,
@@ -359,4 +370,31 @@ fn workspace_commands(
         member_include_dirs.insert(member.name.clone(), mb.include_dirs);
     }
     Ok(commands)
+}
+
+/// The standard library modules (ADR 0009) that the packages the build
+/// uses import, from their source text: `compile-commands` builds none of
+/// them, so it learns from no build that one imports `std`. A package that
+/// imports such a dependency's module needs the std BMI too (#232).
+fn std_imports_of_packages(pkg: &PackageCfg) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for (dir, manifest) in pkg.packages.read_packages() {
+        let Ok(build) = manifest.default_build() else {
+            continue;
+        };
+        let Ok(sources) = runner::discover_build_sources(dir, &build) else {
+            continue;
+        };
+        for source in sources {
+            let Ok(content) = std::fs::read_to_string(&source) else {
+                continue;
+            };
+            found.extend(
+                runner::extract_imports_from_content(&content)
+                    .into_iter()
+                    .filter(|m| cmod_build::stdmodule::STD_MODULES.contains(&m.as_str())),
+            );
+        }
+    }
+    found.into_iter().collect()
 }
