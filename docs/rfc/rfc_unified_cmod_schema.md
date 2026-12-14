@@ -50,8 +50,6 @@ benchmarks = []
 # === Compatibility Constraints ===
 [compat]
 cpp = ">=20"                        # Minimum C++ standard
-llvm = ">=17"                       # Minimum LLVM version
-abi = "itanium"                     # ABI: itanium, msvc
 platforms = ["x86_64-linux-gnu", "arm64-macos"]  # Supported platforms
 
 # === Toolchain Configuration ===
@@ -67,8 +65,8 @@ target = "x86_64-unknown-linux-gnu" # Target triple
 type = "binary"                     # binary, static-lib, shared-lib
 optimization = "release"            # debug, release, size, speed
 lto = true                          # Link-time optimization
-parallel = true                     # Parallel compilation
-incremental = true                  # Incremental builds
+parallel = true                     # false: one compile at a time (as --jobs 1)
+incremental = true                  # false: rebuild everything (as --force)
 sources = ["src/"]                  # Source directories (default: ["src"])
 exclude = ["*_test.cc", "test/**"]  # Glob patterns to exclude from source discovery
 assembly = ["arch/*.S"]             # Assembly files to build (ADR 0005); never discovered
@@ -160,7 +158,7 @@ exclude = ["generated/**"]          # Glob patterns to exclude from linting
 max_line_length = 120               # Maximum line length (default: 120)
 clang_tidy = false                  # Enable clang-tidy integration (default: false)
 
-# === Publishing Configuration ===
+# === Publishing Configuration (experimental, ADR 0010) ===
 [publish]
 registry = "https://crates.cmod.io" # Future registry URL
 include = ["src/**", "README.md", "LICENSE"]
@@ -169,14 +167,13 @@ tags = ["math", "utilities"]
 
 # === Workspace Configuration (RFC-0019) ===
 [workspace]
-resolver = "2"                      # Dependency resolver version
 members = ["core", "utils", "cli"]
 exclude = ["examples/*"]
 
 [workspace.dependencies]
 "github.com/fmtlib/fmt" = "^10.2"     # Workspace-wide dependencies
 
-# === Metadata (RFC-0017) ===
+# === Metadata (RFC-0017; experimental, ADR 0010) ===
 [metadata]
 category = "Mathematics"
 keywords = ["math", "utilities", "algebra"]
@@ -206,7 +203,7 @@ local_path = "~/.cache/cmod"         # Local cache directory
 shared_url = "https://cache.cmod.io" # Optional shared cache
 ttl = "7d"                          # Cache time-to-live
 
-# === IDE Integration (RFC-0010) ===
+# === IDE Integration (RFC-0010; experimental, ADR 0010) ===
 [ide]
 lsp_server = true                   # Enable LSP server
 code_completion = true              # Enable code completion
@@ -236,10 +233,13 @@ profiler = "perf"                   # Profiling plugin
 ### Advanced Optional Sections
 - `[workspace]`: Multi-project workspaces (RFC-0019)
 - `[features]`: Feature flags (RFC-0017)
-- `[metadata]`: Package metadata (RFC-0017)
+- `[metadata]`: Package metadata (RFC-0017). Experimental (ADR 0010): nothing reads it yet
 - `[security]`: Security settings (RFC-0009)
 - `[cache]`: Cache configuration (RFC-0005, RFC-0007)
-- `[ide]`: IDE integration (RFC-0010)
+- `[ide]`: IDE integration (RFC-0010). Experimental (ADR 0010): nothing reads it yet
+- `[abi]`: ABI metadata for BMI distribution. Experimental (ADR 0010): nothing reads it yet
+
+`[compat] llvm`, `[compat] abi` and `[workspace] resolver` are deprecated (#249): nothing reads them, a manifest that sets one loads with a warning, and a later release refuses them.
 - `[plugins]`: Plugin system (RFC-0018)
 
 ## Target Keys: `cfg(...)`

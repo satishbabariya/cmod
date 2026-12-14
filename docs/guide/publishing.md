@@ -84,7 +84,7 @@ include = ["src/**", "cmod.toml", "LICENSE"]          # Listed by cmod publish -
 exclude = ["tests/**", ".git", "*.tmp"]               # Listed by cmod publish --verbose
 ```
 
-A release is the tag; consumers fetch your repository at it, as for any git dependency. `include` and `exclude` are only listed with `--verbose`, and `[publish] tags` is not read.
+A release is the tag; consumers fetch your repository at it, as for any git dependency. `include` and `exclude` are only listed with `--verbose`, and `[publish] tags` is not read: these keys are **experimental** (ADR 0010, section 3), like `cmod publish` itself.
 
 ### Registry index
 

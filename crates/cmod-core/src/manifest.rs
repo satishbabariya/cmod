@@ -2225,6 +2225,35 @@ impl Manifest {
     /// Notes about `[target.*]` keys that still work but should change,
     /// such as the deprecated `target_os = "darwin"`. Keys that do not parse
     /// are skipped; loading reports them.
+    /// The keys this manifest sets that do nothing and are going (#249):
+    /// ADR 0010 announces a breaking change with a warning first, and an
+    /// error only in a later release.
+    pub fn deprecation_warnings(&self) -> Vec<String> {
+        let gone = |key: &str, extra: &str| {
+            format!("`{key}` does nothing and will be removed in a later release: delete it{extra}")
+        };
+        let mut warnings = Vec::new();
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|w| w.resolver.is_some())
+        {
+            warnings.push(gone(
+                "[workspace] resolver",
+                " (`cmod init --workspace` wrote it before 0.1.0-alpha.22)",
+            ));
+        }
+        if let Some(compat) = &self.compat {
+            if compat.llvm.is_some() {
+                warnings.push(gone("[compat] llvm", ""));
+            }
+            if compat.abi.is_some() {
+                warnings.push(gone("[compat] abi", ""));
+            }
+        }
+        warnings
+    }
+
     pub fn cfg_warnings(&self) -> Vec<String> {
         self.target
             .keys()
@@ -2852,7 +2881,7 @@ pub fn default_workspace_manifest(name: &str) -> Manifest {
             members: vec![],
             exclude: vec![],
             dependencies: BTreeMap::new(),
-            resolver: Some("2".to_string()),
+            resolver: None,
             patch: BTreeMap::new(),
         }),
         cache: None,
@@ -4219,6 +4248,32 @@ dep = "^1.0""#,
         let err = Manifest::load(&path).unwrap_err().to_string();
         assert!(err.contains(&path.display().to_string()), "{}", err);
         assert!(err.contains("taget_os"), "{}", err);
+    }
+
+    /// #249: `[workspace] resolver`, `[compat] llvm` and `[compat] abi` do
+    /// nothing: setting one warns. A new workspace no longer writes
+    /// `resolver`.
+    #[test]
+    fn test_deprecated_keys_warn() {
+        let m = Manifest::from_str(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+             [compat]\ncpp = \">=20\"\nllvm = \">=17\"\nabi = \"itanium\"\n\n\
+             [workspace]\nmembers = []\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        let w = m.deprecation_warnings();
+        assert_eq!(w.len(), 3, "{w:?}");
+        for key in ["[workspace] resolver", "[compat] llvm", "[compat] abi"] {
+            assert!(w.iter().any(|x| x.contains(key)), "{key}: {w:?}");
+        }
+        let plain = Manifest::from_str(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[compat]\ncpp = \">=20\"\n",
+        )
+        .unwrap();
+        assert!(plain.deprecation_warnings().is_empty());
+        assert!(default_workspace_manifest("ws")
+            .deprecation_warnings()
+            .is_empty());
     }
 
     #[test]
