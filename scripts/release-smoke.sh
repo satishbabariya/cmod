@@ -168,6 +168,30 @@ rm -rf build
 "$CMOD" test
 cd "$WORK"
 
+step "a test framework as a dev-dependency: locked, tests only (#256)"
+mkdir devuser && cd devuser
+"$CMOD" init
+# By hand, as the guide says: cmod add writes [dependencies]
+awk '{ print } /^\[dev-dependencies\]$/ { print "\"github.com/cmod-ecosystem/googletest\" = { branch = \"cmod-support\" }" }' \
+  cmod.toml > cmod.toml.new && mv cmod.toml.new cmod.toml
+grep -q 'cmod-ecosystem/googletest' cmod.toml || fail "the dev-dependency was not written"
+mkdir -p tests
+cat > tests/gtest_test.cpp <<'CPP'
+#include <gtest/gtest.h>
+TEST(Smoke, Adds) { EXPECT_EQ(1 + 1, 2); }
+int main(int argc, char** argv) {
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
+CPP
+"$CMOD" resolve
+grep -q 'cmod-ecosystem/googletest' cmod.lock || fail "cmod.lock lacks the dev-dependency"
+"$CMOD" -v build > build.log 2>&1 || { cat build.log; fail "build with a dev-dependency"; }
+if grep -q 'googletest/src' build.log; then fail "cmod build built the dev-dependency"; fi
+"$CMOD" --locked test 2>&1 | tee test.log
+grep -q 'gtest_test' test.log || fail "the googletest test did not run"
+cd "$WORK"
+
 step "a workspace made with cmod init: build, list, test (#247)"
 mkdir ws2 && cd ws2
 "$CMOD" init --workspace --name ws2
