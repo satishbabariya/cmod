@@ -552,6 +552,35 @@ fn compile_tests(
         }
     }
 
+    // Its `[dev-dependencies]`, built for its tests only (#256)
+    let dev = super::build::build_dev_dependencies(
+        config,
+        &opts.features,
+        opts.no_default_features,
+        opts.locked,
+        opts.offline,
+        opts.no_cache,
+        shell,
+    )?;
+    link.merge(&dev.link);
+    super::common::add_flags(&mut public, &dev.compile_flags);
+    for (mod_name, pcm_path) in &dev.pcms {
+        if !bmis.iter().any(|(name, _)| name == mod_name) {
+            bmis.push((mod_name.clone(), pcm_path.clone()));
+        }
+    }
+    for obj in &dev.objs {
+        if !obj_files.contains(obj) {
+            obj_files.push(obj.clone());
+        }
+    }
+    for inc_dir in &dev.include_dirs {
+        let flag = format!("-I{}", inc_dir.display());
+        if !dep_include_flags.contains(&flag) {
+            dep_include_flags.push(flag);
+        }
+    }
+
     // Framework flags
     let framework = config
         .manifest

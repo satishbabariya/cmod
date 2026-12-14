@@ -1562,6 +1562,71 @@ fn test_e2e_member_build_uses_the_workspace_lockfile() {
     );
 }
 
+/// A member's `[dev-dependencies]` (#256): locked in the workspace's
+/// `cmod.lock` at the path the member gives, relative to the member, and
+/// given to that member's tests only, at the root and in the member.
+#[test]
+fn test_e2e_workspace_member_dev_dependencies_reach_its_tests_only() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_glob_workspace(root);
+    let c = root.join("c");
+    fs::create_dir_all(c.join("src")).unwrap();
+    fs::create_dir_all(c.join("include")).unwrap();
+    fs::write(
+        c.join("cmod.toml"),
+        "[package]\nname = \"c\"\nversion = \"0.1.0\"\n\n[build]\ntype = \"static-lib\"\n",
+    )
+    .unwrap();
+    fs::write(c.join("include/c.h"), "int c_f();\n").unwrap();
+    fs::write(c.join("src/c.cpp"), "int c_f() { return 7; }\n").unwrap();
+    let a = root.join("crates/a");
+    let manifest = fs::read_to_string(a.join("cmod.toml")).unwrap();
+    fs::write(
+        a.join("cmod.toml"),
+        format!("{manifest}\n[dev-dependencies]\nclib = {{ path = \"../../c\" }}\n"),
+    )
+    .unwrap();
+    fs::create_dir_all(a.join("tests")).unwrap();
+    fs::write(
+        a.join("tests/a_test.cpp"),
+        "#include \"c.h\"\nint main() { return c_f() == 7 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    let b = root.join("crates/b");
+    fs::create_dir_all(b.join("tests")).unwrap();
+    fs::write(
+        b.join("tests/b_test.cpp"),
+        "#if __has_include(\"c.h\")\n#error \"a sibling's dev-dependency reached this test\"\n\
+         #endif\nint main() { return 0; }\n",
+    )
+    .unwrap();
+
+    let out = run_cmod(root, &["resolve"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lock = fs::read_to_string(root.join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"clib\""), "{lock}");
+    let out = run_cmod(root, &["--locked", "resolve"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    if !has_llvm_clang() {
+        eprintln!("Skipping the builds: LLVM Clang not found");
+        return;
+    }
+    for dir in [root, a.as_path()] {
+        let out = run_cmod_with_llvm(dir, &["--locked", "test"]);
+        assert!(
+            out.status.success(),
+            "cmod test in {}: {}{}",
+            dir.display(),
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+    let out = run_cmod_with_llvm(&b, &["--locked", "test"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+}
+
 /// A workspace whose members depend only on each other by path pins
 /// nothing: `--locked` builds it without a lockfile, as before it locked
 /// the members' dependencies.

@@ -8,8 +8,8 @@ cmod treats testing as a first-class workflow. The `cmod test` command discovers
 
 **Execution model:**
 
-1. Resolve dependencies (not `[dev-dependencies]`: see [Dev-Dependencies](#dev-dependencies)).
-2. Build the project module and its dependencies.
+1. Resolve dependencies, `[dev-dependencies]` included (see [Dev-Dependencies](#dev-dependencies)).
+2. Build the project module and its dependencies, then its `[dev-dependencies]`, for the tests only.
 3. Discover test sources under `tests/` matching `[test].test_patterns` (minus `[test].exclude_patterns`).
 4. Compile each test source into a separate binary, linking against the project module (in parallel when `--jobs` > 1). A test whose inputs are unchanged since its binary was built is not compiled again (see [Incremental Test Builds](#incremental-test-builds)).
 5. Execute test binaries (in parallel when `--jobs` > 1).
@@ -146,17 +146,17 @@ No special configuration is needed. This is the default when `framework` is omit
 
 ### Catch2
 
-Set `framework = "catch2"` and add Catch2 as a dependency (`cmod add github.com/cmod-ecosystem/Catch2 --branch cmod-support`), not a dev-dependency, which cmod does not fetch yet:
+Set `framework = "catch2"` and add Catch2 under `[dev-dependencies]` (by hand: `cmod add` writes `[dependencies]`):
 
 ```toml
 [test]
 framework = "catch2"
 
-[dependencies]
+[dev-dependencies]
 "github.com/cmod-ecosystem/Catch2" = { branch = "cmod-support" }
 ```
 
-Test builds get a dependency's include directories and libraries, so the port's headers and its library reach every test. With `framework = "catch2"`, cmod adds the include directory of a checkout in `build/deps/` whose name contains `catch2` (its `src/` for Catch2 v3, `single_include/` for v2) to test compiles. It links nothing itself: a test either defines its own `main()` or links a library that provides one, such as the cmod-ecosystem Catch2 port. Test files use Catch2 macros:
+Test builds get a dev-dependency's include directories and libraries, so the port's headers and its library reach every test, and never the package's own build. With `framework = "catch2"`, cmod adds the include directory of a checkout in `build/deps/` whose name contains `catch2` (its `src/` for Catch2 v3, `single_include/` for v2) to test compiles. It links nothing itself: a test either defines its own `main()` or links a library that provides one, such as the cmod-ecosystem Catch2 port. Test files use Catch2 macros:
 
 ```cpp
 #include <catch2/catch_test_macros.hpp>
@@ -169,14 +169,14 @@ TEST_CASE("addition works", "[math]") {
 
 ### GoogleTest
 
-Add GoogleTest as a dependency, as for Catch2:
+Add GoogleTest as a dev-dependency, as for Catch2:
 
 ```toml
-[dependencies]
+[dev-dependencies]
 "github.com/cmod-ecosystem/googletest" = { branch = "cmod-support" }
 ```
 
-The port's headers and library reach test builds as any dependency's do; leave `framework` unset with it. `framework = "gtest"` adds `googletest/include` of a checkout in `build/deps/` whose name contains `googletest`, and `-lgtest -lgtest_main -lpthread`, to test builds: the `-l` flags need a GoogleTest the linker finds on its own search path, such as a system install, not the port's build. Without `gtest_main`, each test defines its own `main()`. Test files use GoogleTest macros:
+The port's headers and library reach test builds as any dev-dependency's do; leave `framework` unset with it. `framework = "gtest"` adds `googletest/include` of a checkout in `build/deps/` whose name contains `googletest`, and `-lgtest -lgtest_main -lpthread`, to test builds: the `-l` flags need a GoogleTest the linker finds on its own search path, such as a system install, not the port's build. Without `gtest_main`, each test defines its own `main()`. Test files use GoogleTest macros:
 
 ```cpp
 #include <gtest/gtest.h>
@@ -198,7 +198,21 @@ Set `framework = "custom"` (or omit the field) for any other framework or hand-w
 
 ## Dev-Dependencies
 
-`[dev-dependencies]` is meant for packages only tests use, but cmod does not resolve, fetch or link what it lists yet: `cmod resolve` and `cmod test` ignore the table, so a test cannot use those packages, and the framework hints above find headers only in a checkout already in `build/deps/`. Until that changes, declare a test library under `[dependencies]`. It is then built with the package and linked into its programs as well as its tests, and for a library package it becomes a dependency of every package that depends on yours.
+`[dev-dependencies]` lists packages only the tests use, such as a test framework or a helper library:
+
+```toml
+[dev-dependencies]
+"github.com/cmod-ecosystem/googletest" = { branch = "cmod-support" }
+```
+
+- `cmod resolve` locks them in `cmod.lock` with the rest of the graph, and `cmod --locked` checks they are there.
+- `cmod build` and `cmod run` never build or link them, and the package's own sources never see their headers or defines.
+- `cmod test` builds them after the package, and gives each test their modules, include directories, `public_defines` and `public_flags` (ADR 0008), and links their libraries and the system libraries they name (ADR 0007).
+- A package that depends on yours does not resolve your dev-dependencies.
+
+In a workspace, each member's dev-dependencies are locked in the workspace's `cmod.lock` (a path is relative to the member, as in `[dependencies]`), and reach that member's tests only.
+
+A project that already declares dev-dependencies and has a `cmod.lock` from cmod 0.1.0-alpha.20 or earlier must run `cmod resolve` once: `--locked` reports that lockfile as outdated.
 
 ## Filtering and Selection
 

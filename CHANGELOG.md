@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`cmod.lock` holds `[dev-dependencies]`** (#256). A project that declares dev-dependencies and has a `cmod.lock` from 0.1.0-alpha.20 or earlier: `--locked` commands report the lockfile as outdated, and the next `cmod build` or `cmod test` without `--locked` resolves them into it, as `cmod resolve` does. Run `cmod resolve` once and commit the lockfile.
+
+### Added
+
+- **`[dev-dependencies]` work** (#256). They were read and ignored, so a test framework had to go under `[dependencies]`, where it was built with the package, linked into its programs, and resolved by every package that used it. `cmod resolve`, `add` and `update` now lock them (a workspace member's in the workspace's `cmod.lock`). `cmod test` builds them after the package and gives the tests their modules, headers, public defines and flags (ADR 0008) and libraries (ADR 0007). `cmod build` and `cmod run` never build them, and a package that depends on yours does not resolve them. The cmod-ecosystem GoogleTest and Catch2 ports work as dev-dependencies.
+
 ### Fixed
 
 - **Every command in a workspace member uses the workspace's `cmod.lock`** (#271). `cmod build`, `test` and `run` inside a member read and wrote a `cmod.lock` of the member's own, and fetched into the member's `build/deps`, so the member could build with other commits than the workspace. They, and `deps`, `verify`, `sbom`, `vendor`, `tidy` and the other commands that read the lockfile, now use the workspace root's `cmod.lock`, `build/deps` and `vendor`; a build that needs to resolve resolves the workspace from its root. The member's build output stays in its own `build/`. A `cmod.lock` left inside a member is no longer read, and a warning says so.

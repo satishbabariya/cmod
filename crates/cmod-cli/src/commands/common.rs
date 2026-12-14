@@ -1444,7 +1444,14 @@ impl DependencyWalk {
                       tools: &mut BTreeSet<String>|
          -> Result<(), CmodError> {
             let used = manifest.dependencies_for(ctx);
-            for name in manifest.all_dependencies().keys() {
+            // `[dev-dependencies]` are locked for the package's tests
+            // (#256) and built only for them: left out like another
+            // target's
+            let declared = manifest
+                .all_dependencies()
+                .into_keys()
+                .chain(manifest.dev_dependencies.keys().cloned());
+            for name in declared.collect::<Vec<_>>().iter() {
                 if !used.contains_key(name) {
                     seeds.insert(name.clone());
                 }

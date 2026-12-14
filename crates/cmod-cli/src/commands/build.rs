@@ -2444,6 +2444,75 @@ pub(crate) fn build_cfg_context(
     )
 }
 
+/// Build the `[dev-dependencies]` of the package of `config` (#256) and
+/// give back what its tests compile and link with: theirs, and those of
+/// the packages they use. `cmod build` leaves them out
+/// ([`super::common::BuildPackages`]); `cmod test` builds them here, after
+/// the package, with the same walk the build makes but from a manifest
+/// that declares them too, so their features, checkouts and build tools
+/// are found as for any dependency. A package the build already made is
+/// not compiled again. Nothing for a package without dev-dependencies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_dev_dependencies(
+    config: &Config,
+    features: &[String],
+    no_default_features: bool,
+    locked: bool,
+    offline: bool,
+    no_cache: bool,
+    shell: &Shell,
+) -> Result<super::common::DepArtifacts, CmodError> {
+    if config.manifest.dev_dependencies.is_empty() {
+        return Ok(super::common::DepArtifacts::default());
+    }
+    let mut dev = Config::load_package(&config.root)?;
+    if let Some(root) = &config.workspace_root {
+        dev.join_workspace(root.clone());
+    }
+    dev.profile = config.profile;
+    dev.target = config.target.clone();
+    dev.verbosity = config.verbosity;
+    dev.locked = locked;
+    dev.offline = offline;
+    dev.no_cache = no_cache;
+    dev.enabled_features = features.to_vec();
+    dev.no_default_features = no_default_features;
+    for (name, dep) in &config.manifest.dev_dependencies {
+        dev.manifest
+            .dependencies
+            .entry(name.clone())
+            .or_insert_with(|| dep.clone());
+    }
+    let lockfile = Lockfile::load_existing(&dev.lockfile_path)?;
+    let cfg = build_cfg_context(&dev, features, no_default_features);
+    let pkg = super::common::PackageCfg::root(
+        &dev,
+        cfg,
+        lockfile.as_ref(),
+        dep_checkout(&dev, shell, false),
+        shell,
+        super::common::MissingConsent::Fail,
+    )?;
+    let (mut artifacts, _) =
+        build_path_dependencies(&dev, &pkg, shell, 0, false, &None, no_cache, &None)?;
+    if let Some(lockfile) = &lockfile {
+        let fetched = build_vendored_dependencies(
+            &dev,
+            &pkg,
+            pkg.packages.packages(lockfile),
+            dep_checkout(&dev, shell, false),
+            shell,
+            0,
+            false,
+            &None,
+            no_cache,
+            &None,
+        )?;
+        artifacts.merge(&fetched);
+    }
+    Ok(artifacts)
+}
+
 /// The root package of a build that is not run (`cmod test` after its
 /// build, `compile-commands`, `explain`): [`build_cfg_context`], the
 /// root's `[build]` folded in it, the packages its target uses and the

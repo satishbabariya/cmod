@@ -2184,6 +2184,141 @@ fn tag_v1(dir: &Path) {
     assert!(output.status.success(), "git tag: {}", stderr(&output));
 }
 
+/// `[dev-dependencies]` (#256): `checker`, a git package that uses
+/// `inner`, is locked by `cmod resolve`, never built by `cmod build`, and
+/// built for `cmod test`, whose test includes its header, gets its public
+/// define and links it. Testing leaves the package's own build as it was.
+/// A package that depends on `lib` does not lock `lib`'s dev-dependencies.
+#[test]
+fn test_real_git_dev_dependencies_are_locked_and_built_for_tests_only() {
+    let tmp = TempDir::new().unwrap();
+    let inner = tmp.path().join("inner");
+    write_package(
+        &inner,
+        "inner",
+        "static-lib",
+        &[("inner.cpp", "int inner_f() { return 1; }\n")],
+        &[],
+    );
+    tag_v1(&inner);
+    let checker = tmp.path().join("checker");
+    write_package(
+        &checker,
+        "checker",
+        "static-lib",
+        &[(
+            "checker.cpp",
+            "int inner_f();\nint checker_ok(int v) { return v + inner_f() == 3; }\n",
+        )],
+        &[git_dep("inner", &inner)],
+    );
+    fs::create_dir_all(checker.join("include")).unwrap();
+    fs::write(
+        checker.join("include/checker.h"),
+        "int checker_ok(int v);\n",
+    )
+    .unwrap();
+    let manifest = fs::read_to_string(checker.join("cmod.toml")).unwrap();
+    fs::write(
+        checker.join("cmod.toml"),
+        manifest.replace(
+            "[build]\ntype = \"static-lib\"\n",
+            "[build]\ntype = \"static-lib\"\npublic_defines = [\"CHECKER_ON\"]\n",
+        ),
+    )
+    .unwrap();
+    tag_v1(&checker);
+    let lib = tmp.path().join("lib");
+    write_package(
+        &lib,
+        "lib",
+        "static-lib",
+        &[(
+            "lib.cpp",
+            "#ifdef CHECKER_ON\n#error \"a dev-dependency reached the library's build\"\n#endif\n\
+             int lib_f() { return 2; }\n",
+        )],
+        &[],
+    );
+    let manifest = fs::read_to_string(lib.join("cmod.toml")).unwrap();
+    fs::write(
+        lib.join("cmod.toml"),
+        format!(
+            "{manifest}\n[dev-dependencies]\n{}\n",
+            git_dep("checker", &checker)
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(lib.join("tests")).unwrap();
+    fs::write(
+        lib.join("tests/check_test.cpp"),
+        "#include \"checker.h\"\n#ifndef CHECKER_ON\n#error \"CHECKER_ON did not reach the test\"\n\
+         #endif\nint lib_f();\nint main() { return checker_ok(lib_f()) ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    let output = run_cmod_with_local_git(&lib, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(lib.join("cmod.lock")).unwrap();
+    for name in ["checker", "inner"] {
+        assert!(
+            lock.contains(&format!("name = \"{name}\"")),
+            "{name} is not locked:\n{lock}"
+        );
+    }
+    let output = run_cmod_with_local_git(&lib, &["--locked", "resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // A package that uses `lib` does not lock what `lib` tests with
+    let manifest = fs::read_to_string(lib.join("cmod.toml")).unwrap();
+    tag_v1(&lib);
+    assert_eq!(fs::read_to_string(lib.join("cmod.toml")).unwrap(), manifest);
+    let app = tmp.path().join("app");
+    write_package(
+        &app,
+        "app",
+        "binary",
+        &[(
+            "main.cpp",
+            "int lib_f();\nint main() { return lib_f() == 2 ? 0 : 1; }\n",
+        )],
+        &[git_dep("lib", &lib)],
+    );
+    let output = run_cmod_with_local_git(&app, &["resolve", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lock = fs::read_to_string(app.join("cmod.lock")).unwrap();
+    assert!(lock.contains("name = \"lib\""), "{lock}");
+    assert!(!lock.contains("name = \"checker\""), "{lock}");
+
+    if !has_llvm_clang() {
+        eprintln!("Skipping the builds: LLVM Clang not found");
+        return;
+    }
+    let output = run_cmod_with_local_git_and_llvm(&lib, &["build", "--untrusted", "-v"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let log = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        !log.contains("deps/checker"),
+        "the build built a dev-dependency:\n{log}"
+    );
+
+    let output = run_cmod_with_local_git_and_llvm(&lib, &["--locked", "test", "--untrusted"]);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+
+    let output = run_cmod_with_local_git_and_llvm(&lib, &["build", "--untrusted"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let log = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        !log.contains("Compiled") && !log.contains("Linked"),
+        "testing changed the package's build:\n{log}"
+    );
+}
+
 /// `root -> a -> b`, git packages where `a` calls `b`: `root` and the
 /// directory holding the repositories.
 ///

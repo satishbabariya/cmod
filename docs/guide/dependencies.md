@@ -309,7 +309,7 @@ A feature of your own can turn on an optional dependency with `"dep:<name>"`, or
 
 ## Dev and Build Dependencies
 
-`[dev-dependencies]` are meant for `cmod test`, but are not resolved or fetched yet (see [Dev-Dependencies](testing.md#dev-dependencies)). `[build-dependencies]` are tools, such as a code generator, that the package's `[[generate]]` steps run during the build (ADR 0006): they are locked with the rest of the graph, built for the machine cmod runs on, and never linked into your package. A fetched package that runs code at build time needs the root's consent in `[security] build_tools`. See [`[build-dependencies]`](configuration.md#build-dependencies) and [Code Generators](building.md#code-generators).
+`[dev-dependencies]` are for `cmod test` only: locked with the rest, built and linked for the tests, and never resolved by a package that depends on yours (see [Dev-Dependencies](testing.md#dev-dependencies)). `[build-dependencies]` are tools, such as a code generator, that the package's `[[generate]]` steps run during the build (ADR 0006): they are locked with the rest of the graph, built for the machine cmod runs on, and never linked into your package. A fetched package that runs code at build time needs the root's consent in `[security] build_tools`. See [`[build-dependencies]`](configuration.md#build-dependencies) and [Code Generators](building.md#code-generators).
 
 ## Target-Specific Dependencies
 

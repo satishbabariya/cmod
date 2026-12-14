@@ -39,7 +39,8 @@ pub fn run(name: String, shell: &Shell) -> Result<(), CmodError> {
             manifest.all_dependencies().contains_key(&name)
                 || manifest.build_dependencies.contains_key(&name)
         }
-        None => false,
+        // The package's own `[dev-dependencies]` are locked too (#256)
+        None => config.manifest.dev_dependencies.contains_key(&name),
     };
     if let (Some(mut lockfile), false) = (lockfile, still_declared) {
         lockfile.remove_package(&name);

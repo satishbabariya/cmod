@@ -128,12 +128,16 @@ pub fn run(
 
     let mut lockfile = match &workspace {
         None => {
-            let lockfile = resolver.add_dependency(
-                &mut config.manifest,
-                dep_key.clone(),
-                dependency,
-                existing_lock.as_ref(),
-            )?;
+            if config.manifest.dependencies.contains_key(&dep_key) {
+                return Err(CmodError::DependencyAlreadyExists { name: dep_key });
+            }
+            config
+                .manifest
+                .dependencies
+                .insert(dep_key.clone(), dependency);
+            // The lock keeps the package's `[dev-dependencies]` (#256)
+            let manifest = super::resolve::resolution_manifest(&config)?;
+            let lockfile = resolver.resolve(&manifest, existing_lock.as_ref(), false, false)?;
             super::host::check_build_tool_changes(
                 &config,
                 existing_lock.as_ref(),
