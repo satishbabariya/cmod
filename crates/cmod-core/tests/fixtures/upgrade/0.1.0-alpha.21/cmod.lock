@@ -1,0 +1,32 @@
+version = 1
+integrity = "sha256:bcf48f2701c2f3cfa4aba4cb64d0ad316d1af759f0560557ef914ef3bd2f84f5"
+
+[[package]]
+name = "github.com/cmod-ecosystem/fmt"
+version = "0.0.0-20261211-c9a7231d"
+source = "git"
+repo = "https://github.com/cmod-ecosystem/fmt"
+commit = "c9a7231de4405b8b50aab5ae0cbd2d216425de7e"
+hash = "sha256:2d2b4b09727e402ad99f6f5c99c6548b5d2938e87969d2f887aa0c6aed2abd0d"
+deps = []
+features = []
+
+[package.toolchain]
+compiler = "clang"
+
+[package.targets]
+
+[[package]]
+name = "github.com/cmod-ecosystem/json"
+version = "0.0.0-20260312-3761884f"
+source = "git"
+repo = "https://github.com/cmod-ecosystem/json"
+commit = "3761884fb33141f616b71781a9c28cee06f04079"
+hash = "sha256:40950f08ea387533fa5dd5124b2b97a63279e40e5c3f1a73e9c41dd5ba56ecec"
+deps = []
+features = []
+
+[package.toolchain]
+compiler = "clang"
+
+[package.targets]
