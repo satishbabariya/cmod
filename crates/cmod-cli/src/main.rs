@@ -140,7 +140,7 @@ enum Commands {
         #[arg(long)]
         force: bool,
 
-        /// Remote cache URL (overrides manifest [cache].shared_url)
+        /// Remote cache URL (overrides manifest [cache].shared_url) (experimental)
         #[arg(long)]
         remote_cache: Option<String>,
 
@@ -156,11 +156,11 @@ enum Commands {
         #[arg(long)]
         timings: bool,
 
-        /// Enable distributed build across remote workers
+        /// Enable distributed build across remote workers (experimental)
         #[arg(long)]
         distributed: bool,
 
-        /// Worker endpoints for distributed builds (comma-separated URLs)
+        /// Worker endpoints for distributed builds, comma-separated URLs (experimental)
         #[arg(long, value_delimiter = ',')]
         workers: Vec<String>,
 
@@ -250,7 +250,7 @@ enum Commands {
 
     /// Verify integrity and security
     Verify {
-        /// Check commit signatures
+        /// Check commit signatures (experimental)
         #[arg(long)]
         signatures: bool,
     },
@@ -325,7 +325,7 @@ enum Commands {
         package: Option<String>,
     },
 
-    /// Search for modules by name
+    /// Search for modules by name (experimental)
     Search {
         /// Search query (substring match)
         query: String,
@@ -366,7 +366,7 @@ enum Commands {
         output: Option<String>,
     },
 
-    /// Publish a release (create a Git tag)
+    /// Publish a release: create a Git tag (experimental)
     Publish {
         /// Dry run — show what would happen without making changes
         #[arg(long)]
@@ -402,7 +402,7 @@ enum Commands {
     /// Validate module naming, identity, and structure rules
     Check,
 
-    /// Manage plugins
+    /// Manage plugins (experimental)
     Plugin {
         #[command(subcommand)]
         action: PluginAction,
@@ -414,16 +414,16 @@ enum Commands {
     /// Export a CMakeLists.txt for interop with CMake-based projects
     EmitCmake,
 
-    /// Migrate from another build system to cmod
+    /// Migrate from another build system to cmod (experimental)
     Migrate {
         #[command(subcommand)]
         from: MigrateFrom,
     },
 
-    /// Start the LSP server for IDE integration
+    /// Start the LSP server for IDE integration (experimental)
     Lsp,
 
-    /// Registry index maintenance (validation for submission PRs)
+    /// Registry index maintenance, validation for submission PRs (experimental)
     Registry {
         #[command(subcommand)]
         action: RegistryAction,
@@ -501,13 +501,13 @@ enum CacheAction {
     Status,
     /// Clear the local cache
     Clean,
-    /// Push local cache entries to remote cache
+    /// Push local cache entries to remote cache (experimental)
     Push {
         /// Remote cache URL (overrides manifest [cache].shared_url)
         #[arg(long = "remote", value_name = "URL")]
         remote: Option<String>,
     },
-    /// Pull cache entries from remote cache
+    /// Pull cache entries from remote cache (experimental)
     Pull {
         /// Remote cache URL (overrides manifest [cache].shared_url)
         #[arg(long = "remote", value_name = "URL")]
@@ -515,7 +515,7 @@ enum CacheAction {
     },
     /// Run garbage collection (evict old/oversized entries)
     Gc,
-    /// Export a cached module as a BMI package
+    /// Export a cached module as a BMI package (experimental)
     Export {
         /// Module name to export
         module: String,
@@ -524,14 +524,14 @@ enum CacheAction {
         /// Output directory
         output: String,
     },
-    /// Import a BMI package into the local cache
+    /// Import a BMI package into the local cache (experimental)
     Import {
         /// Path to the BMI package directory
         path: String,
     },
     /// Show cache status as JSON (machine-readable)
     StatusJson,
-    /// Inspect a specific cache entry
+    /// Inspect a specific cache entry (experimental)
     Inspect {
         /// Module name
         module: String,
@@ -540,9 +540,44 @@ enum CacheAction {
     },
 }
 
+/// What `command` runs that ADR 0010 section 3 lists as experimental, if
+/// anything: not promised for beta, labelled "(experimental)" in `--help`.
+/// A build with a remote cache says so itself, as the manifest can name one.
+fn experimental(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::Search { .. } => Some("`cmod search`"),
+        Commands::Publish { .. } => Some("`cmod publish`"),
+        Commands::Plugin { .. } => Some("`cmod plugin`"),
+        Commands::Migrate { .. } => Some("`cmod migrate`"),
+        Commands::Lsp => Some("`cmod lsp`"),
+        Commands::Registry { .. } => Some("`cmod registry`"),
+        Commands::Cache { action } => match action {
+            CacheAction::Push { .. } => Some("`cmod cache push`"),
+            CacheAction::Pull { .. } => Some("`cmod cache pull`"),
+            CacheAction::Export { .. } => Some("`cmod cache export`"),
+            CacheAction::Import { .. } => Some("`cmod cache import`"),
+            CacheAction::Inspect { .. } => Some("`cmod cache inspect`"),
+            _ => None,
+        },
+        Commands::Verify { signatures: true } => Some("`cmod verify --signatures`"),
+        Commands::Build {
+            distributed,
+            workers,
+            ..
+        } if *distributed || !workers.is_empty() => Some("a distributed build"),
+        _ => None,
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let shell = Shell::new(cli.verbosity());
+    // ADR 0010 section 3: an experimental command says so, once, on stderr
+    if let Some(what) = experimental(&cli.command) {
+        shell.warn(format!(
+            "{what} is experimental: it may change in any release (ADR 0010)"
+        ));
+    }
 
     let result = match cli.command {
         Commands::Init {

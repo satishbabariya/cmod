@@ -4261,3 +4261,58 @@ fn test_guide_documents_every_command_and_manifest_key() {
          {undocumented:?}"
     );
 }
+/// ADR 0010, B4: what section 3 lists as experimental says so. `--help`
+/// labels each command "(experimental)", running one prints one warning
+/// line on stderr, and a promised command prints none.
+#[test]
+fn test_experimental_commands_say_so() {
+    let help = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(args)
+            .arg("--help")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let labelled = |text: &str, name: &str| {
+        text.lines()
+            .any(|l| l.split_whitespace().next() == Some(name) && l.ends_with("(experimental)"))
+    };
+    let top = help(&[]);
+    for name in ["search", "publish", "plugin", "migrate", "lsp", "registry"] {
+        assert!(labelled(&top, name), "{name} is not labelled:\n{top}");
+    }
+    for name in ["build", "test", "cache", "verify", "fmt", "status"] {
+        assert!(!labelled(&top, name), "{name} is promised:\n{top}");
+    }
+    let cache = help(&["cache"]);
+    for name in ["push", "pull", "export", "import", "inspect"] {
+        assert!(
+            labelled(&cache, name),
+            "cache {name} is not labelled:\n{cache}"
+        );
+    }
+    for name in ["status", "clean", "gc"] {
+        assert!(
+            !labelled(&cache, name),
+            "cache {name} is promised:\n{cache}"
+        );
+    }
+    assert!(help(&["verify"]).contains("(experimental)"));
+    assert!(help(&["build"]).contains("(experimental)"));
+
+    let tmp = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cmod"))
+            .args(args)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let warned = run(&["registry", "validate", "missing"]);
+    assert_eq!(warned.matches("is experimental").count(), 1, "{warned}");
+    assert!(warned.contains("`cmod registry`"), "{warned}");
+    let promised = run(&["status"]);
+    assert!(!promised.contains("experimental"), "{promised}");
+}
