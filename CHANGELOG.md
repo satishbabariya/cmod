@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The VS Code extension uses a current cmod** (#262). It wanted cmod 0.1.0-alpha.3, and downloaded it whenever the cmod on `PATH` was any other version. It now wants the release it ships with (each release sets it, and a test fails if they differ), and uses a cmod on `PATH` that is that version or newer.
 - **`cmod compile-commands` names the std module's BMI when only a dependency imports `std`** (#232, ADR 0009). It builds no dependency, so it learned that the build needs `std` only from the package's own sources: a program that imported a path or git dependency's module, which itself imports `std`, got entries without the std BMI, and clangd could not load the module. It now reads the dependencies' sources for `import std;` and `import std.compat;` too.
 - **MSVC builds find imports with `cl /scanDependencies`** (#231). The MSVC backend had no scanner, so MSVC builds always read `import` declarations from the source text, which cannot tell an import behind `#if` or a macro from one the compile sees. cmod now scans each source with `cl /scanDependencies`, with the flags it compiles with, as it scans with `clang-scan-deps` under Clang and with GCC's own scanner. The headers a scan reads come from `/sourceDependencies`, so a changed header rescans only the sources that include it. A source the scan fails on still falls back to its text, as before.
 
