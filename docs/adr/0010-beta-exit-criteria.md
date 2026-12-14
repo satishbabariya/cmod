@@ -139,7 +139,7 @@ Where no check exists yet, adding one is part of the criterion.
 | B6 | Real projects build: every cmod-ecosystem port's program, and the llvm-tblgen port's tools and its comparison with CMake's outputs. | `ecosystem-check.sh`, the Ecosystem workflow, the llvm-tblgen `check` workflow | **Met** |
 | B7 | No known bug where cmod's output is wrong without an error. | The open issues below | **Not met**: #231, #232, #233 |
 | B8 | Release notes say what changed for users. The GitHub release body is the CHANGELOG.md section for the tag, with behaviour changes first. `RELEASE.md` is removed, or kept current. | `scripts/release-notes.sh`, which the Release workflow runs for the body: it fails when the tag has no section, or when `### Changed` is not the section's first subsection. A test in `cli_integration.rs` runs it on the newest release. `RELEASE.md` is removed. | **Met** |
-| B9 | The guide documents every promised command and manifest key. | No check yet. A test that every subcommand in `cmod --help` has a heading in `docs/guide/cli-reference.md`, and that every promised top-level key of `cmod.toml` has one in `docs/guide/configuration.md`. | **Met for commands, no check**; keys not yet compared |
+| B9 | The guide documents every promised command and manifest key. | `test_guide_documents_every_command_and_manifest_key` in `cli_integration.rs`: every subcommand in `cmod --help` has a heading in `docs/guide/cli-reference.md`, and every top-level key of `cmod.toml` (`MANIFEST_KEYS`) a row in `docs/guide/configuration.md`'s table that links to one of its headings. | **Met** |
 
 **Open issues:**
 
