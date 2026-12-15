@@ -202,6 +202,7 @@ pub fn run(
         deps: (&config, &root),
         members: BTreeSet::new(),
         upstream: DepArtifacts::default(),
+        built_packages: None,
     };
     let summary = test_single_project(&config, &root, &built, shell, &opts)?;
 
@@ -234,6 +235,11 @@ struct Built<'a> {
     /// ...and the BMIs and objects of those it depends on, from the
     /// workspace's build directory ([`upstream_members`]).
     upstream: DepArtifacts,
+    /// For a workspace member, the git packages the workspace's build made
+    /// for any member: its tests' dev-dependencies are not built again
+    /// (and so not rebuilt in a sibling's place, with other features).
+    /// Otherwise those of `deps`.
+    built_packages: Option<BTreeSet<String>>,
 }
 
 fn test_single_project(
@@ -540,12 +546,15 @@ fn compile_tests(
             &lockfile,
             backend.bmi_extension(),
         )?;
-        prebuilt.names = deps_pkg
-            .packages
-            .packages(&lockfile)
-            .into_iter()
-            .map(|p| p.name.clone())
-            .collect();
+        prebuilt.names = match &built.built_packages {
+            Some(names) => names.clone(),
+            None => deps_pkg
+                .packages
+                .packages(&lockfile)
+                .into_iter()
+                .map(|p| p.name.clone())
+                .collect(),
+        };
         prebuilt.artifacts = dep_artifacts.clone();
         link.merge(&dep_artifacts.link);
         super::common::add_flags(&mut public, &dep_artifacts.compile_flags);
@@ -1468,6 +1477,18 @@ fn test_workspace(
 
     let mut overall_summary = TestSummary::new();
     let mut member_summaries: Vec<(String, TestSummary)> = Vec::new();
+    let lockfile = cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)?;
+    // What the workspace's build made, for every member
+    let built_packages: BTreeSet<String> = lockfile
+        .as_ref()
+        .map(|lock| {
+            root.packages
+                .packages(lock)
+                .into_iter()
+                .map(|p| p.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
 
     for member in &ordered_members {
         // Skip members not matching --package filter
@@ -1491,10 +1512,16 @@ fn test_workspace(
         // (its defaults and what the members depending on it ask for), as
         // `cmod build` evaluates them.
         let member_cfg = root.member_cfg(&member.path, &member.manifest);
+        // Its git packages are those its own walk reaches (#278); its
+        // tests get those its dev-dependencies reach too, of those the
+        // workspace's build made, and build the rest
+        let member_deps =
+            root.for_member(&member.path, &member.manifest, lockfile.as_ref(), false)?;
+        let test_deps = root.for_member(&member.path, &member.manifest, lockfile.as_ref(), true)?;
         let member_pkg = PackageCfg {
             build: member_config.manifest.effective_build(&member_cfg)?,
             cfg: member_cfg,
-            packages: root.packages.clone(),
+            packages: member_deps.packages.clone(),
             features: root.features.clone(),
             host: root.host.clone(),
             path_deps: root.path_deps.clone(),
@@ -1508,9 +1535,10 @@ fn test_workspace(
             upstream_members(config, root, &ws, member, &member_config).and_then(|upstream| {
                 let built = Built {
                     dir: config.build_dir().join(&member.name),
-                    deps: (config, root),
+                    deps: (config, &test_deps),
                     members: members.clone(),
                     upstream,
+                    built_packages: Some(built_packages.clone()),
                 };
                 test_single_project(&member_config, &member_pkg, &built, shell, opts)
             });

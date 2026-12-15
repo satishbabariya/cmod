@@ -179,6 +179,34 @@ impl PackageCfg {
                 .unwrap_or_else(|| manifest.activated_features(&[], true)),
         )
     }
+
+    /// This (the workspace root's) context for the workspace member in
+    /// `dir`: the same, but its packages are those the member's own walk
+    /// reaches (its dependencies, the members it depends on and theirs),
+    /// as a build inside the member picks them (#278). With `tests`, its
+    /// `[dev-dependencies]` are followed too. Nothing is fetched: a package
+    /// the root's walk did not find (a dev-dependency only) stays unfound.
+    pub fn for_member(
+        &self,
+        dir: &Path,
+        manifest: &Manifest,
+        lockfile: Option<&Lockfile>,
+        tests: bool,
+    ) -> Result<PackageCfg, CmodError> {
+        let mut manifest = manifest.clone();
+        if tests {
+            for (name, dep) in manifest.dev_dependencies.clone() {
+                manifest.dependencies.entry(name).or_insert(dep);
+            }
+        }
+        let packages =
+            self.packages
+                .walk_from(&[(manifest, dir.to_path_buf())], lockfile, &self.cfg)?;
+        Ok(PackageCfg {
+            packages: Arc::new(packages),
+            ..self.clone()
+        })
+    }
 }
 
 /// `manifest`'s `[build]` folded for `cfg` (`Manifest::effective_build`).
@@ -1680,6 +1708,25 @@ impl BuildPackages {
             root: config.root.clone(),
             walk,
             checkouts,
+        })
+    }
+
+    /// The packages a walk from `roots` reaches, with what this walk found
+    /// on disk: a workspace member's share of the workspace's (#278). It
+    /// fetches nothing; a package this walk did not find stays unfound.
+    pub fn walk_from(
+        &self,
+        roots: &[(Manifest, PathBuf)],
+        lockfile: Option<&Lockfile>,
+        cfg: &CfgContext,
+    ) -> Result<Self, CmodError> {
+        let walk = DependencyWalk::new(roots, lockfile, cfg, |pkg| {
+            Ok(self.checkouts.get(&pkg.name).cloned().flatten())
+        })?;
+        Ok(BuildPackages {
+            root: self.root.clone(),
+            walk,
+            checkouts: self.checkouts.clone(),
         })
     }
 

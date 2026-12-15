@@ -1861,8 +1861,10 @@ fn build_workspace(
         super::common::MissingConsent::Fail,
     )?;
 
-    // Build external git dependencies first (shared across all workspace members)
-    let git_dep_artifacts = if !lockfile.packages.is_empty() {
+    // Build external git dependencies first: every package a member uses,
+    // once. Each member then gets the artifacts of those its own walk
+    // reaches, as a build inside it would (#278).
+    if !lockfile.packages.is_empty() {
         build_vendored_dependencies(
             config,
             &root,
@@ -1875,10 +1877,12 @@ fn build_workspace(
             no_cache,
             dry_run,
             None,
-        )?
-    } else {
-        super::common::DepArtifacts::default()
-    };
+        )?;
+    }
+    let (root_backend_cfg, root_compiler, _) = setup_compiler(config, &root.build, &[]);
+    let bmi_ext = cmod_build::compiler::make_backend(root_compiler, &root_backend_cfg)?
+        .bmi_extension()
+        .to_string();
 
     // Build members in topological order so dependencies are built first
     let ordered_members = ws.build_order()?;
@@ -1937,6 +1941,11 @@ fn build_workspace(
             },
             &member.name,
         );
+
+        // The git packages this member uses (#278), as built above
+        let member_pkg = root.for_member(&member.path, &member.manifest, Some(&lockfile), false)?;
+        let git_dep_artifacts =
+            super::common::collect_dep_artifacts(config, &member_pkg, &lockfile, &bmi_ext)?;
 
         let Some(MemberBuild {
             sources,
