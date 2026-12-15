@@ -2286,6 +2286,62 @@ fn test_real_test_runner_words_and_timeouts() {
     );
 }
 
+/// `framework = "gtest"` with a GoogleTest package as a dev-dependency
+/// (#265): the package's own headers and library reach the test, and the
+/// hint adds no `-lgtest`, which would name a GoogleTest the linker cannot
+/// find.
+#[test]
+fn test_real_git_gtest_framework_with_the_port_as_a_dev_dependency() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let gtest = tmp.path().join("googletest");
+    write_package(
+        &gtest,
+        "googletest",
+        "static-lib",
+        &[("gtest.cpp", "int gtest_f() { return 7; }\n")],
+        &[],
+    );
+    fs::create_dir_all(gtest.join("include/gtest")).unwrap();
+    fs::write(gtest.join("include/gtest/gtest.h"), "int gtest_f();\n").unwrap();
+    tag_v1(&gtest);
+    let app = tmp.path().join("app");
+    write_package(
+        &app,
+        "app",
+        "static-lib",
+        &[("app.cpp", "int app_f() { return 7; }\n")],
+        &[],
+    );
+    let manifest = fs::read_to_string(app.join("cmod.toml")).unwrap();
+    fs::write(
+        app.join("cmod.toml"),
+        format!(
+            "{manifest}\n[dev-dependencies]\n{}\n\n[test]\nframework = \"gtest\"\n",
+            git_dep("googletest", &gtest)
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(
+        app.join("tests/g.cpp"),
+        "#include <gtest/gtest.h>\nint main() { return gtest_f() == 7 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    // Fails with `library 'gtest' not found` when the hint adds `-lgtest`
+    // and no system GoogleTest is installed
+    let output = run_cmod_with_local_git_and_llvm(&app, &["test", "--untrusted"]);
+    assert!(
+        output.status.success(),
+        "cmod test: {}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+}
+
 /// `[dev-dependencies]` (#256): `checker`, a git package that uses
 /// `inner`, is locked by `cmod resolve`, never built by `cmod build`, and
 /// built for `cmod test`, whose test includes its header, gets its public

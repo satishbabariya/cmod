@@ -176,7 +176,7 @@ Add GoogleTest as a dev-dependency, as for Catch2:
 "github.com/cmod-ecosystem/googletest" = { branch = "cmod-support" }
 ```
 
-The port's headers and library reach test builds as any dev-dependency's do; leave `framework` unset with it. `framework = "gtest"` adds `googletest/include` of a checkout in `build/deps/` whose name contains `googletest`, and `-lgtest -lgtest_main -lpthread`, to test builds: the `-l` flags need a GoogleTest the linker finds on its own search path, such as a system install, not the port's build. Without `gtest_main`, each test defines its own `main()`. Test files use GoogleTest macros:
+The port's headers and library reach test builds as any dev-dependency's do, and `framework` adds nothing for it. With `framework = "gtest"` and a checkout in `build/deps/` whose name contains `googletest` that is not a dependency, cmod adds its `googletest/include`, and `-lgtest -lgtest_main -lpthread`, to test builds: the `-l` flags need a GoogleTest the linker finds on its own search path, such as a system install. The port has no `gtest_main`, so each test defines its own `main()`. Test files use GoogleTest macros:
 
 ```cpp
 #include <gtest/gtest.h>
@@ -335,7 +335,7 @@ The `--format` flag controls how test results are reported.
 
 ### `human` (default)
 
-Human-readable colored terminal output. A test is named after its file, without the extension:
+Human-readable colored terminal output. A test is named after its file, without the extension. Tests whose files share a name are named by their path from the package root instead (`tests/a/foo`, `tests/b/foo`), and with the extension when only that differs (`tests/check.cpp`, `tests/check.cc`):
 
 ```text
      Testing running tests...

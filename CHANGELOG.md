@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A test that times out is killed with every process it started** (#259). cmod killed only the process it started, so a test run by a `[test] runner` that did not `exec` it kept running after the timeout was reported. The test and its runner are now stopped and killed together (`taskkill /T` on Windows), and what the test wrote to stderr before the timeout is shown, as for a failed test.
 - **A test that prints a lot passes within its timeout.** With a `timeout` set, cmod read a test's output only after it exited, so a test that wrote more than a pipe holds (about 64 KB on macOS and Linux) waited for a reader and was reported as timed out. Output is now read as the test runs.
 - **A process a test leaves running no longer keeps `cmod test` waiting.** A test, or a runner, that started a background process holding its output made cmod wait for that process to end. cmod now takes what was written and goes on, five seconds after the test exits at most.
+- **Tests whose files differ only by extension get their own binaries** (#261). `tests/check.cpp` and `tests/check.cc` were both built as one `test_check-<hash>`, and one overwrote the other or the link failed. They are now named `tests/check.cpp` and `tests/check.cc`, each with its own binary. Other test names are unchanged.
+- **`[test] framework = "gtest"` links with the googletest port** (#265). With the cmod-ecosystem port as a dependency, the hint added `-lgtest -lgtest_main -lpthread`, which name a system GoogleTest, so the link failed unless one was installed. The hint now adds nothing for a GoogleTest that is a dependency; the port's headers and library reach the tests as before.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

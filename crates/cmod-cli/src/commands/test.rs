@@ -608,7 +608,7 @@ fn compile_tests(
         .test
         .as_ref()
         .and_then(|t| t.framework.clone());
-    let framework_flags = build_framework_flags(&framework, config);
+    let framework_flags = build_framework_flags(&framework, config, &dep_include_flags);
 
     // Extra test flags from manifest
     let extra_flags: Vec<String> = config
@@ -787,6 +787,8 @@ struct CompileOutcome {
 /// stem, and built as `test_<stem>`. Tests whose stems clash (`a/foo.cpp`
 /// and `b/foo.cpp`) are named by their path relative to `root` instead, and
 /// their binaries get a hash of that path, so no two tests share a binary.
+/// Tests whose paths differ only by extension (`check.cpp` and `check.cc`)
+/// keep the extension in their name and hash (#261).
 fn test_names(root: &Path, test_sources: &[PathBuf]) -> Vec<(String, String)> {
     let stem = |source: &Path| {
         source
@@ -795,9 +797,23 @@ fn test_names(root: &Path, test_sources: &[PathBuf]) -> Vec<(String, String)> {
             .unwrap_or("test")
             .to_string()
     };
+    let relative = |source: &Path, extension: bool| {
+        let path = source.strip_prefix(root).unwrap_or(source);
+        let path = if extension {
+            path.to_path_buf()
+        } else {
+            path.with_extension("")
+        };
+        path.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     let mut stem_counts: HashMap<String, usize> = HashMap::new();
+    let mut path_counts: HashMap<String, usize> = HashMap::new();
     for source in test_sources {
         *stem_counts.entry(stem(source)).or_default() += 1;
+        *path_counts.entry(relative(source, false)).or_default() += 1;
     }
     test_sources
         .iter()
@@ -806,16 +822,12 @@ fn test_names(root: &Path, test_sources: &[PathBuf]) -> Vec<(String, String)> {
             if stem_counts[&stem] == 1 {
                 return (stem.clone(), format!("test_{}", stem));
             }
-            let relative = source
-                .strip_prefix(root)
-                .unwrap_or(source)
-                .with_extension("")
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            let hash = hash_bytes(relative.as_bytes());
-            (relative, format!("test_{}-{}", stem, &hash[..8]))
+            let mut name = relative(source, false);
+            if path_counts[&name] > 1 {
+                name = relative(source, true);
+            }
+            let hash = hash_bytes(name.as_bytes());
+            (name, format!("test_{}-{}", stem, &hash[..8]))
         })
         .collect()
 }
@@ -988,7 +1000,14 @@ fn collect_obj_files(config: &Config, build: &Build, obj_dir: &Path) -> Vec<Path
 // Framework support
 // ---------------------------------------------------------------------------
 
-fn build_framework_flags(framework: &Option<String>, config: &Config) -> Vec<String> {
+/// The flags a `[test] framework` hint adds. `dep_include_flags` are the
+/// `-I` flags of the packages the tests use: a GoogleTest among them is a
+/// package cmod builds and links, so the hint adds nothing for it.
+fn build_framework_flags(
+    framework: &Option<String>,
+    config: &Config,
+    dep_include_flags: &[String],
+) -> Vec<String> {
     let mut flags = Vec::new();
     let fw = match framework {
         Some(f) => f.to_lowercase(),
@@ -1014,6 +1033,23 @@ fn build_framework_flags(framework: &Option<String>, config: &Config) -> Vec<Str
             }
         }
         "gtest" | "googletest" => {
+            // A GoogleTest among the tests' packages (the cmod-ecosystem
+            // port, checked out or vendored) brings its own headers and
+            // library; `-lgtest` would name a system GoogleTest the link
+            // may not find (#265)
+            let built = dep_include_flags.iter().any(|flag| {
+                flag.strip_prefix("-I").is_some_and(|dir| {
+                    Path::new(dir).components().any(|c| {
+                        c.as_os_str()
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .contains("googletest")
+                    })
+                })
+            });
+            if built {
+                return flags;
+            }
             if let Some(gtest_path) = find_framework_dir(&deps_dir, "googletest") {
                 let include = gtest_path.join("googletest").join("include");
                 if include.exists() {
@@ -2229,6 +2265,23 @@ mod tests {
         assert!(names[0].1.starts_with("test_foo-"), "{:?}", names);
         assert_ne!(names[0].1, names[1].1);
         assert_eq!(names[2], ("bar".to_string(), "test_bar".to_string()));
+    }
+
+    #[test]
+    fn test_names_disambiguate_sources_that_differ_by_extension() {
+        let root = Path::new("/p");
+        let sources = [
+            PathBuf::from("/p/tests/check.cpp"),
+            PathBuf::from("/p/tests/check.cc"),
+            PathBuf::from("/p/tests/a/check.cpp"),
+        ];
+        let names = test_names(root, &sources);
+        assert_eq!(names[0].0, "tests/check.cpp");
+        assert_eq!(names[1].0, "tests/check.cc");
+        // A clash of stems alone keeps the name without its extension
+        assert_eq!(names[2].0, "tests/a/check");
+        assert_ne!(names[0].1, names[1].1, "{:?}", names);
+        assert_ne!(names[0].1, names[2].1, "{:?}", names);
     }
 
     #[test]
