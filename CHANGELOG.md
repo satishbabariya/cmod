@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The schema RFC's example is a manifest cmod loads** (#250). `docs/rfc/rfc_unified_cmod_schema.md`, the reference for `cmod.toml`, showed `[security] sign_commits`, which is not a key, `[ide] lsp_server = true` instead of `"auto"`, `"on"` or `"off"`, plugins as names instead of tables with `path` and `capabilities`, and `trusted_sources = ["github.com"]`, which matches no repository. A test now loads the whole example.
 - **Tests whose files differ only by extension get their own binaries** (#261). `tests/check.cpp` and `tests/check.cc` were both built as one `test_check-<hash>`, and one overwrote the other or the link failed. They are now named `tests/check.cpp` and `tests/check.cc`, each with its own binary. Other test names are unchanged.
 - **`[test] framework = "gtest"` links with the googletest port** (#265). With the cmod-ecosystem port as a dependency, the hint added `-lgtest -lgtest_main -lpthread`, which name a system GoogleTest, so the link failed unless one was installed. The hint now adds nothing for a GoogleTest that is a dependency; the port's headers and library reach the tests as before.
 
