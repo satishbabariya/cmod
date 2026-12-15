@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The schema RFC's example is a manifest cmod loads** (#250). `docs/rfc/rfc_unified_cmod_schema.md`, the reference for `cmod.toml`, showed `[security] sign_commits`, which is not a key, `[ide] lsp_server = true` instead of `"auto"`, `"on"` or `"off"`, plugins as names instead of tables with `path` and `capabilities`, and `trusted_sources = ["github.com"]`, which matches no repository. A test now loads the whole example.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 The first beta (ADR 0010). From this release until 0.1.0, a `cmod.toml` and `cmod.lock` that a beta accepts keep their meaning in every later beta, a change that would break a project that builds today warns for at least one release before it is an error, and experimental features say so and carry no promise. Each of these has a check that runs before every release. A workspace member built from the root gets only its own git packages, and `cmod lsp` reads a member's dependencies from the workspace's lockfile.
