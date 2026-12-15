@@ -207,9 +207,10 @@ fn validate_lockfile(
                 // against the checksums `cmod vendor` recorded.
                 if !repo_path.starts_with(&deps_dir) {
                     match super::common::verify_vendored(pkg, &repo_path) {
-                        Ok(()) => {
+                        Ok(None) => {
                             shell.verbose("Verified", format!("{} — vendored copy OK", pkg.name))
                         }
+                        Ok(Some(warning)) => warnings.push(warning),
                         Err(e) => errors.push(e.to_string()),
                     }
                     continue;

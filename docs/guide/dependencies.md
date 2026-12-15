@@ -257,7 +257,7 @@ cmod --offline build    # builds from vendor/, fetching nothing
 
 Each git dependency is written to `vendor/<name>` (with `/` replaced by `_`, e.g. `vendor/github.com_fmtlib_fmt`) as the files of its locked commit, without the repository, so `git add vendor` commits the files themselves. Next to them, `.cmod-checksum.json` records the commit and the SHA-256 of every file. `cmod vendor` takes them from the build's checkout in `build/deps/` when it has the locked commit, and clones otherwise. It also writes `vendor/config.toml` (paths relative to `vendor/`) and a `vendor/.gitignore` for the `build/` directories vendored packages build into.
 
-A build uses a vendored package only as the lockfile locks it: a vendored copy at another commit stops the build (run `cmod vendor --sync`), and so does a vendored file that no longer matches its checksum (a security violation, exit code 3). `cmod verify` checks the same.
+A build uses a vendored package only as the lockfile locks it: a vendored copy at another commit stops the build (run `cmod vendor --sync`), and so does a vendored file that no longer matches its checksum (a security violation, exit code 3). A vendored copy without `.cmod-checksum.json`, which `cmod vendor` never makes, cannot be checked: the build warns and uses it, and so does a vendored git checkout (as older releases made them) whose tracked files were changed. Both will be errors in a later release; `cmod vendor --sync` vendors the package again. `cmod verify` checks the same.
 
 With `--offline`, a git dependency that is neither vendored nor checked out at its locked commit is an error rather than a fetch.
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A vendored copy cmod cannot check is warned about** (#264). A directory under `vendor/` without `.cmod-checksum.json` was used without a word by `cmod build` and passed `cmod verify`, and a vendored git checkout was checked for its commit but not its files. `cmod vendor` always writes the checksum file, so such a copy was made or changed by hand. `cmod build` and `cmod verify` now warn about it, and about a vendored checkout with changed tracked files, naming `cmod vendor --sync`. Both will be errors in a later release.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 The first beta (ADR 0010). From this release until 0.1.0, a `cmod.toml` and `cmod.lock` that a beta accepts keep their meaning in every later beta, a change that would break a project that builds today warns for at least one release before it is an error, and experimental features say so and carry no promise. Each of these has a check that runs before every release. A workspace member built from the root gets only its own git packages, and `cmod lsp` reads a member's dependencies from the workspace's lockfile.
