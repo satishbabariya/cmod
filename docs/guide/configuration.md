@@ -433,7 +433,7 @@ Test configuration. See the [Testing guide](testing.md) for full details.
 framework = "catch2"                         # Test framework hint: "catch2", "gtest", "custom"
 test_patterns = ["tests/**/*.cpp"]           # File patterns for test discovery
 exclude_patterns = ["tests/bench_*.cpp"]     # Patterns to exclude from tests
-runner = "valgrind"                          # Program that runs each test binary
+runner = "valgrind --leak-check=full"       # Program and arguments that run each test binary
 extra_flags = ["-fsanitize=address"]         # Extra compiler flags for test builds only
 timeout = 300                                # Per-test timeout in seconds (0 = no timeout)
 ```
@@ -443,7 +443,7 @@ timeout = 300                                # Per-test timeout in seconds (0 = 
 | `framework` | string | none | Framework hint: `"catch2"`, `"gtest"`, `"custom"` |
 | `test_patterns` | list | `[]` (every source under `tests/`) | Patterns selecting test sources under `tests/` |
 | `exclude_patterns` | list | `[]` | Patterns removing test sources |
-| `runner` | string | none | A program run with the test binary's path as its one argument; not split into words, not run through a shell |
+| `runner` | string or list | none | A program and its arguments, run with the test binary's path after them; a string is split into words at whitespace, without a shell. See [Testing](testing.md#custom-test-runners) |
 | `extra_flags` | list | `[]` | Extra compiler flags applied only to test builds |
 | `timeout` | integer | `0` | Per-test timeout in seconds (`0` = no timeout) |
 

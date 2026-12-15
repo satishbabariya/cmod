@@ -142,7 +142,7 @@ outputs = ["AArch64GenAsmWriter.inc"]
 framework = "catch2"                # catch2, gtest, custom
 test_patterns = ["tests/**/*.cpp"]
 exclude_patterns = ["tests/integration/**"]
-runner = ""                         # Custom test runner command (empty = direct execution)
+runner = ""                         # Test runner and its arguments, a string or a list (empty = direct execution)
 extra_flags = ["-fsanitize=address"] # Extra compiler flags for test builds only
 timeout = 300                       # Per-test timeout in seconds (0 = no timeout)
 

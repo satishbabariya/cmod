@@ -1120,7 +1120,7 @@ fn execute_tests(
             .unwrap_or(0)
     };
 
-    let custom_runner = config.manifest.test.as_ref().and_then(|t| t.runner.clone());
+    let custom_runner = test_runner(config);
 
     let san_env = sanitizer_env_vars(&opts.sanitize);
 
@@ -1155,11 +1155,34 @@ fn execute_tests(
     )
 }
 
+/// `[test] runner`'s program and arguments, empty to run each test
+/// directly (#252). A string with spaces that names a file, or a program on
+/// `PATH`, stays one program, as it was before arrays were accepted.
+fn test_runner(config: &Config) -> Vec<String> {
+    let Some(runner) = config
+        .manifest
+        .test
+        .as_ref()
+        .and_then(|t| t.runner.as_ref())
+    else {
+        return Vec::new();
+    };
+    runner.words(|program| {
+        Path::new(program).is_file()
+            || std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|dir| {
+                    dir.join(program).is_file()
+                        || (cfg!(windows) && dir.join(format!("{program}.exe")).is_file())
+                })
+            })
+    })
+}
+
 fn execute_tests_sequential(
     tests: &[CompiledTest],
     timeout_secs: u64,
     no_fail_fast: bool,
-    custom_runner: &Option<String>,
+    custom_runner: &[String],
     san_env: &[(String, String)],
     shell: &Shell,
 ) -> TestSummary {
@@ -1185,7 +1208,7 @@ fn execute_tests_parallel(
     jobs: usize,
     timeout_secs: u64,
     no_fail_fast: bool,
-    custom_runner: &Option<String>,
+    custom_runner: &[String],
     san_env: &[(String, String)],
     shell: &Shell,
 ) -> TestSummary {
@@ -1244,20 +1267,22 @@ fn execute_tests_parallel(
 fn execute_single_test(
     test: &CompiledTest,
     timeout_secs: u64,
-    custom_runner: &Option<String>,
+    runner: &[String],
     san_env: &[(String, String)],
 ) -> TestResult {
     let start = Instant::now();
 
-    let mut cmd = if let Some(ref runner) = custom_runner {
-        let mut c = std::process::Command::new(runner);
-        c.arg(&test.binary_path);
-        c
-    } else {
-        std::process::Command::new(&test.binary_path)
+    let mut cmd = match runner.split_first() {
+        Some((program, args)) => {
+            let mut c = std::process::Command::new(program);
+            c.args(args).arg(&test.binary_path);
+            c
+        }
+        None => std::process::Command::new(&test.binary_path),
     };
 
-    cmd.stdout(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
     // Set sanitizer environment variables
@@ -1281,100 +1306,171 @@ fn execute_single_test(
         }
     };
 
-    if timeout_secs > 0 {
+    // Both pipes are read while the test runs: a test that writes more
+    // than a pipe holds would otherwise wait for a reader until its
+    // timeout
+    let stdout = read_pipe(child.stdout.take());
+    let stderr = read_pipe(child.stderr.take());
+
+    let waited = if timeout_secs > 0 {
         use wait_timeout::ChildExt;
-        let timeout_dur = Duration::from_secs(timeout_secs);
-        match child.wait_timeout(timeout_dur) {
-            Ok(Some(status)) => {
-                // Completed within timeout
-                let stdout = child
-                    .stdout
-                    .take()
-                    .map(|mut s| {
-                        let mut buf = String::new();
-                        std::io::Read::read_to_string(&mut s, &mut buf).ok();
-                        buf
-                    })
-                    .unwrap_or_default();
-                let stderr = child
-                    .stderr
-                    .take()
-                    .map(|mut s| {
-                        let mut buf = String::new();
-                        std::io::Read::read_to_string(&mut s, &mut buf).ok();
-                        buf
-                    })
-                    .unwrap_or_default();
-
-                let test_status = if status.success() {
-                    TestStatus::Passed
-                } else {
-                    TestStatus::Failed {
-                        exit_code: status.code(),
-                    }
-                };
-
-                TestResult {
-                    name: test.name.clone(),
-                    status: test_status,
-                    duration: start.elapsed(),
-                    stdout,
-                    stderr,
-                    source: test.source.clone(),
-                }
-            }
-            Ok(None) => {
-                // Timed out
-                let _ = child.kill();
-                let _ = child.wait();
-                TestResult {
-                    name: test.name.clone(),
-                    status: TestStatus::TimedOut,
-                    duration: start.elapsed(),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    source: test.source.clone(),
-                }
-            }
-            Err(e) => TestResult {
-                name: test.name.clone(),
-                status: TestStatus::Failed { exit_code: None },
-                duration: start.elapsed(),
-                stdout: String::new(),
-                stderr: e.to_string(),
-                source: test.source.clone(),
-            },
-        }
+        child.wait_timeout(Duration::from_secs(timeout_secs))
     } else {
-        // No timeout
-        match child.wait_with_output() {
-            Ok(output) => {
-                let test_status = if output.status.success() {
-                    TestStatus::Passed
-                } else {
-                    TestStatus::Failed {
-                        exit_code: output.status.code(),
-                    }
-                };
-                TestResult {
-                    name: test.name.clone(),
-                    status: test_status,
-                    duration: start.elapsed(),
-                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-                    source: test.source.clone(),
+        child.wait().map(Some)
+    };
+    let (status, stdout, stderr) = match waited {
+        Ok(Some(status)) => {
+            let test_status = if status.success() {
+                TestStatus::Passed
+            } else {
+                TestStatus::Failed {
+                    exit_code: status.code(),
                 }
+            };
+            (
+                test_status,
+                stdout.recv().unwrap_or_default(),
+                stderr.recv().unwrap_or_default(),
+            )
+        }
+        Ok(None) => {
+            // Timed out: the test and every process it started, so a
+            // runner that does not `exec` the test leaves nothing running
+            // (#259). What they wrote is kept, unless a process that
+            // escaped still holds a pipe.
+            kill_tree(&mut child);
+            let _ = child.wait();
+            let grace = Duration::from_secs(1);
+            (
+                TestStatus::TimedOut,
+                stdout.recv_timeout(grace).unwrap_or_default(),
+                stderr.recv_timeout(grace).unwrap_or_default(),
+            )
+        }
+        Err(e) => (
+            TestStatus::Failed { exit_code: None },
+            String::new(),
+            e.to_string(),
+        ),
+    };
+    TestResult {
+        name: test.name.clone(),
+        status,
+        duration: start.elapsed(),
+        stdout,
+        stderr,
+        source: test.source.clone(),
+    }
+}
+
+/// Reads `pipe` to its end on a thread of its own, and sends what it read.
+fn read_pipe(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+) -> std::sync::mpsc::Receiver<String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    receiver
+}
+
+/// Kills `child` and every process it started. The tree is stopped first,
+/// until no new process appears in it, and then killed, so none is left
+/// that forked in between.
+#[cfg(unix)]
+fn kill_tree(child: &mut std::process::Child) {
+    let signal = |name: &str, pids: &[u32]| {
+        let _ = std::process::Command::new("kill")
+            .arg(format!("-{name}"))
+            .args(pids.iter().map(u32::to_string))
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    let mut tree = vec![child.id()];
+    for _ in 0..5 {
+        signal("STOP", &tree);
+        let found = process_tree(child.id());
+        if found.iter().all(|pid| tree.contains(pid)) {
+            break;
+        }
+        for pid in found {
+            if !tree.contains(&pid) {
+                tree.push(pid);
             }
-            Err(e) => TestResult {
-                name: test.name.clone(),
-                status: TestStatus::Failed { exit_code: None },
-                duration: start.elapsed(),
-                stdout: String::new(),
-                stderr: e.to_string(),
-                source: test.source.clone(),
-            },
         }
     }
+    signal("KILL", &tree);
+    let _ = child.kill();
+}
+
+/// On Windows, `taskkill /T` ends the process and the ones it started.
+#[cfg(windows)]
+fn kill_tree(child: &mut std::process::Child) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = child.kill();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn kill_tree(child: &mut std::process::Child) {
+    let _ = child.kill();
+}
+
+/// `root` and its descendants, from each process's parent: `/proc` on
+/// Linux, `ps` elsewhere.
+#[cfg(unix)]
+fn process_tree(root: u32) -> Vec<u32> {
+    let mut parents: Vec<(u32, u32)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            // `pid (comm) state ppid ...`; comm may hold spaces and `)`
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let ppid = stat
+                .rfind(')')
+                .and_then(|i| stat[i + 1..].split_whitespace().nth(1))
+                .and_then(|p| p.parse().ok());
+            if let Some(ppid) = ppid {
+                parents.push((pid, ppid));
+            }
+        }
+    }
+    if parents.is_empty() {
+        if let Ok(output) = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid="])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let mut fields = line.split_whitespace().map(str::parse::<u32>);
+                if let (Some(Ok(pid)), Some(Ok(ppid))) = (fields.next(), fields.next()) {
+                    parents.push((pid, ppid));
+                }
+            }
+        }
+    }
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        for &(pid, ppid) in &parents {
+            if ppid == parent && !tree.contains(&pid) {
+                tree.push(pid);
+            }
+        }
+        i += 1;
+    }
+    tree
 }
 
 fn update_summary(summary: &mut TestSummary, result: TestResult) {

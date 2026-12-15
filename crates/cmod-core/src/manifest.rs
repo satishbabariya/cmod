@@ -1095,15 +1095,85 @@ pub struct Test {
     pub test_patterns: Vec<String>,
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
-    /// Custom test runner command.
+    /// Custom test runner command: a program, or a program and its
+    /// arguments (#252).
     #[serde(default)]
-    pub runner: Option<String>,
+    pub runner: Option<TestRunner>,
     /// Additional compiler flags for test compilation.
     #[serde(default)]
     pub extra_flags: Vec<String>,
     /// Default per-test timeout in seconds (overridden by CLI --timeout).
     #[serde(default)]
     pub timeout: Option<u64>,
+}
+
+/// `[test] runner`: a string, or an array of the program and its arguments.
+/// Each test runs as the runner's words followed by the test binary's path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TestRunner {
+    /// `runner = "valgrind --leak-check=full"`. Split into words at
+    /// whitespace, a word quoted in `'` or `"` kept whole, unless the
+    /// whole string names a file, which beta.1 ran as one program.
+    Command(String),
+    /// `runner = ["valgrind", "--leak-check=full"]`, used as it is.
+    Words(Vec<String>),
+}
+
+impl TestRunner {
+    /// The program and arguments to run before the test binary's path;
+    /// empty when the runner is `""` or `[]`, which runs the test directly.
+    /// `exists` says whether a string names a program as it is, a file or a
+    /// program on `PATH`.
+    pub fn words(&self, exists: impl Fn(&str) -> bool) -> Vec<String> {
+        match self {
+            TestRunner::Words(words) => words.clone(),
+            TestRunner::Command(command) => {
+                let command = command.trim();
+                if command.is_empty() {
+                    Vec::new()
+                } else if !command.contains(char::is_whitespace) || exists(command) {
+                    vec![command.to_string()]
+                } else {
+                    split_words(command)
+                }
+            }
+        }
+    }
+}
+
+/// `command` split at whitespace, as a shell would without running one: a
+/// part quoted in `'` or `"` keeps its whitespace. A backslash is kept as it
+/// is, so Windows paths need no escaping.
+fn split_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                in_word = true;
+            }
+            None if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            None => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
 }
 
 /// Formatting configuration (`[format]` section in cmod.toml).
@@ -5813,5 +5883,52 @@ json = "^3""#,
             suggest_known_field("unknown field `typ`, expected one of `type`, `lto`\nmore"),
             "unknown field `typ`, expected one of `type`, `lto` (did you mean `type`?)\nmore"
         );
+    }
+
+    #[test]
+    fn test_runner_is_a_string_or_an_array() {
+        let runner = |toml: &str| {
+            let manifest = Manifest::from_str(&format!(
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[test]\n{toml}\n"
+            ))
+            .unwrap();
+            manifest.test.unwrap().runner.unwrap()
+        };
+        let never = |_: &str| false;
+        assert_eq!(
+            runner("runner = \"valgrind --leak-check=full\"").words(never),
+            ["valgrind", "--leak-check=full"]
+        );
+        assert_eq!(
+            runner("runner = [\"valgrind\", \"--leak-check=full\"]").words(never),
+            ["valgrind", "--leak-check=full"]
+        );
+        assert_eq!(runner("runner = \"valgrind\"").words(never), ["valgrind"]);
+        assert!(runner("runner = \"\"").words(never).is_empty());
+        assert!(runner("runner = []").words(never).is_empty());
+        // Quotes keep whitespace; backslashes stay
+        assert_eq!(
+            runner(r#"runner = 'run "C:\my tools\x.exe" -q'"#).words(never),
+            ["run", r"C:\my tools\x.exe", "-q"]
+        );
+        // A whole string that names a program is one program, as in beta.1
+        let spaced = runner("runner = \"/opt/my tools/run\"");
+        assert_eq!(
+            spaced.words(|p| p == "/opt/my tools/run"),
+            ["/opt/my tools/run"]
+        );
+        assert_eq!(spaced.words(never), ["/opt/my", "tools/run"]);
+        // Serialized as written
+        #[derive(Serialize)]
+        struct Written {
+            runner: TestRunner,
+        }
+        for (toml, written) in [
+            ("runner = [\"a\", \"b\"]", "runner = [\"a\", \"b\"]\n"),
+            ("runner = \"a b\"", "runner = \"a b\"\n"),
+        ] {
+            let runner = runner(toml);
+            assert_eq!(toml::to_string(&Written { runner }).unwrap(), written);
+        }
     }
 }

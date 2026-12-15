@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`[test] runner` takes arguments** (#252). `runner = "valgrind --leak-check=full"` is split into words, without a shell, and `runner = ["valgrind", "--leak-check=full"]` is accepted too. A string was one program before, so a runner with options failed to start. A string that names a file or a program on `PATH` as a whole, such as `"/opt/my tools/run"`, is still one program, and `runner = ""` runs each test directly, as the schema says.
+
+### Fixed
+
+- **A test that times out is killed with every process it started** (#259). cmod killed only the process it started, so a test run by a `[test] runner` that did not `exec` it kept running after the timeout was reported. The test and its runner are now stopped and killed together (`taskkill /T` on Windows), and what they printed before the timeout is shown.
+- **A test that prints a lot passes within its timeout.** With a `timeout` set, cmod read a test's output only after it exited, so a test that wrote more than a pipe holds (about 64 KB on macOS and Linux) waited for a reader and was reported as timed out. Output is now read as the test runs.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 The first beta (ADR 0010). From this release until 0.1.0, a `cmod.toml` and `cmod.lock` that a beta accepts keep their meaning in every later beta, a change that would break a project that builds today warns for at least one release before it is an error, and experimental features say so and carry no promise. Each of these has a check that runs before every release. A workspace member built from the root gets only its own git packages, and `cmod lsp` reads a member's dependencies from the workspace's lockfile.
