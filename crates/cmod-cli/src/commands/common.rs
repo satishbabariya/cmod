@@ -183,19 +183,25 @@ impl PackageCfg {
     /// This (the workspace root's) context for the workspace member in
     /// `dir`: the same, but its packages are those the member's own walk
     /// reaches (its dependencies, the members it depends on and theirs),
-    /// as a build inside the member picks them (#278). Nothing is fetched:
-    /// the root's walk already found every package a member can reach.
+    /// as a build inside the member picks them (#278). With `tests`, its
+    /// `[dev-dependencies]` are followed too. Nothing is fetched: a package
+    /// the root's walk did not find (a dev-dependency only) stays unfound.
     pub fn for_member(
         &self,
         dir: &Path,
         manifest: &Manifest,
         lockfile: Option<&Lockfile>,
+        tests: bool,
     ) -> Result<PackageCfg, CmodError> {
-        let packages = self.packages.walk_from(
-            &[(manifest.clone(), dir.to_path_buf())],
-            lockfile,
-            &self.cfg,
-        )?;
+        let mut manifest = manifest.clone();
+        if tests {
+            for (name, dep) in manifest.dev_dependencies.clone() {
+                manifest.dependencies.entry(name).or_insert(dep);
+            }
+        }
+        let packages =
+            self.packages
+                .walk_from(&[(manifest, dir.to_path_buf())], lockfile, &self.cfg)?;
         Ok(PackageCfg {
             packages: Arc::new(packages),
             ..self.clone()

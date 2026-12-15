@@ -312,7 +312,8 @@ fn workspace_commands(
         // The git packages this member uses (#278), and what they import
         // of std: a member that uses one that imports it needs its BMI
         // (#232)
-        let member_pkg = root.for_member(&member.path, &member.manifest, lockfile.as_ref())?;
+        let member_pkg =
+            root.for_member(&member.path, &member.manifest, lockfile.as_ref(), false)?;
         let git_deps = match &lockfile {
             Some(lockfile) => {
                 super::common::collect_dep_artifacts(config, &member_pkg, lockfile, bmi_ext)?

@@ -2424,15 +2424,19 @@ fn test_real_git_workspace_member_gets_only_its_own_packages() {
     fs::write(
         a.join("cmod.toml"),
         format!(
-            "{manifest}\n[dev-dependencies]\n{}\n",
-            git_dep("achk", &achk)
+            "{manifest}\n[dev-dependencies]\n{}\n{}\n",
+            git_dep("achk", &achk),
+            git_dep("breg", &breg)
         ),
     )
     .unwrap();
     fs::create_dir_all(a.join("tests")).unwrap();
     fs::write(
         a.join("tests/a_test.cpp"),
-        format!("#include \"achk.h\"\n{not_b}int main() {{ return achk_f() == 1 ? 0 : 1; }}\n"),
+        format!(
+            "#include \"achk.h\"\n#include \"breg.h\"\n{not_b}\
+             int main() {{ return achk_f() == 1 && breg_f() == 1 ? 0 : 1; }}\n"
+        ),
     )
     .unwrap();
     let b = root.join("b");
@@ -2482,9 +2486,28 @@ fn test_real_git_workspace_member_gets_only_its_own_packages() {
         format!("{not_b}{not_breg}int a_f() {{ return 1; }}\n"),
     )
     .unwrap();
+    let output = run_cmod_with_local_git_and_llvm(&root, &["build", "--untrusted"]);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    // `a`'s tests use `breg`, a dev-dependency of theirs and `b`'s
+    // dependency, as the workspace's build made it: not rebuilt for them
+    let output = run_cmod_with_local_git_and_llvm(&root, &["test", "--untrusted", "-v"]);
+    let log = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(output.status.success(), "{log}");
+    let a_tests = log
+        .split("member: a")
+        .nth(1)
+        .and_then(|rest| rest.split("member: ").next())
+        .unwrap_or_else(|| panic!("a was not tested:\n{log}"));
+    assert!(
+        !a_tests.contains("dependency: breg"),
+        "a's tests rebuilt b's dependency:\n{log}"
+    );
     for (dir, args) in [
-        (&root, ["build", "--untrusted"]),
-        (&root, ["test", "--untrusted"]),
         (&root, ["compile-commands", "--untrusted"]),
         (&a, ["build", "--untrusted"]),
         (&a, ["test", "--untrusted"]),

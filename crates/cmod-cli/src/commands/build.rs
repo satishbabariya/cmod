@@ -1943,7 +1943,7 @@ fn build_workspace(
         );
 
         // The git packages this member uses (#278), as built above
-        let member_pkg = root.for_member(&member.path, &member.manifest, Some(&lockfile))?;
+        let member_pkg = root.for_member(&member.path, &member.manifest, Some(&lockfile), false)?;
         let git_dep_artifacts =
             super::common::collect_dep_artifacts(config, &member_pkg, &lockfile, &bmi_ext)?;
 
