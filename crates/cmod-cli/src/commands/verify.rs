@@ -206,6 +206,7 @@ fn validate_lockfile(
                 // A vendored copy has no repository: its files are checked
                 // against the checksums `cmod vendor` recorded.
                 if !repo_path.starts_with(&deps_dir) {
+                    warnings.extend(super::common::vendored_checkout_changes(pkg, &repo_path));
                     match super::common::verify_vendored(pkg, &repo_path) {
                         Ok(None) => {
                             shell.verbose("Verified", format!("{} — vendored copy OK", pkg.name))

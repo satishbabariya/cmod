@@ -1055,9 +1055,9 @@ fn short_commit(commit: &str) -> &str {
 /// locked commit is taken as it is.
 ///
 /// Returns a warning for a copy whose files cannot be checked: one without
-/// [`VENDOR_CHECKSUM_FILE`] and `.git`, which `cmod vendor` never makes, or
-/// a git checkout whose tracked files differ from its HEAD (#264). Both are
-/// to be an error in a later release.
+/// [`VENDOR_CHECKSUM_FILE`] and `.git`, which `cmod vendor` never makes
+/// (#264). It is to be an error in a later release. A vendored git
+/// checkout's files are checked by [`vendored_checkout_changes`].
 pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<Option<String>, CmodError> {
     let Some(expected) = pkg.commit.as_deref() else {
         return Ok(None);
@@ -1110,8 +1110,6 @@ pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<Option<String>
         return Ok(None);
     }
 
-    let regenerate =
-        "run `cmod vendor --sync` to vendor it again; this will be an error in a later release";
     if dir.join(".git").exists() {
         let head = git2::Repository::open(dir)
             .and_then(|repo| repo.head()?.peel_to_commit().map(|c| c.id().to_string()))
@@ -1121,16 +1119,6 @@ pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<Option<String>
         if head != expected {
             return Err(stale(&head));
         }
-        let changed = modified_tracked_files(dir)?;
-        if !changed.is_empty() {
-            return Ok(Some(format!(
-                "vendored {} has local changes ({}), so it is not commit {}; {}",
-                pkg.name,
-                changed.join(", "),
-                short_commit(expected),
-                regenerate
-            )));
-        }
         return Ok(None);
     }
     Ok(Some(format!(
@@ -1139,8 +1127,44 @@ pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<Option<String>
         dir.display(),
         VENDOR_CHECKSUM_FILE,
         short_commit(expected),
-        regenerate
+        VENDOR_AGAIN
     )))
+}
+
+const VENDOR_AGAIN: &str =
+    "run `cmod vendor --sync` to vendor it again; this will be an error in a later release";
+
+/// A warning when `dir`, a vendored git checkout (as older `cmod vendor`
+/// left them), has tracked files that differ from its HEAD, or when that
+/// cannot be read (#264). Only HEAD was checked before, so neither is an
+/// error yet.
+pub fn vendored_checkout_changes(pkg: &LockedPackage, dir: &Path) -> Option<String> {
+    if !dir.join(".git").exists() || dir.join(VENDOR_CHECKSUM_FILE).exists() {
+        return None;
+    }
+    match modified_tracked_files(dir) {
+        Ok(changed) if changed.is_empty() => None,
+        Ok(changed) => Some(format!(
+            "vendored {} has local changes ({}); {}",
+            pkg.name,
+            changed.join(", "),
+            VENDOR_AGAIN
+        )),
+        Err(e) => Some(format!(
+            "vendored {}: its files cannot be checked ({}); {}",
+            pkg.name, e, VENDOR_AGAIN
+        )),
+    }
+}
+
+/// Print `warning` about a vendored package once per run: a command can
+/// walk the dependencies more than once (`cmod test` does, for
+/// `[dev-dependencies]`).
+fn warn_vendored_once(shell: &cmod_core::shell::Shell, warning: String) {
+    static WARNED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    if WARNED.lock().unwrap().insert(warning.clone()) {
+        shell.warn(warning);
+    }
 }
 
 /// Tracked files of the git checkout in `dir` that differ from its HEAD
@@ -1280,8 +1304,12 @@ pub fn ensure_dep_on_disk(
                     return Ok(Some(d));
                 }
             } else {
-                if let Some(warning) = verify_vendored(pkg, &d)? {
-                    shell.warn(warning);
+                let warnings = [
+                    verify_vendored(pkg, &d)?,
+                    vendored_checkout_changes(pkg, &d),
+                ];
+                for warning in warnings.into_iter().flatten() {
+                    warn_vendored_once(shell, warning);
                 }
                 return Ok(Some(d));
             }
@@ -2405,11 +2433,11 @@ mod tests {
         assert_eq!(verify_vendored(&git_package(&commit), &dir).unwrap(), None);
         assert!(verify_vendored(&git_package(COMMIT), &dir).is_err());
 
-        // A changed tracked file is warned about (#264)
+        // A changed tracked file is warned about (#264), not an error
+        assert_eq!(vendored_checkout_changes(&git_package(&commit), &dir), None);
         std::fs::write(dir.join("cmod.toml"), "[package]\nname = \"evil\"\n").unwrap();
-        let warning = verify_vendored(&git_package(&commit), &dir)
-            .unwrap()
-            .unwrap();
+        assert_eq!(verify_vendored(&git_package(&commit), &dir).unwrap(), None);
+        let warning = vendored_checkout_changes(&git_package(&commit), &dir).unwrap();
         assert!(
             warning.contains("has local changes (cmod.toml)")
                 && warning.contains("will be an error in a later release"),
