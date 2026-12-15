@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Tests whose files differ only by extension get their own binaries** (#261). `tests/check.cpp` and `tests/check.cc` were both built as one `test_check-<hash>`, and one overwrote the other or the link failed. They are now named `tests/check.cpp` and `tests/check.cc`, each with its own binary. Other test names are unchanged.
+- **`[test] framework = "gtest"` links with the googletest port** (#265). With the cmod-ecosystem port as a dependency, the hint added `-lgtest -lgtest_main -lpthread`, which name a system GoogleTest, so the link failed unless one was installed. The hint now adds nothing for a GoogleTest that is a dependency; the port's headers and library reach the tests as before.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 The first beta (ADR 0010). From this release until 0.1.0, a `cmod.toml` and `cmod.lock` that a beta accepts keep their meaning in every later beta, a change that would break a project that builds today warns for at least one release before it is an error, and experimental features say so and carry no promise. Each of these has a check that runs before every release. A workspace member built from the root gets only its own git packages, and `cmod lsp` reads a member's dependencies from the workspace's lockfile.
