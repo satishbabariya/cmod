@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The schema RFC's example is a manifest cmod loads** (#250). `docs/rfc/rfc_unified_cmod_schema.md`, the reference for `cmod.toml`, showed `[security] sign_commits`, which is not a key, `[ide] lsp_server = true` instead of `"auto"`, `"on"` or `"off"`, plugins as names instead of tables with `path` and `capabilities`, and `trusted_sources = ["github.com"]`, which matches no repository. A test now loads the whole example.
 
 ## [0.1.0-beta.1] - 2026-12-15
 
