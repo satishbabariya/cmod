@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A vendored copy cmod cannot check is warned about** (#264). A directory under `vendor/` without `.cmod-checksum.json` was used without a word by `cmod build` and passed `cmod verify`, and a vendored git checkout was checked for its commit but not its files. `cmod vendor` always writes the checksum file, so such a copy was made or changed by hand. `cmod build` and `cmod verify` now warn about it, and about a vendored checkout with changed tracked files, naming `cmod vendor --sync`. Both will be errors in a later release.
+
 ### Fixed
 
 - **Tests whose files differ only by extension get their own binaries** (#261). `tests/check.cpp` and `tests/check.cc` were both built as one `test_check-<hash>`, and one overwrote the other or the link failed. They are now named `tests/check.cpp` and `tests/check.cc`, each with its own binary. Other test names are unchanged.
