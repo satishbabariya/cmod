@@ -28,6 +28,16 @@
 - **Plugin SDK** — extend cmod with sandboxed plugins using a JSON IPC protocol
 - **30+ CLI commands** — from `init` to `sbom`, covering the full development lifecycle
 
+## Stability
+
+cmod is in beta. Until 0.1.0, every beta keeps these promises ([ADR 0010](docs/adr/0010-beta-exit-criteria.md#1-what-beta-promises)):
+
+- **The formats stay readable.** A `cmod.toml` and a `cmod.lock` a beta accepts are accepted, with the same meaning, by every later beta. A change that cannot keep this bumps the format's version, and an older cmod says it needs a newer release.
+- **Breaking changes are announced first.** A change to a promised command or manifest key that would break a project that builds today is a warning for at least one release before it is an error, and the release notes name it.
+- **Experimental features carry no promise.** `cmod --help` labels them "(experimental)", running one says so, and they may change in any release.
+
+The promise covers the commands and toolchains a release gate runs on every release: see the ADR's sections 2 and 4.
+
 ## Quick Start
 
 ### Prerequisites
@@ -44,7 +54,7 @@ curl -sSf https://raw.githubusercontent.com/satishbabariya/cmod/main/install.sh 
 Or install a specific version:
 
 ```bash
-curl -sSf https://raw.githubusercontent.com/satishbabariya/cmod/main/install.sh | sh -s -- --version v0.1.0-alpha.1
+curl -sSf https://raw.githubusercontent.com/satishbabariya/cmod/main/install.sh | sh -s -- --version v0.1.0-beta.1
 ```
 
 Supports Linux (x86_64, aarch64) and macOS (x86_64, Apple Silicon).
@@ -54,7 +64,7 @@ Supports Linux (x86_64, aarch64) and macOS (x86_64, Apple Silicon).
 Each release has a zip holding `cmod.exe` for x86_64 and ARM64. In PowerShell, with a tag from the [releases page](https://github.com/satishbabariya/cmod/releases):
 
 ```powershell
-$v = "v0.1.0-alpha.22"
+$v = "v0.1.0-beta.1"
 $zip = "cmod-$v-x86_64-pc-windows-msvc.zip"   # or aarch64-pc-windows-msvc
 Invoke-WebRequest "https://github.com/satishbabariya/cmod/releases/download/$v/$zip" -OutFile $zip
 Expand-Archive $zip -DestinationPath "$HOME\.cmod\bin" -Force

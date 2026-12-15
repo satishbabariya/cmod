@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-beta.1] - 2026-12-15
+
+The first beta (ADR 0010). From this release until 0.1.0, a `cmod.toml` and `cmod.lock` that a beta accepts keep their meaning in every later beta, a change that would break a project that builds today warns for at least one release before it is an error, and experimental features say so and carry no promise. Each of these has a check that runs before every release. A workspace member built from the root gets only its own git packages, and `cmod lsp` reads a member's dependencies from the workspace's lockfile.
+
 ### Changed
 
 - **A workspace member built from the workspace root gets only its own git packages** (#278). `cmod build`, `cmod test` and `cmod compile-commands` at the root gave every member the include directories, objects, linked libraries (ADR 0007) and public defines and flags (ADR 0008) of every git package in the workspace's `cmod.lock`, so a member compiled with a package only a sibling declares. Each member now gets the packages its own dependencies reach, with those of the members it depends on, as a build inside the member always did. A member that compiled only because a sibling's package reached it must now declare that package.

@@ -5,7 +5,7 @@ All notable changes to the cmod VS Code extension will be documented in this fil
 ## [Unreleased]
 
 ### Changed
-- The extension wants cmod 0.1.0-alpha.22, the current release, not 0.1.0-alpha.3 (#262). Each cmod release now sets it.
+- The extension wants cmod 0.1.0-beta.1, the current release, not 0.1.0-alpha.3 (#262). Each cmod release now sets it.
 - A cmod on `PATH`, or one the extension downloaded, is used when it is that version or newer, not only that exact version. An older one is replaced by a download of the wanted version, as before.
 
 ## [0.1.0] - 2026-03-08
