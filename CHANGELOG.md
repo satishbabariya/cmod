@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A workspace member built from the workspace root gets only its own git packages** (#278). `cmod build`, `cmod test` and `cmod compile-commands` at the root gave every member the include directories, objects, linked libraries (ADR 0007) and public defines and flags (ADR 0008) of every git package in the workspace's `cmod.lock`, so a member compiled with a package only a sibling declares. Each member now gets the packages its own dependencies reach, with those of the members it depends on, as a build inside the member always did. A member that compiled only because a sibling's package reached it must now declare that package.
+
 ## [0.1.0-alpha.22] - 2026-12-14
 
 Every beta criterion of ADR 0010 now has the check that shows it, run before each release. MSVC builds find imports with `cl /scanDependencies`, so `#if` decides which imports count. Experimental commands say so. `[build] parallel` and `incremental` take effect, and three manifest keys that did nothing are deprecated. A release's notes are its CHANGELOG section, GCC 14 joins the ecosystem check, and the VS Code extension uses a current cmod.

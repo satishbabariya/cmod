@@ -1468,6 +1468,7 @@ fn test_workspace(
 
     let mut overall_summary = TestSummary::new();
     let mut member_summaries: Vec<(String, TestSummary)> = Vec::new();
+    let lockfile = cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)?;
 
     for member in &ordered_members {
         // Skip members not matching --package filter
@@ -1491,10 +1492,12 @@ fn test_workspace(
         // (its defaults and what the members depending on it ask for), as
         // `cmod build` evaluates them.
         let member_cfg = root.member_cfg(&member.path, &member.manifest);
+        // Its git packages are those its own walk reaches (#278)
+        let member_deps = root.for_member(&member.path, &member.manifest, lockfile.as_ref())?;
         let member_pkg = PackageCfg {
             build: member_config.manifest.effective_build(&member_cfg)?,
             cfg: member_cfg,
-            packages: root.packages.clone(),
+            packages: member_deps.packages.clone(),
             features: root.features.clone(),
             host: root.host.clone(),
             path_deps: root.path_deps.clone(),
@@ -1508,7 +1511,7 @@ fn test_workspace(
             upstream_members(config, root, &ws, member, &member_config).and_then(|upstream| {
                 let built = Built {
                     dir: config.build_dir().join(&member.name),
-                    deps: (config, root),
+                    deps: (config, &member_deps),
                     members: members.clone(),
                     upstream,
                 };

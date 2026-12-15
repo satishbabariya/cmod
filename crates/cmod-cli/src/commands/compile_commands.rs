@@ -284,11 +284,12 @@ fn workspace_commands(
     let ws = WorkspaceManager::load(&config.root)?;
     let (root_cfg, root_compiler, _) = setup_compiler(config, &root.build, &[]);
     let bmi_ext = make_backend(root_compiler, &root_cfg)?.bmi_extension();
-    let git_deps = match cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)? {
-        Some(lockfile) => super::common::collect_dep_artifacts(config, root, &lockfile, bmi_ext)?,
+    let lockfile = cmod_core::lockfile::Lockfile::load_existing(&config.lockfile_path)?;
+    let all_git = match &lockfile {
+        Some(lockfile) => super::common::collect_dep_artifacts(config, root, lockfile, bmi_ext)?,
         None => Default::default(),
     };
-    generate_dependency_headers(&git_deps, shell, gen)?;
+    generate_dependency_headers(&all_git, shell, gen)?;
 
     // The root's generated headers reach every member, as in `cmod build`;
     // a member generates its own in `member_build`.
@@ -305,12 +306,20 @@ fn workspace_commands(
     }
 
     let mut commands = Vec::new();
-    // What the workspace's dependencies import of std: a member that uses
-    // one that imports it needs its BMI (#232)
-    let dependency_std = std_imports_of_packages(root);
     let mut member_pcms: HashMap<String, HashMap<String, PathBuf>> = HashMap::new();
     let mut member_include_dirs: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for member in ws.build_order()? {
+        // The git packages this member uses (#278), and what they import
+        // of std: a member that uses one that imports it needs its BMI
+        // (#232)
+        let member_pkg = root.for_member(&member.path, &member.manifest, lockfile.as_ref())?;
+        let git_deps = match &lockfile {
+            Some(lockfile) => {
+                super::common::collect_dep_artifacts(config, &member_pkg, lockfile, bmi_ext)?
+            }
+            None => Default::default(),
+        };
+        let dependency_std = std_imports_of_packages(&member_pkg);
         let Some(mb) = member_build(
             config,
             root,

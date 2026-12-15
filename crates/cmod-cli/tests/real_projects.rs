@@ -2361,11 +2361,11 @@ fn test_real_git_dev_dependencies_are_locked_and_built_for_tests_only() {
 }
 
 /// In a workspace a member's tests get its own dev-dependencies only
-/// (#256), at the root and in the member, and a build in a member uses
-/// its own git packages only (#271), though the workspace's `cmod.lock`
-/// holds every member's. `b` has a regular dependency and a
-/// dev-dependency, each with a public define. (A build at the root still
-/// gives every member every member's git packages: #278.)
+/// (#256), at the root and in the member, and a member's build uses its
+/// own git packages only, in the member (#271) and at the root (#278),
+/// though the workspace's `cmod.lock` holds every member's. `b` has a
+/// regular dependency and a dev-dependency, each with a public define;
+/// `c`, a program, depends on `b` and gets `b`'s dependency through it.
 #[test]
 fn test_real_git_workspace_member_gets_only_its_own_packages() {
     if !has_llvm_clang() {
@@ -2407,7 +2407,7 @@ fn test_real_git_workspace_member_gets_only_its_own_packages() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("cmod.toml"),
-        "[package]\nname = \"w\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"a\", \"b\"]\n",
+        "[package]\nname = \"w\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"a\", \"b\", \"c\"]\n",
     )
     .unwrap();
     let not_b = "#if defined(B_CHK) || __has_include(\"bchk.h\")\n\
@@ -2459,21 +2459,37 @@ fn test_real_git_workspace_member_gets_only_its_own_packages() {
     )
     .unwrap();
 
+    let c = root.join("c");
+    write_package(
+        &c,
+        "c",
+        "binary",
+        &[(
+            "main.cpp",
+            "#ifndef B_REG\n#error \"b's dependency did not reach c\"\n#endif\n\
+             #include \"breg.h\"\nint b_f();\n\
+             int main() { return b_f() == 1 && breg_f() == 1 ? 0 : 1; }\n",
+        )],
+        &["b = { path = \"../b\" }".to_string()],
+    );
+
     let output = run_cmod_with_local_git(&root, &["resolve", "--untrusted"]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let not_breg = "#ifdef B_REG\n#error \"b's dependency reached a's own build\"\n#endif\n";
-    for (dir, args, src) in [
-        (&root, ["test", "--untrusted"], None),
-        (&a, ["build", "--untrusted"], Some(not_breg)),
-        (&a, ["test", "--untrusted"], None),
+    let not_breg = "#if defined(B_REG) || __has_include(\"breg.h\")\n\
+                    #error \"b's dependency reached a\"\n#endif\n";
+    fs::write(
+        a.join("src/a.cpp"),
+        format!("{not_b}{not_breg}int a_f() {{ return 1; }}\n"),
+    )
+    .unwrap();
+    for (dir, args) in [
+        (&root, ["build", "--untrusted"]),
+        (&root, ["test", "--untrusted"]),
+        (&root, ["compile-commands", "--untrusted"]),
+        (&a, ["build", "--untrusted"]),
+        (&a, ["test", "--untrusted"]),
+        (&c, ["build", "--untrusted"]),
     ] {
-        if let Some(check) = src {
-            fs::write(
-                a.join("src/a.cpp"),
-                format!("{not_b}{check}int a_f() {{ return 1; }}\n"),
-            )
-            .unwrap();
-        }
         let output = run_cmod_with_local_git_and_llvm(dir, &args);
         assert!(
             output.status.success(),
@@ -2483,6 +2499,26 @@ fn test_real_git_workspace_member_gets_only_its_own_packages() {
             stderr(&output)
         );
     }
+
+    // The editor sees each member as the build compiles it
+    let db = fs::read_to_string(root.join("compile_commands.json")).unwrap();
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&db).unwrap();
+    let command_of = |file: &str| {
+        entries
+            .iter()
+            .find(|e| e["file"].as_str().is_some_and(|f| f.ends_with(file)))
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| panic!("no entry for {file} in {db}"))
+    };
+    let a_cmd = command_of("a.cpp");
+    assert!(
+        !a_cmd.contains("B_REG") && !a_cmd.contains("breg"),
+        "b's dependency reached a: {a_cmd}"
+    );
+    assert!(
+        command_of("main.cpp").contains("B_REG"),
+        "c lacks b's dependency"
+    );
 }
 
 /// `root -> a -> b`, git packages where `a` calls `b`: `root` and the
