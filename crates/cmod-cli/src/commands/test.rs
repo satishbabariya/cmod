@@ -1001,8 +1001,8 @@ fn collect_obj_files(config: &Config, build: &Build, obj_dir: &Path) -> Vec<Path
 // ---------------------------------------------------------------------------
 
 /// The flags a `[test] framework` hint adds. `dep_include_flags` are the
-/// `-I` flags of the packages the tests use: a framework checkout among them
-/// is a package cmod builds and links, so the hint adds nothing for it.
+/// `-I` flags of the packages the tests use: a GoogleTest among them is a
+/// package cmod builds and links, so the hint adds nothing for it.
 fn build_framework_flags(
     framework: &Option<String>,
     config: &Config,
@@ -1033,17 +1033,24 @@ fn build_framework_flags(
             }
         }
         "gtest" | "googletest" => {
+            // A GoogleTest among the tests' packages (the cmod-ecosystem
+            // port, checked out or vendored) brings its own headers and
+            // library; `-lgtest` would name a system GoogleTest the link
+            // may not find (#265)
+            let built = dep_include_flags.iter().any(|flag| {
+                flag.strip_prefix("-I").is_some_and(|dir| {
+                    Path::new(dir).components().any(|c| {
+                        c.as_os_str()
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .contains("googletest")
+                    })
+                })
+            });
+            if built {
+                return flags;
+            }
             if let Some(gtest_path) = find_framework_dir(&deps_dir, "googletest") {
-                // The cmod-ecosystem port, as a dependency, brings its own
-                // headers and library; `-lgtest` would name a system
-                // GoogleTest the link may not find (#265)
-                let built = dep_include_flags.iter().any(|flag| {
-                    flag.strip_prefix("-I")
-                        .is_some_and(|dir| Path::new(dir).starts_with(&gtest_path))
-                });
-                if built {
-                    return flags;
-                }
                 let include = gtest_path.join("googletest").join("include");
                 if include.exists() {
                     flags.push(format!("-isystem{}", include.display()));

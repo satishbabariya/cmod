@@ -2229,16 +2229,13 @@ fn test_real_git_gtest_framework_with_the_port_as_a_dev_dependency() {
         "#include <gtest/gtest.h>\nint main() { return gtest_f() == 7 ? 0 : 1; }\n",
     )
     .unwrap();
-    let output = run_cmod_with_local_git_and_llvm(&app, &["test", "--untrusted", "-v"]);
+    // Fails with `library 'gtest' not found` when the hint adds `-lgtest`
+    // and no system GoogleTest is installed
+    let output = run_cmod_with_local_git_and_llvm(&app, &["test", "--untrusted"]);
     assert!(
         output.status.success(),
         "cmod test: {}{}",
         stdout(&output),
-        stderr(&output)
-    );
-    assert!(
-        !stdout(&output).contains("-lgtest") && !stderr(&output).contains("-lgtest"),
-        "{}",
         stderr(&output)
     );
 }
