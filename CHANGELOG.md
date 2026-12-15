@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`[test] runner` takes arguments** (#252). `runner = "valgrind --leak-check=full"` is split into words, without a shell, and `runner = ["valgrind", "--leak-check=full"]` is accepted too. A string was one program before, so a runner with options failed to start. A string that names a file or a program on `PATH` as a whole, such as `"/opt/my tools/run"`, is still one program, and `runner = ""` runs each test directly, as the schema says. A quote that is not closed is an error from `cmod test`.
+- **A vendored copy cmod cannot check is warned about** (#264). A directory under `vendor/` without `.cmod-checksum.json` was used without a word by `cmod build` and passed `cmod verify`, and a vendored git checkout was checked for its commit but not its files. `cmod vendor` always writes the checksum file, so such a copy was made or changed by hand. `cmod build` and `cmod verify` now warn about it, and about a vendored checkout with changed tracked files, naming `cmod vendor --sync`. Both will be errors in a later release.
 
 ### Fixed
 
@@ -18,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A process a test leaves running no longer keeps `cmod test` waiting.** A test, or a runner, that started a background process holding its output made cmod wait for that process to end. cmod now takes what was written and goes on, five seconds after the test exits at most.
 - **Tests whose files differ only by extension get their own binaries** (#261). `tests/check.cpp` and `tests/check.cc` were both built as one `test_check-<hash>`, and one overwrote the other or the link failed. They are now named `tests/check.cpp` and `tests/check.cc`, each with its own binary. Other test names are unchanged.
 - **`[test] framework = "gtest"` links with the googletest port** (#265). With the cmod-ecosystem port as a dependency, the hint added `-lgtest -lgtest_main -lpthread`, which name a system GoogleTest, so the link failed unless one was installed. The hint now adds nothing for a GoogleTest that is a dependency; the port's headers and library reach the tests as before.
+- **The schema RFC's example is a manifest cmod loads** (#250). `docs/rfc/rfc_unified_cmod_schema.md`, the reference for `cmod.toml`, showed `[security] sign_commits`, which is not a key, `[ide] lsp_server = true` instead of `"auto"`, `"on"` or `"off"`, plugins as names instead of tables with `path` and `capabilities`, and `trusted_sources = ["github.com"]`, which matches no repository. A test now loads the whole example.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

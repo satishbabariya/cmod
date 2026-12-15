@@ -5837,8 +5837,9 @@ json = "^3""#,
         for key in table.keys() {
             assert!(MANIFEST_KEYS.contains(&key.as_str()), "`{key}` is missing");
         }
-        if let Err(CmodError::InvalidManifest { reason }) = Manifest::from_str(example) {
-            assert!(!reason.contains("is not a key of cmod.toml"), "{reason}");
+        // The whole example loads (#250)
+        if let Err(e) = Manifest::from_str(example) {
+            panic!("the schema's example does not load: {e}");
         }
     }
 

@@ -187,9 +187,8 @@ repository = "https://github.com/user/my_math"
 
 # === Security Configuration (RFC-0009) ===
 [security]
-sign_commits = true                 # Require signed commits
 verify_checksums = true              # Verify artifact checksums
-trusted_sources = ["github.com", "gitlab.com"]  # Trusted domains
+trusted_sources = ["github.com/*", "gitlab.com/org/*"]  # Trusted source patterns
 signing_key = "ABCDEF1234567890"    # Signing key (GPG ID, SSH key path, etc.)
 signing_backend = "pgp"             # "pgp", "ssh", or "sigstore"
 signature_policy = "warn"           # "none", "warn", or "require"
@@ -205,16 +204,15 @@ ttl = "7d"                          # Cache time-to-live
 
 # === IDE Integration (RFC-0010; experimental, ADR 0010) ===
 [ide]
-lsp_server = true                   # Enable LSP server
+lsp_server = "auto"                 # "auto", "on", or "off"
 code_completion = true              # Enable code completion
 diagnostics = true                  # Enable compile diagnostics
 format_on_save = true              # Auto-format on save
 
 # === Plugin Configuration (RFC-0018) ===
-[plugins]
-formatter = "rust-fmt"              # Code formatter plugin
-linter = "clang-tidy"               # Linting plugin
-profiler = "perf"                   # Profiling plugin
+[plugins.my-linter]                 # One table per plugin (experimental)
+path = ".cmod/plugins/linter"       # Plugin directory or executable
+capabilities = ["lint", "diagnostics"]  # What the plugin may do
 ```
 
 ## Schema Sections
