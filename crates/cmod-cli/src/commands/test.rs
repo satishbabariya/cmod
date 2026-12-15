@@ -287,7 +287,7 @@ fn test_single_project(
     }
 
     // Execute tests (parallel or sequential)
-    summary.merge(execute_tests(&compiled, opts, config, shell));
+    summary.merge(execute_tests(&compiled, opts, config, shell)?);
 
     // Run post-test hook
     super::build::run_hook(
@@ -1108,7 +1108,7 @@ fn execute_tests(
     opts: &TestOptions,
     config: &Config,
     shell: &Shell,
-) -> TestSummary {
+) -> Result<TestSummary, CmodError> {
     let timeout_secs = if opts.timeout > 0 {
         opts.timeout
     } else {
@@ -1120,7 +1120,7 @@ fn execute_tests(
             .unwrap_or(0)
     };
 
-    let custom_runner = test_runner(config);
+    let custom_runner = test_runner(config)?;
 
     let san_env = sanitizer_env_vars(&opts.sanitize);
 
@@ -1134,17 +1134,17 @@ fn execute_tests(
 
     // Sequential path for jobs == 1 or single test
     if effective_jobs == 1 || tests.len() == 1 {
-        return execute_tests_sequential(
+        return Ok(execute_tests_sequential(
             tests,
             timeout_secs,
             opts.no_fail_fast,
             &custom_runner,
             &san_env,
             shell,
-        );
+        ));
     }
 
-    execute_tests_parallel(
+    Ok(execute_tests_parallel(
         tests,
         effective_jobs,
         timeout_secs,
@@ -1152,30 +1152,32 @@ fn execute_tests(
         &custom_runner,
         &san_env,
         shell,
-    )
+    ))
 }
 
 /// `[test] runner`'s program and arguments, empty to run each test
 /// directly (#252). A string with spaces that names a file, or a program on
 /// `PATH`, stays one program, as it was before arrays were accepted.
-fn test_runner(config: &Config) -> Vec<String> {
+fn test_runner(config: &Config) -> Result<Vec<String>, CmodError> {
     let Some(runner) = config
         .manifest
         .test
         .as_ref()
         .and_then(|t| t.runner.as_ref())
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    runner.words(|program| {
+    let words = runner.words(|program| {
         Path::new(program).is_file()
+            || (cfg!(windows) && Path::new(&format!("{program}.exe")).is_file())
             || std::env::var_os("PATH").is_some_and(|path| {
                 std::env::split_paths(&path).any(|dir| {
                     dir.join(program).is_file()
                         || (cfg!(windows) && dir.join(format!("{program}.exe")).is_file())
                 })
             })
-    })
+    });
+    words.map_err(|reason| CmodError::InvalidManifest { reason })
 }
 
 fn execute_tests_sequential(
@@ -1281,8 +1283,7 @@ fn execute_single_test(
         None => std::process::Command::new(&test.binary_path),
     };
 
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
     // Set sanitizer environment variables
@@ -1327,11 +1328,11 @@ fn execute_single_test(
                     exit_code: status.code(),
                 }
             };
-            (
-                test_status,
-                stdout.recv().unwrap_or_default(),
-                stderr.recv().unwrap_or_default(),
-            )
+            // A process the test left running may hold its pipes open;
+            // what was written by then is kept, and the rest is not waited
+            // for
+            let deadline = Instant::now() + Duration::from_secs(5);
+            (test_status, stdout.take(deadline), stderr.take(deadline))
         }
         Ok(None) => {
             // Timed out: the test and every process it started, so a
@@ -1340,11 +1341,11 @@ fn execute_single_test(
             // escaped still holds a pipe.
             kill_tree(&mut child);
             let _ = child.wait();
-            let grace = Duration::from_secs(1);
+            let deadline = Instant::now() + Duration::from_secs(1);
             (
                 TestStatus::TimedOut,
-                stdout.recv_timeout(grace).unwrap_or_default(),
-                stderr.recv_timeout(grace).unwrap_or_default(),
+                stdout.take(deadline),
+                stderr.take(deadline),
             )
         }
         Err(e) => (
@@ -1363,19 +1364,40 @@ fn execute_single_test(
     }
 }
 
-/// Reads `pipe` to its end on a thread of its own, and sends what it read.
-fn read_pipe(
-    pipe: Option<impl std::io::Read + Send + 'static>,
-) -> std::sync::mpsc::Receiver<String> {
-    let (sender, receiver) = std::sync::mpsc::channel();
+/// What a test writes to a pipe, read on a thread of its own as it comes.
+struct PipeReader {
+    read: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    /// What was read, once the pipe closes or `deadline` has passed.
+    fn take(self, deadline: Instant) -> String {
+        let _ = self
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let bytes = std::mem::take(&mut *self.read.lock().unwrap());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn read_pipe(pipe: Option<impl std::io::Read + Send + 'static>) -> PipeReader {
+    let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sender, done) = std::sync::mpsc::channel();
+    let buffer = std::sync::Arc::clone(&read);
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buffer.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
         }
-        let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+        let _ = sender.send(());
     });
-    receiver
+    PipeReader { read, done }
 }
 
 /// Kills `child` and every process it started. The tree is stopped first,
@@ -1484,6 +1506,17 @@ fn update_summary(summary: &mut TestSummary, result: TestResult) {
     summary.results.push(result);
 }
 
+/// The first 20 lines of what a test wrote to stderr.
+fn print_stderr_head(result: &TestResult, shell: &Shell) {
+    for line in result.stderr.lines().take(20) {
+        shell.error(format!("  {}", line));
+    }
+    let total_lines = result.stderr.lines().count();
+    if total_lines > 20 {
+        shell.error(format!("  ... ({} more lines)", total_lines - 20));
+    }
+}
+
 fn print_test_result_line(result: &TestResult, shell: &Shell) {
     let duration_str = format!("{:.2}s", result.duration.as_secs_f64());
     match &result.status {
@@ -1502,17 +1535,7 @@ fn print_test_result_line(result: &TestResult, shell: &Shell) {
                 format!("test: {}{} ({})", result.name, code_str, duration_str),
                 &cmod_core::shell::ERROR,
             );
-            if !result.stderr.is_empty() {
-                // Show first 20 lines of stderr
-                let lines: Vec<&str> = result.stderr.lines().take(20).collect();
-                for line in &lines {
-                    shell.error(format!("  {}", line));
-                }
-                let total_lines = result.stderr.lines().count();
-                if total_lines > 20 {
-                    shell.error(format!("  ... ({} more lines)", total_lines - 20));
-                }
-            }
+            print_stderr_head(result, shell);
         }
         TestStatus::TimedOut => {
             shell.status_with_color(
@@ -1520,6 +1543,7 @@ fn print_test_result_line(result: &TestResult, shell: &Shell) {
                 format!("test: {} ({})", result.name, duration_str),
                 &cmod_core::shell::WARN,
             );
+            print_stderr_head(result, shell);
         }
         TestStatus::CompileFailed { reason } => {
             shell.status_with_color(

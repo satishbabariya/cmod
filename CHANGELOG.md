@@ -9,12 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **`[test] runner` takes arguments** (#252). `runner = "valgrind --leak-check=full"` is split into words, without a shell, and `runner = ["valgrind", "--leak-check=full"]` is accepted too. A string was one program before, so a runner with options failed to start. A string that names a file or a program on `PATH` as a whole, such as `"/opt/my tools/run"`, is still one program, and `runner = ""` runs each test directly, as the schema says.
+- **`[test] runner` takes arguments** (#252). `runner = "valgrind --leak-check=full"` is split into words, without a shell, and `runner = ["valgrind", "--leak-check=full"]` is accepted too. A string was one program before, so a runner with options failed to start. A string that names a file or a program on `PATH` as a whole, such as `"/opt/my tools/run"`, is still one program, and `runner = ""` runs each test directly, as the schema says. A quote that is not closed is an error from `cmod test`.
 
 ### Fixed
 
-- **A test that times out is killed with every process it started** (#259). cmod killed only the process it started, so a test run by a `[test] runner` that did not `exec` it kept running after the timeout was reported. The test and its runner are now stopped and killed together (`taskkill /T` on Windows), and what they printed before the timeout is shown.
+- **A test that times out is killed with every process it started** (#259). cmod killed only the process it started, so a test run by a `[test] runner` that did not `exec` it kept running after the timeout was reported. The test and its runner are now stopped and killed together (`taskkill /T` on Windows), and what the test wrote to stderr before the timeout is shown, as for a failed test.
 - **A test that prints a lot passes within its timeout.** With a `timeout` set, cmod read a test's output only after it exited, so a test that wrote more than a pipe holds (about 64 KB on macOS and Linux) waited for a reader and was reported as timed out. Output is now read as the test runs.
+- **A process a test leaves running no longer keeps `cmod test` waiting.** A test, or a runner, that started a background process holding its output made cmod wait for that process to end. cmod now takes what was written and goes on, five seconds after the test exits at most.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

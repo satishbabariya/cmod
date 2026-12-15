@@ -2189,7 +2189,8 @@ fn tag_v1(dir: &Path) {
 ///   used as it is;
 /// - a test that outlives its timeout is killed with the processes it was
 ///   started from, when the runner does not `exec` it;
-/// - a test that writes more than a pipe holds passes within its timeout.
+/// - a test that writes more than a pipe holds passes within its timeout;
+/// - a process a test leaves running does not keep `cmod test` waiting.
 #[cfg(unix)]
 #[test]
 fn test_real_test_runner_words_and_timeouts() {
@@ -2263,6 +2264,25 @@ fn test_real_test_runner_words_and_timeouts() {
         "{}{}",
         stdout(&output),
         stderr(&output)
+    );
+
+    // A process the test leaves running holds its output pipe: cmod takes
+    // what was written and does not wait for the pipe to close
+    let started = std::time::Instant::now();
+    let output = with_test(
+        "runner = [\"sh\", \"-c\", \"\\\"$0\\\"; sleep 120 & exit 0\"]",
+        "int main() { return 0; }\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "cmod test waited for a background process: {:?}",
+        started.elapsed()
     );
 }
 

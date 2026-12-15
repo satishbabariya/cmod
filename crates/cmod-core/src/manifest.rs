@@ -1109,7 +1109,7 @@ pub struct Test {
 
 /// `[test] runner`: a string, or an array of the program and its arguments.
 /// Each test runs as the runner's words followed by the test binary's path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum TestRunner {
     /// `runner = "valgrind --leak-check=full"`. Split into words at
@@ -1124,28 +1124,57 @@ impl TestRunner {
     /// The program and arguments to run before the test binary's path;
     /// empty when the runner is `""` or `[]`, which runs the test directly.
     /// `exists` says whether a string names a program as it is, a file or a
-    /// program on `PATH`.
-    pub fn words(&self, exists: impl Fn(&str) -> bool) -> Vec<String> {
+    /// program on `PATH`. An unclosed quote is an error.
+    pub fn words(&self, exists: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
         match self {
-            TestRunner::Words(words) => words.clone(),
+            TestRunner::Words(words) => Ok(words.clone()),
             TestRunner::Command(command) => {
                 let command = command.trim();
+                let plain = !command.contains(|c: char| c.is_whitespace() || c == '\'' || c == '"');
                 if command.is_empty() {
-                    Vec::new()
-                } else if !command.contains(char::is_whitespace) || exists(command) {
-                    vec![command.to_string()]
+                    Ok(Vec::new())
+                } else if plain || exists(command) {
+                    Ok(vec![command.to_string()])
                 } else {
-                    split_words(command)
+                    split_words(command).ok_or_else(|| {
+                        format!("[test] runner `{command}` has a quote that is not closed")
+                    })
                 }
             }
         }
     }
 }
 
+impl<'de> Deserialize<'de> for TestRunner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TestRunner;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string, or an array of strings")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<TestRunner, E> {
+                Ok(TestRunner::Command(v.to_string()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<TestRunner, A::Error> {
+                let mut words = Vec::new();
+                while let Some(word) = seq.next_element::<String>()? {
+                    words.push(word);
+                }
+                Ok(TestRunner::Words(words))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// `command` split at whitespace, as a shell would without running one: a
 /// part quoted in `'` or `"` keeps its whitespace. A backslash is kept as it
-/// is, so Windows paths need no escaping.
-fn split_words(command: &str) -> Vec<String> {
+/// is, so Windows paths need no escaping. `None` when a quote is not closed.
+fn split_words(command: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
@@ -1170,10 +1199,13 @@ fn split_words(command: &str) -> Vec<String> {
             }
         }
     }
+    if quote.is_some() {
+        return None;
+    }
     if in_word {
         words.push(word);
     }
-    words
+    Some(words)
 }
 
 /// Formatting configuration (`[format]` section in cmod.toml).
@@ -5896,28 +5928,51 @@ json = "^3""#,
         };
         let never = |_: &str| false;
         assert_eq!(
-            runner("runner = \"valgrind --leak-check=full\"").words(never),
+            runner("runner = \"valgrind --leak-check=full\"")
+                .words(never)
+                .unwrap(),
             ["valgrind", "--leak-check=full"]
         );
         assert_eq!(
-            runner("runner = [\"valgrind\", \"--leak-check=full\"]").words(never),
+            runner("runner = [\"valgrind\", \"--leak-check=full\"]")
+                .words(never)
+                .unwrap(),
             ["valgrind", "--leak-check=full"]
         );
-        assert_eq!(runner("runner = \"valgrind\"").words(never), ["valgrind"]);
-        assert!(runner("runner = \"\"").words(never).is_empty());
-        assert!(runner("runner = []").words(never).is_empty());
+        assert_eq!(
+            runner("runner = \"valgrind\"").words(never).unwrap(),
+            ["valgrind"]
+        );
+        assert!(runner("runner = \"\"").words(never).unwrap().is_empty());
+        assert!(runner("runner = []").words(never).unwrap().is_empty());
         // Quotes keep whitespace; backslashes stay
         assert_eq!(
-            runner(r#"runner = 'run "C:\my tools\x.exe" -q'"#).words(never),
+            runner(r#"runner = 'run "C:\my tools\x.exe" -q'"#)
+                .words(never)
+                .unwrap(),
             ["run", r"C:\my tools\x.exe", "-q"]
         );
         // A whole string that names a program is one program, as in beta.1
         let spaced = runner("runner = \"/opt/my tools/run\"");
         assert_eq!(
-            spaced.words(|p| p == "/opt/my tools/run"),
+            spaced.words(|p| p == "/opt/my tools/run").unwrap(),
             ["/opt/my tools/run"]
         );
-        assert_eq!(spaced.words(never), ["/opt/my", "tools/run"]);
+        assert_eq!(spaced.words(never).unwrap(), ["/opt/my", "tools/run"]);
+        // Quotes are removed with or without whitespace; an open one is an error
+        assert_eq!(
+            runner("runner = \"'valgrind'\"").words(never).unwrap(),
+            ["valgrind"]
+        );
+        let err = runner("runner = \"valgrind 'x\"").words(never).unwrap_err();
+        assert!(err.contains("not closed"), "{err}");
+        // A value of the wrong type says what is expected
+        let err = Manifest::from_str(
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[test]\nrunner = 5\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("a string, or an array of strings"), "{err}");
         // Serialized as written
         #[derive(Serialize)]
         struct Written {
