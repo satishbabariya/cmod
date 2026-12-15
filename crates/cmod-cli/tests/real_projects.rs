@@ -2184,6 +2184,108 @@ fn tag_v1(dir: &Path) {
     assert!(output.status.success(), "git tag: {}", stderr(&output));
 }
 
+/// `[test] runner` and `timeout` (#252, #259):
+/// - a runner string with arguments is split into words, and an array is
+///   used as it is;
+/// - a test that outlives its timeout is killed with the processes it was
+///   started from, when the runner does not `exec` it;
+/// - a test that writes more than a pipe holds passes within its timeout;
+/// - a process a test leaves running does not keep `cmod test` waiting.
+#[cfg(unix)]
+#[test]
+fn test_real_test_runner_words_and_timeouts() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("p");
+    write_package(
+        &dir,
+        "p",
+        "static-lib",
+        &[("p.cpp", "int p_f() { return 1; }\n")],
+        &[],
+    );
+    let manifest = fs::read_to_string(dir.join("cmod.toml")).unwrap();
+    let with_test = |test: &str, source: &str| {
+        fs::write(
+            dir.join("cmod.toml"),
+            format!("{manifest}\n[test]\n{test}\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::write(dir.join("tests/t.cpp"), source).unwrap();
+        run_cmod_with_llvm(&dir, &["test"])
+    };
+    let env_test = "#include <cstdlib>\n#include <cstring>\n\
+                    int main() { const char *v = std::getenv(\"CMOD_RUNNER\");\n\
+                    return v && std::strcmp(v, \"1\") == 0 ? 0 : 1; }\n";
+    for runner in [
+        "runner = \"env CMOD_RUNNER=1\"",
+        "runner = [\"env\", \"CMOD_RUNNER=1\"]",
+        "runner = [\"sh\", \"-c\", \"CMOD_RUNNER=1 exec \\\"$0\\\"\"]",
+    ] {
+        let output = with_test(runner, env_test);
+        assert!(
+            output.status.success(),
+            "{runner}: {}{}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
+
+    let marker = tmp.path().join("marker");
+    let sleeper = format!(
+        "#include <chrono>\n#include <fstream>\n#include <thread>\n\
+         int main() {{ std::this_thread::sleep_for(std::chrono::seconds(4));\n\
+         std::ofstream({:?}) << 1; return 0; }}\n",
+        marker.display().to_string()
+    );
+    let output = with_test(
+        "runner = [\"sh\", \"-c\", \"\\\"$0\\\"; exit $?\"]\ntimeout = 1",
+        &sleeper,
+    );
+    assert!(!output.status.success(), "the test should time out");
+    assert!(
+        stderr(&output).contains("TIMEOUT") || stdout(&output).contains("TIMEOUT"),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(!marker.exists(), "the test kept running after its timeout");
+
+    let chatty = "#include <cstdio>\nint main() { for (int i = 0; i < 50000; ++i)\n\
+                  std::printf(\"line %d of output to fill the pipe\\n\", i); return 0; }\n";
+    let output = with_test("timeout = 60", chatty);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+
+    // A process the test leaves running holds its output pipe: cmod takes
+    // what was written and does not wait for the pipe to close
+    let started = std::time::Instant::now();
+    let output = with_test(
+        "runner = [\"sh\", \"-c\", \"\\\"$0\\\"; sleep 120 & exit 0\"]",
+        "int main() { return 0; }\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "cmod test waited for a background process: {:?}",
+        started.elapsed()
+    );
+}
+
 /// `framework = "gtest"` with a GoogleTest package as a dev-dependency
 /// (#265): the package's own headers and library reach the test, and the
 /// hint adds no `-lgtest`, which would name a GoogleTest the linker cannot

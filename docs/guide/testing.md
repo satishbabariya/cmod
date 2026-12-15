@@ -53,9 +53,9 @@ timeout = 300                                # Per-test timeout in seconds (0 = 
 | `framework` | string | none | Framework hint: `"catch2"`, `"gtest"`, `"custom"`. See [Test Frameworks](#test-frameworks). |
 | `test_patterns` | list of strings | `[]` | Patterns selecting test sources under `tests/`. Empty selects every source there. |
 | `exclude_patterns` | list of strings | `[]` | Patterns removing test sources. |
-| `runner` | string | none | A program cmod runs with the test binary's path as its only argument, instead of running the binary. It is not split into words or run through a shell: `"valgrind"` works, `"valgrind --leak-check=full"` does not (use a wrapper script). |
+| `runner` | string or list | none | A program cmod runs, with its arguments, followed by the test binary's path, instead of running the binary: `"valgrind --leak-check=full"` or `["valgrind", "--leak-check=full"]`. A string is split into words at whitespace, without a shell; quote a word that holds spaces in `'` or `"`. A string that names a file or a program on `PATH` as a whole (`"/opt/my tools/run"`) is one program. `""` or `[]` runs the binary directly. |
 | `extra_flags` | list of strings | `[]` | Additional compiler flags applied only when compiling test sources. Useful for sanitizers, coverage instrumentation, or relaxed warning levels. |
-| `timeout` | integer | `0` | Per-test timeout in seconds. If a test binary does not exit within this duration, it is killed and marked as timed out. `0` means no timeout. With a `runner`, cmod kills the runner only: a test the runner starts as a child process (a wrapper script that does not `exec` it, for instance) keeps running after the timeout is reported. |
+| `timeout` | integer | `0` | Per-test timeout in seconds. If a test binary does not exit within this duration, it is killed and marked as timed out. `0` means no timeout. cmod kills the test with every process it started, so with a `runner` the test goes too, whether or not the runner `exec`s it. |
 
 A pattern with `*`, `?` or `[` is a glob, matched against a test file's name, its path relative to the package root and its absolute path; any other pattern matches as a substring of one of them.
 
@@ -414,7 +414,7 @@ A test that timed out is `not ok <n> - <name> (timed out)`, a skipped one `ok <n
 
 ## Custom Test Runners
 
-Set `[test].runner` to delegate test execution to another program. cmod runs it with the compiled test binary's path as its only argument:
+Set `[test].runner` to delegate test execution to another program. cmod runs it, with its arguments, followed by the compiled test binary's path:
 
 ```toml
 [test]
@@ -429,7 +429,7 @@ valgrind build/debug/test_test_basic
 
 (A test binary is named `test_<file stem>`, so `tests/test_basic.cpp` builds `build/debug/test_test_basic`.)
 
-The runner's exit code determines pass/fail. `runner` names one program: it is not split into words or run through a shell, so options go in a wrapper script (`runner = "./scripts/memcheck.sh"`, which runs `valgrind --leak-check=full "$1"`).
+The runner's exit code determines pass/fail. Options follow the program, in a string or a list: `runner = "valgrind --leak-check=full"` and `runner = ["valgrind", "--leak-check=full"]` are the same. A string is split into words at whitespace, without a shell: no variables, globs or pipes, and a word with spaces goes in `'` or `"` quotes. Before 0.1.0-beta.2 a string was one program, never split; a string that names a file or a program on `PATH` as a whole still is.
 
 ## Hooks
 
