@@ -280,6 +280,7 @@ dependencies = [
  "cmod-cache",
  "cmod-core",
  "cmod-resolver",
+ "cmod-workspace",
  "serde",
  "serde_json",
  "tempfile",
