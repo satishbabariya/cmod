@@ -322,8 +322,9 @@ impl CompletionProvider {
             }
         }
 
-        // Enrich dependency modules with lockfile info
-        let lockfile_path = root.join("cmod.lock");
+        // Enrich dependency modules with lockfile info: a workspace
+        // member's dependencies are in its workspace's (#275)
+        let lockfile_path = lockfile_of(root);
         if let Ok(lockfile_content) = std::fs::read_to_string(&lockfile_path) {
             if let Ok(lockfile) = cmod_core::lockfile::Lockfile::from_str(&lockfile_content) {
                 for module in &mut self.known_modules {
@@ -425,9 +426,71 @@ fn utf16_offset_to_byte_offset(s: &str, utf16_offset: usize) -> usize {
     s.len()
 }
 
+/// The `cmod.lock` that holds the dependencies of the package in `root`:
+/// for a workspace member, the workspace's, found as every `cmod` command
+/// finds it; else its own.
+fn lockfile_of(root: &std::path::Path) -> std::path::PathBuf {
+    cmod_core::config::Config::load_package(root)
+        .ok()
+        .and_then(|config| cmod_workspace::workspace::enclosing_workspace(&config))
+        .map(|ws| ws.lockfile_path)
+        .unwrap_or_else(|| root.join("cmod.lock"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opened in a workspace member, completions give a dependency the
+    /// version and repository the workspace's `cmod.lock` has, not those of
+    /// a lockfile left in the member by an earlier cmod (#275).
+    #[test]
+    fn test_member_dependencies_come_from_the_workspace_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("cmod.toml"),
+            "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"app\"]\n",
+        )
+        .unwrap();
+        let lock = |version: &str| {
+            format!(
+                "version = 1\n\n[[package]]\nname = \"fmt\"\nversion = \"{version}\"\n\
+                 source = \"git\"\nrepo = \"https://github.com/fmtlib/fmt\"\n\
+                 commit = \"0123456789abcdef0123456789abcdef01234567\"\n"
+            )
+        };
+        std::fs::write(root.join("cmod.lock"), lock("11.0.2")).unwrap();
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(
+            app.join("cmod.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\nfmt = { git = \"https://github.com/fmtlib/fmt\", version = \"^11\" }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("cmod.lock"), lock("9.1.0")).unwrap();
+
+        let mut provider = CompletionProvider::new();
+        provider.scan_modules(&app);
+        let fmt = provider
+            .known_modules
+            .iter()
+            .find(|m| m.name == "fmt")
+            .expect("fmt is known");
+        assert_eq!(fmt.version.as_deref(), Some("11.0.2"));
+
+        // A package outside a workspace keeps its own
+        let mut provider = CompletionProvider::new();
+        std::fs::remove_file(root.join("cmod.toml")).unwrap();
+        provider.scan_modules(&app);
+        let fmt = provider
+            .known_modules
+            .iter()
+            .find(|m| m.name == "fmt")
+            .unwrap();
+        assert_eq!(fmt.version.as_deref(), Some("9.1.0"));
+    }
 
     #[test]
     fn test_completion_provider_new() {

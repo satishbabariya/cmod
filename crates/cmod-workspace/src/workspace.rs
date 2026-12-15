@@ -1,8 +1,100 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use cmod_core::config::Config;
 use cmod_core::error::CmodError;
 use cmod_core::manifest::{edit_toml_file, sync_string_array, Dependency, Manifest};
+
+/// The workspace the package `config` is a member of, as Cargo finds it:
+/// the nearest directory above the package whose `cmod.toml` has a
+/// `[workspace]`, when that workspace's members include the package. Its
+/// configuration, whose lockfile the members share (#269). `None` for a
+/// package outside a workspace, for a workspace root, and when a
+/// `cmod.toml` on the way cannot be read: the package is then used alone.
+///
+/// Only the lockfile, its packages and the resolution are the workspace's:
+/// callers never run the root's hooks for a command started in a member.
+/// The search stops at a `cmod.toml` another user owns (a shared directory
+/// such as `/tmp`), and the root is checked as [`Config::load`] checks a
+/// package.
+///
+/// Every command run in a member finds its workspace here, and so does the
+/// LSP server, for the lockfile a member's dependencies are in (#275).
+pub fn enclosing_workspace(config: &Config) -> Option<Config> {
+    if config.manifest.is_workspace() {
+        return None;
+    }
+    let package = canonical_dir(&config.root);
+    for ancestor in package.ancestors().skip(1) {
+        let path = ancestor.join("cmod.toml");
+        if !path.is_file() {
+            continue;
+        }
+        if !owned_like(&path, &config.manifest_path) {
+            return None;
+        }
+        let root = Config::load_package(ancestor).ok()?;
+        if let Some(security) = &root.manifest.security {
+            security.check_build_tools().ok()?;
+        }
+        if !root.manifest.is_workspace() {
+            continue;
+        }
+        let ws = WorkspaceManager::load(ancestor).ok()?;
+        let member = ws.members.iter().any(|m| canonical_dir(&m.path) == package);
+        return member.then_some(root);
+    }
+    None
+}
+
+/// Whether the `cmod.toml` at `path` can be trusted as `reference`'s
+/// workspace: a regular file, not a link, owned by `reference`'s owner, in
+/// a directory that owner owns and no group or other user can write to, so
+/// no one else
+/// can put it there or swap it after this check. Always on platforms
+/// without Unix owners.
+fn owned_like(path: &Path, reference: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(owner) = std::fs::metadata(reference).map(|m| m.uid()) else {
+            return false;
+        };
+        let file = std::fs::symlink_metadata(path);
+        let dir = path.parent().map(std::fs::symlink_metadata);
+        match (file, dir) {
+            (Ok(file), Some(Ok(dir))) => {
+                file.file_type().is_file()
+                    && file.uid() == owner
+                    && dir.is_dir()
+                    && dir.uid() == owner
+                    && dir.mode() & 0o022 == 0
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, reference);
+        true
+    }
+}
+
+/// `dir` canonicalized, without Windows' verbatim prefix, as path
+/// dependencies are compared; `dir` itself when it cannot be.
+fn canonical_dir(dir: &Path) -> PathBuf {
+    let Ok(real) = dir.canonicalize() else {
+        return dir.to_path_buf();
+    };
+    let text = real.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", rest));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => real.clone(),
+    }
+}
 
 /// A resolved workspace member.
 #[derive(Debug, Clone)]
@@ -807,6 +899,57 @@ fn resolve_workspace_deps(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A member finds its workspace; a package below the workspace's
+    /// directory that is not a member, or one outside it, does not (#269).
+    #[test]
+    fn test_enclosing_workspace_is_found_only_by_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("cmod.toml"),
+            "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"crates/a\"]\n",
+        )
+        .unwrap();
+        for dir in ["crates/a", "other"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(
+                root.join(dir).join("cmod.toml"),
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+        }
+        let member = Config::load_package(&root.join("crates/a")).unwrap();
+        let ws = enclosing_workspace(&member).expect("the member's workspace");
+        assert_eq!(canonical_dir(&ws.root), canonical_dir(root));
+        let other = Config::load_package(&root.join("other")).unwrap();
+        assert!(enclosing_workspace(&other).is_none());
+        let ws_root = Config::load_package(root).unwrap();
+        assert!(enclosing_workspace(&ws_root).is_none());
+    }
+
+    /// A workspace `cmod.toml` that is a link is not trusted: in a shared
+    /// directory, anyone could link one of the user's own files there.
+    #[cfg(unix)]
+    #[test]
+    fn test_enclosing_workspace_ignores_a_linked_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(
+            tmp.path().join("real.toml"),
+            "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"a\"]\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real.toml"), root.join("cmod.toml")).unwrap();
+        std::fs::write(
+            root.join("a/cmod.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let member = Config::load_package(&root.join("a")).unwrap();
+        assert!(enclosing_workspace(&member).is_none());
+    }
 
     fn setup_workspace() -> TempDir {
         let tmp = TempDir::new().unwrap();

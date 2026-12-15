@@ -16,6 +16,7 @@ cmod-core = { path = "../cmod-core" }
 cmod-build = { path = "../cmod-build" }
 cmod-resolver = { path = "../cmod-resolver" }
 cmod-cache = { path = "../cmod-cache" }
+cmod-workspace = { path = "../cmod-workspace" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
