@@ -2588,6 +2588,7 @@ fn test_e2e_fmt_no_clang_format() {
         .args(["fmt"])
         .current_dir(tmp.path())
         .env("PATH", "/usr/bin") // minimal PATH without clang-format
+        .env_remove("CXX") // nor the one beside the compiler
         .output()
         .unwrap();
 

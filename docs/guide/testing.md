@@ -291,20 +291,20 @@ The summary at the end has a line per member and a total:
 The `--coverage` flag instruments test builds with source-based code coverage (LLVM profile instrumentation). After tests complete, cmod runs `llvm-profdata` and `llvm-cov` to produce a report.
 
 ```bash
-LLVM_PROFILE_FILE="$PWD/build/debug/%p.profraw" cmod test --coverage             # from the package root
-LLVM_PROFILE_FILE="$PWD/build/release/%p.profraw" cmod test --coverage --release
+cmod test --coverage
+cmod test --coverage --release
 ```
 
 Workflow under the hood:
 
-1. Add `-fprofile-instr-generate -fcoverage-mapping` to compiler flags.
-2. Run test binaries. cmod does not set `LLVM_PROFILE_FILE`, and tests run in the directory cmod was started in, so without it each test writes `default.profraw` there, overwriting the previous test's. Set it, as above, so that each test writes its own `.profraw` (`%p` is the process ID) into `build/<profile>/`.
-3. Merge profiles: `llvm-profdata merge -sparse -o build/<profile>/coverage/merged.profdata build/<profile>/*.profraw`. Every `.profraw` there is merged, including those of earlier runs: delete them first for a fresh report.
-4. Generate report: `llvm-cov report <first test binary> -instr-profile=build/<profile>/coverage/merged.profdata`.
+1. Add `-fprofile-instr-generate -fcoverage-mapping` to the test compiles.
+2. Empty `build/<profile>/coverage/profiles/`, then run the test binaries, each with `LLVM_PROFILE_FILE` set to `build/<profile>/coverage/profiles/<test binary name, less .exe>-%p.profraw` (`%p` is the process ID), so no test overwrites another's profile and no earlier run's is merged. An `LLVM_PROFILE_FILE` you set yourself is replaced.
+3. Merge the profiles: `llvm-profdata merge -sparse -o build/<profile>/coverage/merged.profdata build/<profile>/coverage/profiles/*.profraw`.
+4. Report over every test binary: `llvm-cov report <first test binary> -object <each other test binary> -instr-profile=build/<profile>/coverage/merged.profdata`.
 
-The coverage summary is printed to stdout. The report covers the first test binary only. With no `.profraw` in `build/<profile>/`, there is no report, and only `cmod -v test --coverage` says so.
+The coverage summary is printed to stdout. When the tests write no profile, cmod warns that there is no report. In a workspace, each member gets its own report, under `build/<profile>/<member>/coverage/`. A function defined the same way in several test binaries, such as each test's `main`, is counted once with the runs of all of them added up, so the report can show it run in a binary that never ran it. The package's own sources are compiled by `cmod build`, without coverage instrumentation, so the report counts the code compiled into the tests themselves (#303).
 
-**Requirements:** `compiler = "clang"` (cmod refuses `--coverage` with GCC and MSVC), and `llvm-profdata` and `llvm-cov` on `PATH`.
+**Requirements:** `compiler = "clang"` (cmod refuses `--coverage` with GCC and MSVC), and `llvm-profdata` and `llvm-cov` of the same LLVM release: cmod uses those next to the compiler (named like it, `llvm-profdata-18` beside `clang++-18`, or next to the binary the compiler links to) when they are there, and those on `PATH` otherwise.
 
 ## Sanitizers
 
