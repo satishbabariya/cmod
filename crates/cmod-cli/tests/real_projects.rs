@@ -2342,6 +2342,62 @@ fn test_real_git_gtest_framework_with_the_port_as_a_dev_dependency() {
     );
 }
 
+/// `cmod test --coverage` (#251, #260): each test writes its profile into
+/// `build/debug/coverage/profiles/`, emptied per run, never into the
+/// directory cmod runs in, and the report covers every test binary.
+#[test]
+fn test_real_test_coverage_profiles_and_report() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("p");
+    write_package(
+        &dir,
+        "p",
+        "static-lib",
+        &[("p.cpp", "int p_f() { return 1; }\n")],
+        &[],
+    );
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(dir.join("tests/first.cpp"), "int main() { return 0; }\n").unwrap();
+    fs::write(dir.join("tests/second.cpp"), "int main() { return 0; }\n").unwrap();
+    let profiles = dir.join("build/debug/coverage/profiles");
+    for run in 0..2 {
+        let output = run_cmod_with_llvm(&dir, &["test", "--coverage"]);
+        assert!(
+            output.status.success(),
+            "{}{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        let written: Vec<String> = fs::read_dir(&profiles)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        // One per test, and none left from the first run
+        assert_eq!(written.len(), 2, "run {run}: {written:?}");
+        assert!(
+            written.iter().any(|f| f.starts_with("test_first-")),
+            "{written:?}"
+        );
+        assert!(
+            written.iter().any(|f| f.starts_with("test_second-")),
+            "{written:?}"
+        );
+        assert!(!dir.join("default.profraw").exists());
+        // With llvm-profdata and llvm-cov installed, the report names both
+        let out = format!("{}{}", stdout(&output), stderr(&output));
+        if out.contains("merged profdata") {
+            assert!(
+                out.contains("first.cpp") && out.contains("second.cpp"),
+                "{out}"
+            );
+        }
+    }
+}
+
 /// `[dev-dependencies]` (#256): `checker`, a git package that uses
 /// `inner`, is locked by `cmod resolve`, never built by `cmod build`, and
 /// built for `cmod test`, whose test includes its header, gets its public

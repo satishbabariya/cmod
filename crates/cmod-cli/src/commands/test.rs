@@ -23,6 +23,9 @@ struct CompiledTest {
     name: String,
     source: PathBuf,
     binary_path: PathBuf,
+    /// With `--coverage`, where the test writes its profile
+    /// (`LLVM_PROFILE_FILE`).
+    profile: Option<PathBuf>,
 }
 
 struct TestResult {
@@ -273,8 +276,33 @@ fn test_single_project(
 
     // Compile all tests. Compile failures count as failed tests, so a run
     // where some or all tests did not build cannot report success.
-    let (compiled, compile_failures) =
+    let (mut compiled, compile_failures) =
         compile_tests(config, pkg, built, &test_sources, shell, opts)?;
+
+    // With --coverage, each test writes its profiles into a directory of
+    // their own, emptied first, so no test overwrites another's and no
+    // earlier run's are merged (#260). `%p` keeps the profiles of tests
+    // that start themselves apart.
+    let profiles = built.dir.join("coverage").join("profiles");
+    if opts.coverage {
+        let _ = std::fs::remove_dir_all(&profiles);
+        let _ = std::fs::remove_file(built.dir.join("coverage").join("merged.profdata"));
+        std::fs::create_dir_all(&profiles)?;
+        for test in &mut compiled {
+            // The whole name, less `.exe`: `test_check.v2` keeps its `.v2`.
+            let binary = test
+                .binary_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let binary = binary
+                .strip_suffix(std::env::consts::EXE_SUFFIX)
+                .filter(|_| !std::env::consts::EXE_SUFFIX.is_empty())
+                .map(str::to_string)
+                .unwrap_or(binary);
+            test.profile = Some(profiles.join(format!("{binary}-%p.profraw")));
+        }
+    }
 
     let mut summary = TestSummary::new();
     for failure in compile_failures {
@@ -303,7 +331,7 @@ fn test_single_project(
 
     // Coverage report (after all tests)
     if opts.coverage {
-        generate_coverage_report(&built.dir, &compiled, shell);
+        generate_coverage_report(config, &built.dir, &profiles, &compiled, shell);
     }
 
     Ok(summary)
@@ -704,6 +732,7 @@ fn compile_tests(
             name: job.name.clone(),
             source: job.source.clone(),
             binary_path: job.binary.clone(),
+            profile: None,
         };
         if job.fresh {
             shell.verbose("Fresh", format!("test: {}", job.name));
@@ -1326,6 +1355,9 @@ fn execute_single_test(
     for (key, value) in san_env {
         cmd.env(key, value);
     }
+    if let Some(profile) = &test.profile {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1822,57 +1854,136 @@ fn upstream_members(
 // Coverage report
 // ---------------------------------------------------------------------------
 
-fn generate_coverage_report(build_dir: &Path, tests: &[CompiledTest], shell: &Shell) {
-    let coverage_dir = build_dir.join("coverage");
-    let _ = std::fs::create_dir_all(&coverage_dir);
+/// A tool of the LLVM release that compiled the tests, since a profile is
+/// read only by the `llvm-profdata` of its own release: next to the
+/// compiler, named as it is (`clang++-18` → `llvm-profdata-18`), or next to
+/// the binary it links to (Debian's `/usr/bin/clang++` →
+/// `/usr/lib/llvm-18/bin`); from `PATH` otherwise.
+fn llvm_tool(config: &Config, name: &str) -> PathBuf {
+    let Ok(backend) = test_backend(config) else {
+        return PathBuf::from(name);
+    };
+    let compiler = backend.compiler_path().to_path_buf();
+    let compiler = which_on_path(&compiler).unwrap_or(compiler);
+    let stem = compiler
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let suffix = stem
+        .strip_prefix("clang++")
+        .or_else(|| stem.strip_prefix("clang"))
+        .filter(|s| s.starts_with('-'))
+        .unwrap_or_default();
+    let mut names = Vec::new();
+    if !suffix.is_empty() {
+        names.push(format!("{name}{suffix}{}", std::env::consts::EXE_SUFFIX));
+    }
+    names.push(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let dirs = [
+        compiler.parent().map(Path::to_path_buf),
+        compiler
+            .canonicalize()
+            .ok()
+            .and_then(|real| real.parent().map(Path::to_path_buf)),
+    ];
+    dirs.into_iter()
+        .flatten()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|tool| tool.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
 
-    // Find profraw files
-    let profraw_pattern = format!("{}/*.profraw", build_dir.display());
-    let profraw_files: Vec<PathBuf> = glob::glob(&profraw_pattern)
-        .map(|paths| paths.filter_map(Result::ok).collect())
+/// `program` found on `PATH`, when it is a bare name.
+fn which_on_path(program: &Path) -> Option<PathBuf> {
+    if program.components().count() != 1 {
+        return None;
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        [
+            dir.join(program),
+            dir.join(format!(
+                "{}{}",
+                program.display(),
+                std::env::consts::EXE_SUFFIX
+            )),
+        ]
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+    })
+}
+
+/// Merge the profiles the tests wrote and report coverage over every test
+/// binary (#251).
+fn generate_coverage_report(
+    config: &Config,
+    build_dir: &Path,
+    profiles: &Path,
+    tests: &[CompiledTest],
+    shell: &Shell,
+) {
+    let coverage_dir = build_dir.join("coverage");
+    let profraw_files: Vec<PathBuf> = std::fs::read_dir(profiles)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|e| e == "profraw"))
+                .collect()
+        })
         .unwrap_or_default();
 
     if profraw_files.is_empty() {
-        shell.verbose("Coverage", "no profraw files found");
+        shell.warn(format!(
+            "coverage: the tests wrote no profiles to {}, so there is no report",
+            profiles.display()
+        ));
         return;
     }
 
     let merged_profdata = coverage_dir.join("merged.profdata");
-
-    // Merge profiles
-    let mut merge_cmd = std::process::Command::new("llvm-profdata");
+    let profdata = llvm_tool(config, "llvm-profdata");
+    let mut merge_cmd = std::process::Command::new(&profdata);
     merge_cmd
         .arg("merge")
         .arg("-sparse")
         .arg("-o")
-        .arg(&merged_profdata);
-    for f in &profraw_files {
-        merge_cmd.arg(f);
-    }
+        .arg(&merged_profdata)
+        .args(&profraw_files);
 
     match merge_cmd.status() {
         Ok(s) if s.success() => {
             shell.status("Coverage", "merged profdata");
         }
         _ => {
-            shell.warn("coverage: failed to merge profdata (is llvm-profdata in PATH?)");
+            shell.warn(format!(
+                "coverage: `{}` failed to merge the profiles (is llvm-profdata installed next to the compiler or on PATH?)",
+                profdata.display()
+            ));
             return;
         }
     }
 
-    // Generate report for first test binary
-    if let Some(test) = tests.first() {
-        let report_status = std::process::Command::new("llvm-cov")
-            .arg("report")
-            .arg(&test.binary_path)
-            .arg(format!("-instr-profile={}", merged_profdata.display()))
-            .status();
-
-        match report_status {
-            Ok(s) if s.success() => {}
-            _ => {
-                shell.warn("coverage: failed to generate report (is llvm-cov in PATH?)");
-            }
+    // One report over every test binary: the first, then the others as
+    // `-object`
+    let Some((first, others)) = tests.split_first() else {
+        return;
+    };
+    let cov = llvm_tool(config, "llvm-cov");
+    let mut report = std::process::Command::new(&cov);
+    report.arg("report").arg(&first.binary_path);
+    for test in others {
+        report.arg("-object").arg(&test.binary_path);
+    }
+    report.arg(format!("-instr-profile={}", merged_profdata.display()));
+    match report.status() {
+        Ok(s) if s.success() => {}
+        _ => {
+            shell.warn(format!(
+                "coverage: `{}` failed to report (is llvm-cov installed next to the compiler or on PATH?)",
+                cov.display()
+            ));
         }
     }
 }
