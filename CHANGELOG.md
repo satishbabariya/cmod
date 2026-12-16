@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-beta.2] - 2026-12-16
+
+The second beta fixes `cmod test`, one of the promised commands. Runners take arguments. A timeout ends the whole test. A test that prints a lot, or leaves a process running, no longer looks timed out or hangs. `--coverage` writes a profile per test and reports on every test. Tests whose names differ only by extension get their own binaries, and `framework = "gtest"` links with the googletest port. `cmod build` and `cmod verify` warn about a vendored copy they cannot check. The schema reference's example is now a manifest cmod loads.
+
 ### Changed
 
 - **`[test] runner` takes arguments** (#252). `runner = "valgrind --leak-check=full"` is split into words, without a shell, and `runner = ["valgrind", "--leak-check=full"]` is accepted too. A string was one program before, so a runner with options failed to start. A string that names a file or a program on `PATH` as a whole, such as `"/opt/my tools/run"`, is still one program, and `runner = ""` runs each test directly, as the schema says. A quote that is not closed is an error from `cmod test`.
