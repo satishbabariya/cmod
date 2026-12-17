@@ -111,7 +111,7 @@ cmod/
 │                                          #   cross builds, CMake export) and install test
 ├── blog/                                  # Blog posts
 └── docs/                                  # Design specifications
-    ├── adr/                               # Architecture decision records (0001-0010)
+    ├── adr/                               # Architecture decision records (0001-0011)
     ├── guide/                             # User guide
     ├── rfc/                               # 21 RFCs (see RFC Tiers below)
     └── *.md                               # Vision, architecture, CLI spec, roadmap, comparisons
