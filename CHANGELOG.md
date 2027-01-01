@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Linux arm64 is a supported platform** (ADR 0011, #311). The release binary for `aarch64-unknown-linux-gnu` was published but never run by a release check. The Ecosystem workflow now has a Linux arm64 leg with Clang 18, which builds and runs a program against every cmod-ecosystem port, with cmod built from the branch before a release and with the published binary after it.
+
 ## [0.1.0-beta.2] - 2026-12-16
 
 The second beta fixes `cmod test`, one of the promised commands. Runners take arguments. A timeout ends the whole test. A test that prints a lot, or leaves a process running, no longer looks timed out or hangs. `--coverage` writes a profile per test and reports on every test. Tests whose names differ only by extension get their own binaries, and `framework = "gtest"` links with the googletest port. `cmod build` and `cmod verify` warn about a vendored copy they cannot check. The schema reference's example is now a manifest cmod loads.
