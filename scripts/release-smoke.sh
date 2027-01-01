@@ -248,15 +248,36 @@ echo "ok: every promised command ran"
 cd "$WORK"
 
 step "the editor server: a dependency's modules, and a misspelt key"
+# A git dependency whose module is not named as its key, as
+# cmod-ecosystem/maths's are: small, so that every Clang cmod supports
+# builds it (Clang 17 does not build maths with GCC 14's headers).
+mkdir -p editor-dep/src
+cat > editor-dep/cmod.toml <<'TOML'
+[package]
+name = "shapes"
+version = "1.0.0"
+
+[build]
+type = "static-lib"
+TOML
+printf 'export module sm.vec;\nexport int dims() { return 3; }\n' > editor-dep/src/vec.cppm
+(cd editor-dep && git init -q && git add -A \
+  && git -c user.name=t -c user.email=t@example.com commit -qm v1 && git tag v1.0.0)
 mkdir editor && cd editor
 "$CMOD" init
-"$CMOD" add github.com/cmod-ecosystem/maths --branch cmod-support
+cat >> cmod.toml <<TOML
+
+[dependencies."github.com/acme/shapes"]
+git = "file://$WORK/editor-dep"
+version = "^1"
+TOML
 cat > src/main.cpp <<'CPP'
 import sm.vec;
 import local.editor;
-int main() { return 0; }
+int main() { return dims() == 3 ? 0 : 1; }
 CPP
-"$CMOD" build
+CMOD_ALLOW_LOCAL_GIT_URLS=1 "$CMOD" build
+CMOD_ALLOW_LOCAL_GIT_URLS=1 "$CMOD" run -q
 # lsp <file> <text>: open <file> in the editor as <text>, save it, and
 # complete at the end of <text>'s first line.
 lsp() {
