@@ -148,7 +148,7 @@ Releases follow a branch + changelog pattern (maintainers only):
      dependency, one by path and one by git from a user-depth directory.
 4. Tag `vX.Y.Z` on `main` — the tag triggers the `Release` workflow, which
    builds and publishes multi-platform binaries. Then install the published
-   binary with `install.sh` and run the first two checks again. Run the
+   binary with `install.sh` and run the scripts in step 3 again. Run the
    `Ecosystem` workflow and the llvm-tblgen `check` workflow again with
    `cmod_version` set to the tag: on Windows both install cmod with the
    README's PowerShell steps.

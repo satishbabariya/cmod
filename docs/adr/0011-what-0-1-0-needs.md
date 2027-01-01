@@ -18,22 +18,28 @@ criterion met, and the same gate runs on every release:
   cmod-ecosystem/llvm-tblgen `check` workflow;
 - each of these again on the published binary, after the tag.
 
-What beta.1 leaves open, on 2026-12-15:
+What beta.1 left open, on 2026-12-15:
 
-- **Bugs in promised commands.** `cmod test`: the runner is one word
-  (#252), a timeout kills only the runner (#259), `check.cpp` and `check.c`
-  share a binary (#261), `framework = "gtest"` breaks the link with the
+- **Bugs in promised commands**, all fixed or warned about in beta.2.
+  `cmod test`: the runner is one word (#252), a timeout kills only the runner
+  (#259), `check.cpp` and `check.c` share a binary (#261), `framework = "gtest"` breaks the link with the
   googletest port (#265). `cmod test --coverage` reports on one binary
   (#251) and looks for profiles where none are written (#260). `cmod build`
   accepts a hand-made vendored copy unchecked (#264). The schema RFC's
-  example disagrees with the code (#250).
+  example disagrees with the code (#250). Found since, and open:
+  `cmod test --coverage` reports the package's own sources at 0% (#303).
 - **Bugs in experimental features.** `publish` (#257), release signatures
   (#258), and signature checks in `build` (#263).
 - **Seven experimental features** (ADR 0010, section 3): the remote cache,
   distributed builds, signing, `publish`/`search`/`registry`, `plugin`,
-  `lsp` and `migrate`. None has a release gate.
+  `lsp` and `migrate`. None has a release gate. Run on the beta.2 binary on
+  2027-01-01, `cmod lsp` warns that `import sm.vec;` is "not found in
+  dependencies" in a project that builds with the maths port, and completes
+  the import as `github.com/cmod-ecosystem/maths`, which is not a module.
 - **Deprecated keys that only warn.** `[workspace] resolver` and
-  `[compat] llvm`/`abi` warn since alpha.22 (#249).
+  `[compat] llvm`/`abi` warn since alpha.22 (#249). So does
+  `target_os = "darwin"`, which still matches macOS. A vendored copy cmod
+  cannot check warns since beta.2 (#264), which says it will be an error.
 - **Four published binaries outside the promise:** Linux arm64, Linux musl,
   macOS x86-64 and Windows arm64. Linux arm64 is cross-compiled and never
   run.
@@ -57,7 +63,8 @@ two additions:
 
 - **`cmod lsp`.** The VS Code extension runs it, and it reads a member's
   dependencies from the workspace's lock since beta.1 (#275). It is promised
-  once a gate step runs it on the release binary.
+  once it knows the modules a dependency declares, and a gate step runs it
+  on the release binary.
 - **Linux arm64.** The release binary for `aarch64-unknown-linux-gnu` is
   published every release, and GitHub has native arm64 Linux runners
   (`ubuntu-24.04-arm`). It is promised once the Ecosystem workflow has a
@@ -73,9 +80,18 @@ outside the promise.
 
 ### 3. Deprecations
 
-The keys deprecated in beta (#249) and anything deprecated before 0.1.0
-become errors in 0.1.0, after warning in at least one beta. 0.1.0 starts
-with no deprecated key.
+Every warning that announces a later error becomes that error before 0.1.0.
+Section 1 would otherwise keep each one until 0.2.0. They are:
+
+| Warns today | In 0.1.0 |
+|---|---|
+| `[workspace] resolver`, `[compat] llvm`, `[compat] abi` (#249) | A load error that says to delete the key |
+| `target_os = "darwin"` in a `cfg(...)` | A load error that names `macos`. It does not silently stop matching: that would drop settings from a macOS build without a word. |
+| A vendored copy without a checksum file, or a vendored checkout with changed tracked files (#264) | An error from `cmod build` and `cmod verify` that names `cmod vendor --sync` |
+
+They become errors in `v0.1.0-rc.1`, not in a beta: ADR 0010 promises that
+every later beta accepts what a beta accepted. Each has then warned in at
+least one beta.
 
 ### 4. The criteria
 
@@ -83,12 +99,12 @@ with no deprecated key.
 
 | # | Criterion | Check |
 |---|---|---|
-| C1 | No open bug in a promised command or manifest key. | The issues labelled `blocks-0.1.0`. Today #250, #251, #252, #259, #260, #261, #264 and #265. |
-| C2 | `cmod lsp` runs on the release binary. | A `release-smoke.sh` step starts `cmod lsp` in a workspace member with a git dependency. It checks the reply to `initialize`, a diagnostic for an unknown manifest key, and a completion for the dependency's module. `lsp` loses its experimental label. |
+| C1 | No open bug in a promised command or manifest key. | The open issues labelled `blocks-0.1.0`. On 2027-01-01, #303. |
+| C2 | `cmod lsp` runs on the release binary. | A `release-smoke.sh` step starts `cmod lsp` in a workspace member with a git dependency. It checks the reply to `initialize`, a diagnostic for an unknown manifest key, no diagnostic for a valid import of the dependency's module, and a completion that inserts that module's name. `lsp` loses its experimental label. |
 | C3 | Linux arm64 runs every release. | An Ecosystem workflow leg on `ubuntu-24.04-arm` with Clang 18 runs the release binary's ecosystem check. |
-| C4 | No deprecated key is left (section 3). | A unit test in `cmod-core`: each key deprecated in beta is a load error that names the replacement, or says to delete the key. |
-| C5 | Upgrading from any beta keeps a project building. | B2's fixtures: `tests/upgrade.rs` loads every beta's fixture. A fixture that uses a key made an error in C4 is the one exception, and the 0.1.0 release notes say so. |
-| C6 | 0.1.0 is a beta that passed. | 0.1.0 is cut from the last beta's commit, with only the version, CHANGELOG, README and blog changed. That beta passed every gate before and after its tag. |
+| C4 | Nothing deprecated is left (section 3). | Unit tests: each row of section 3's table is an error with the message it describes. |
+| C5 | Upgrading from any beta keeps a project building. | `release-smoke.sh` makes a project with each beta's published binary, not only the previous release's, and builds it `--locked` with the new one. `tests/upgrade.rs` loads every beta's fixture. A project that uses something section 3 makes an error is the one exception, and the 0.1.0 release notes say so. |
+| C6 | 0.1.0 is a release candidate that passed. | 0.1.0 is cut from the last `v0.1.0-rc.N`'s commit, with only the version, CHANGELOG, README and blog changed. That candidate passed every gate before and after its tag. |
 
 ### 5. Not criteria
 
@@ -104,13 +120,12 @@ with no deprecated key.
 
 ## Consequences
 
-- beta.2 fixes the C1 issues. Each change that could break a project that
-  builds today warns first, as beta promises: a vendored copy without a
-  checksum file (#264), and `--coverage` finding no profiles (#260).
-- The gate gains two steps: the `lsp` smoke and the arm64 Ecosystem leg.
-  The arm64 leg adds about the time of the Linux Clang leg.
-- 0.1.0 removes the keys deprecated in beta. A project still using one
-  fails to load, with a message saying what to change. It has warned since
-  alpha.22.
+- beta.3 carries the last features and fixes: #302, #303, `cmod lsp` and the
+  arm64 leg. rc.1 carries section 3's errors and nothing else that changes
+  behaviour. A bug found in rc.1 is fixed in rc.2.
+- The gate gains three steps: the `lsp` smoke, the arm64 Ecosystem leg and
+  the upgrade build from each beta. The arm64 leg adds about the time of the Linux Clang leg.
+- A project still using something in section 3's table fails, with a message
+  saying what to change.
 - A tracking issue keeps one box per criterion. This ADR is not edited as
   rows are met.
