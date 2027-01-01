@@ -173,6 +173,7 @@ pub fn run(
         false,
         vec![],
         None,
+        opts.coverage,
     )?;
 
     let cwd = std::env::current_dir()?;
@@ -182,6 +183,7 @@ pub fn run(
     } else {
         Profile::Debug
     };
+    config.coverage = opts.coverage;
     if let Some(ref t) = opts.target {
         config.target = Some(t.clone());
     }
@@ -202,6 +204,7 @@ pub fn run(
 
     let built = Built {
         dir: config.build_dir(),
+        coverage: config.coverage_report_dir(None),
         deps: (&config, &root),
         members: BTreeSet::new(),
         upstream: DepArtifacts::default(),
@@ -226,9 +229,13 @@ pub fn run(
 
 /// Where a package's tests find what `cmod build` made.
 struct Built<'a> {
-    /// Its build directory: `build/<profile>`, or for a workspace member
-    /// the workspace root's `build/<profile>/<member>` (#247).
+    /// Its build directory: `build/<profile>` (`build/<profile>-coverage`
+    /// with `--coverage`, #303), or for a workspace member the directory
+    /// `<member>` in the workspace root's (#247).
     dir: PathBuf,
+    /// Where `--coverage` puts its profiles
+    /// ([`Config::coverage_report_dir`]).
+    coverage: PathBuf,
     /// The package whose lockfile, `vendor/` and `build/deps/` hold the git
     /// dependencies, with its context: the workspace root, for a member.
     deps: (&'a Config, &'a PackageCfg),
@@ -283,10 +290,10 @@ fn test_single_project(
     // their own, emptied first, so no test overwrites another's and no
     // earlier run's are merged (#260). `%p` keeps the profiles of tests
     // that start themselves apart.
-    let profiles = built.dir.join("coverage").join("profiles");
+    let profiles = built.coverage.join("profiles");
     if opts.coverage {
         let _ = std::fs::remove_dir_all(&profiles);
-        let _ = std::fs::remove_file(built.dir.join("coverage").join("merged.profdata"));
+        let _ = std::fs::remove_file(built.coverage.join("merged.profdata"));
         std::fs::create_dir_all(&profiles)?;
         for test in &mut compiled {
             // The whole name, less `.exe`: `test_check.v2` keeps its `.v2`.
@@ -331,7 +338,7 @@ fn test_single_project(
 
     // Coverage report (after all tests)
     if opts.coverage {
-        generate_coverage_report(config, &built.dir, &profiles, &compiled, shell);
+        generate_coverage_report(config, &built.coverage, &profiles, &compiled, shell);
     }
 
     Ok(summary)
@@ -472,18 +479,9 @@ fn compile_tests(
 
     let backend = test_backend(config)?;
 
-    // Coverage flags come from the backend. Without them there is nothing
-    // for the llvm-profdata/llvm-cov report to read, so refuse up front.
+    // The flags the build instrumented the package with
     let coverage_flags: Vec<String> = if opts.coverage {
-        backend
-            .coverage_flags()
-            .ok_or_else(|| CmodError::TestFailed {
-                reason: format!(
-                    "--coverage is not supported with compiler = \"{}\"; \
-                     it needs compiler = \"clang\" (llvm-profdata and llvm-cov)",
-                    backend.kind()
-                ),
-            })?
+        super::build::coverage_flags(&backend.kind())?
     } else {
         vec![]
     };
@@ -1723,6 +1721,7 @@ fn test_workspace(
             upstream_members(config, root, &ws, member, &member_config).and_then(|upstream| {
                 let built = Built {
                     dir: config.build_dir().join(&member.name),
+                    coverage: config.coverage_report_dir(Some(&member.name)),
                     deps: (config, &test_deps),
                     members: members.clone(),
                     upstream,
@@ -1918,12 +1917,11 @@ fn which_on_path(program: &Path) -> Option<PathBuf> {
 /// binary (#251).
 fn generate_coverage_report(
     config: &Config,
-    build_dir: &Path,
+    coverage_dir: &Path,
     profiles: &Path,
     tests: &[CompiledTest],
     shell: &Shell,
 ) {
-    let coverage_dir = build_dir.join("coverage");
     let profraw_files: Vec<PathBuf> = std::fs::read_dir(profiles)
         .map(|entries| {
             entries

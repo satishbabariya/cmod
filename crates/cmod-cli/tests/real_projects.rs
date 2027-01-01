@@ -2398,6 +2398,200 @@ fn test_real_test_coverage_profiles_and_report() {
     }
 }
 
+/// The lines covered of `file` in an `llvm-cov report`: its last column,
+/// or `None` when the report has no row for it.
+fn covered_lines(report: &str, file: &str) -> Option<String> {
+    report
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|row| row.first().is_some_and(|f| f.ends_with(file)) && row.len() > 9)
+        .map(|row| row[9].to_string())
+}
+
+/// `cmod test --coverage` instruments the package's own code and its path
+/// dependencies' (#303), a module interface's included, in a build
+/// directory of their own: the plain build and its tests stay as they were.
+/// A git dependency is not instrumented.
+#[test]
+fn test_real_test_coverage_of_the_packages_own_code() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let fetched = tmp.path().join("fetched");
+    write_package(
+        &fetched,
+        "fetched",
+        "static-lib",
+        &[("fetched.cpp", "int fetched_f() { return 1; }\n")],
+        &[],
+    );
+    tag_v1(&fetched);
+    write_package(
+        &tmp.path().join("near"),
+        "near",
+        "static-lib",
+        &[(
+            "near.cpp",
+            "int near_f() { return 1; }\nint near_unused() { return 2; }\n",
+        )],
+        &[],
+    );
+    let dir = tmp.path().join("p");
+    write_package(
+        &dir,
+        "p",
+        "static-lib",
+        &[
+            (
+                "lib.cppm",
+                "export module p;\nexport int lib_f() { return 1; }\n",
+            ),
+            (
+                "half.cpp",
+                "int half_f() { return 1; }\nint half_unused() { return 2; }\n",
+            ),
+            ("unused.cpp", "int unused_f() { return 1; }\n"),
+        ],
+        &[
+            "near = { path = \"../near\" }".to_string(),
+            git_dep("fetched", &fetched),
+        ],
+    );
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/t.cpp"),
+        "import p;\nint half_f();\nint near_f();\nint fetched_f();\n\
+         int main() { return lib_f() + half_f() + near_f() + fetched_f() == 4 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = run_cmod_with_local_git_and_llvm(&dir, args);
+        let out = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(output.status.success(), "{args:?}: {out}");
+        out
+    };
+    run(&["test", "--untrusted"]);
+    let plain = |file: &str| {
+        let path = dir.join("build/debug").join(file);
+        fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let before = (plain("libp.a"), plain("test_t"));
+
+    let out = run(&["test", "--coverage", "--untrusted"]);
+    assert!(dir.join("build/debug-coverage/libp.a").exists());
+    assert!(dir.join("../near/build/debug-coverage/libnear.a").exists());
+    assert!(dir.join("build/debug/coverage/profiles").exists());
+    if out.contains("merged profdata") {
+        for (file, lines) in [
+            ("lib.cppm", Some("100.00%")),
+            ("p/src/half.cpp", Some("50.00%")),
+            ("unused.cpp", Some("0.00%")),
+            ("near.cpp", Some("50.00%")),
+            ("fetched.cpp", None),
+        ] {
+            assert_eq!(covered_lines(&out, file).as_deref(), lines, "{file}: {out}");
+        }
+    }
+
+    // Neither build disturbs the other
+    let again = run(&["test", "--verbose", "--untrusted"]);
+    assert!(again.contains("Fresh test: "), "{again}");
+    assert_eq!(before, (plain("libp.a"), plain("test_t")), "{again}");
+    let again = run(&["test", "--coverage", "--verbose", "--untrusted"]);
+    assert!(again.contains("Fresh test: "), "{again}");
+}
+
+/// In a workspace, `cmod test --coverage` instruments each member (#303):
+/// a member's report has its own code and that of the members it uses.
+#[test]
+fn test_real_test_coverage_in_a_workspace() {
+    if !has_llvm_clang() {
+        eprintln!("Skipping: LLVM Clang not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    write_package(
+        &ws.join("core"),
+        "core",
+        "static-lib",
+        &[("core.cpp", "int core_f() { return 1; }\n")],
+        &[],
+    );
+    write_package(
+        &ws.join("app"),
+        "app",
+        "static-lib",
+        &[(
+            "app.cpp",
+            "int core_f();\nint app_f() { return core_f(); }\n",
+        )],
+        &["core = { path = \"../core\" }".to_string()],
+    );
+    fs::write(
+        ws.join("cmod.toml"),
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n\
+         [workspace]\nmembers = [\"core\", \"app\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("app/tests")).unwrap();
+    fs::write(
+        ws.join("app/tests/t.cpp"),
+        "int app_f();\nint main() { return app_f() == 1 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    // At the root, then in the member
+    for dir in [&ws, &ws.join("app")] {
+        let output = run_cmod_with_llvm(dir, &["test", "--coverage"]);
+        let out = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(output.status.success(), "{out}");
+        if out.contains("merged profdata") {
+            for file in ["app.cpp", "core.cpp"] {
+                assert_eq!(
+                    covered_lines(&out, file).as_deref(),
+                    Some("100.00%"),
+                    "{file}: {out}"
+                );
+            }
+        }
+    }
+    assert!(ws.join("build/debug-coverage/core").exists());
+    assert!(ws.join("build/debug/app/coverage/merged.profdata").exists());
+    assert!(!ws.join("build/debug/app/obj").exists());
+}
+
+/// `cmod test --coverage` with GCC is refused before anything is built.
+#[test]
+fn test_real_test_coverage_with_gcc_is_refused_before_the_build() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("p");
+    write_package(
+        &dir,
+        "p",
+        "static-lib",
+        &[("p.cpp", "int p_f() { return 1; }\n")],
+        &[],
+    );
+    let manifest = fs::read_to_string(dir.join("cmod.toml")).unwrap();
+    fs::write(
+        dir.join("cmod.toml"),
+        manifest.replace("\"clang\"", "\"gcc\""),
+    )
+    .unwrap();
+    let output = run_cmod_with_llvm(&dir, &["test", "--coverage"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("--coverage is not supported with compiler = \"gcc\""),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!dir.join("build").exists());
+}
+
 /// `[dev-dependencies]` (#256): `checker`, a git package that uses
 /// `inner`, is locked by `cmod resolve`, never built by `cmod build`, and
 /// built for `cmod test`, whose test includes its header, gets its public

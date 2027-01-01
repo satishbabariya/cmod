@@ -130,6 +130,7 @@ pub fn run(module_name: String, shell: &Shell, flags: &BuildFlags) -> Result<(),
         false,
         vec![],
         Some(report.clone()),
+        false,
     )?;
 
     // This package's own steps for the module: dependencies can have

@@ -491,6 +491,7 @@ mod tests {
             enabled_features: vec![],
             no_default_features: false,
             no_cache: false,
+            coverage: false,
             host: None,
             host_dir: None,
             host_cxx: None,

@@ -37,6 +37,7 @@ pub fn run(
     distributed: bool,
     workers: Vec<String>,
     dry_run: Option<Arc<DryRunReport>>,
+    coverage: bool,
 ) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let mut config = super::common::load_config(&cwd, shell)?;
@@ -53,6 +54,11 @@ pub fn run(
         &config.manifest_path,
         config.profile,
     );
+    if coverage {
+        // Refused before anything is built
+        coverage_flags(&manifest_compiler(&config))?;
+        config.coverage = true;
+    }
     config.locked = locked;
     // `[build] parallel = false` builds one job at a time, unless `--jobs`
     // says otherwise, and `incremental = false` rebuilds everything, as
@@ -942,7 +948,9 @@ pub(crate) fn build_module(
     let mut runner = BuildRunner::new(backend, Some(cache))
         .with_jobs(jobs)
         .with_force(force)
-        .with_no_cache(no_cache)
+        // An instrumented object holds its source's path, which the
+        // cache key leaves out: a copy elsewhere would report this one's
+        .with_no_cache(no_cache || config.coverage)
         .with_extra_pcm_paths(dep_artifacts.pcms)
         .with_extra_obj_paths(dep_artifacts.objs)
         .with_link_libs(package_link)
@@ -1078,6 +1086,7 @@ fn build_path_dependencies(
             dep_config.join_workspace(root.clone());
         }
         dep_config.profile = config.profile;
+        dep_config.coverage = config.coverage;
         dep_config.locked = config.locked;
         dep_config.offline = config.offline;
         // The root's triple, wherever it came from (`--target` or its
@@ -2038,7 +2047,9 @@ fn build_workspace(
         let mut runner_instance = BuildRunner::new(backend, Some(cache))
             .with_jobs(jobs)
             .with_force(force)
-            .with_no_cache(no_cache)
+            // An instrumented object holds its source's path, which the
+            // cache key leaves out: a copy elsewhere would report this one's
+            .with_no_cache(no_cache || config.coverage)
             .with_extra_pcm_paths(extra_pcms)
             .with_extra_obj_paths(extra_objs)
             .with_assembly(assembly)
@@ -2424,6 +2435,16 @@ pub(crate) fn manifest_compiler(config: &Config) -> Compiler {
         .unwrap_or(Compiler::Clang)
 }
 
+/// The flags `cmod test --coverage` instruments code with, or why it cannot.
+pub(crate) fn coverage_flags(compiler: &Compiler) -> Result<Vec<String>, CmodError> {
+    cmod_build::compiler::coverage_flags(compiler).ok_or_else(|| CmodError::TestFailed {
+        reason: format!(
+            "--coverage is not supported with compiler = \"{compiler}\"; \
+             it needs compiler = \"clang\" (llvm-profdata and llvm-cov)"
+        ),
+    })
+}
+
 /// Make a dependency build with the root package's compiler.
 ///
 /// BMIs only work with the compiler that wrote them, so one compiler builds
@@ -2521,6 +2542,7 @@ pub(crate) fn build_dev_dependencies(
         dev.join_workspace(root.clone());
     }
     dev.profile = config.profile;
+    dev.coverage = config.coverage;
     dev.target = config.target.clone();
     dev.verbosity = config.verbosity;
     dev.locked = locked;
@@ -2795,6 +2817,12 @@ pub(crate) fn setup_compiler(
             feature.to_uppercase().replace('-', "_")
         );
         backend_cfg.extra_flags.push(flag);
+    }
+
+    // `cmod test --coverage`: `run` refused a compiler without them
+    if config.coverage {
+        let flags = cmod_build::compiler::coverage_flags(&compiler_kind);
+        backend_cfg.extra_flags.extend(flags.unwrap_or_default());
     }
 
     // Generated headers first, so a stale checked-in copy under an include

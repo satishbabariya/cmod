@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cmod test --coverage` counts the package's own code** (#303). Only the tests were instrumented, so the report showed the package's sources at 0% or not at all, whatever the tests ran. The package, its path dependencies and its workspace's members are now built with the coverage flags too, into `build/<profile>-coverage/`, so a coverage run and a plain build never use or rebuild each other's objects. Test binaries of a coverage run are there too; the profiles and `merged.profdata` stay in `build/<profile>/coverage/`. Git dependencies are not instrumented. `--coverage` with GCC or MSVC is refused before anything is built, instead of after the build.
+
 ## [0.1.0-beta.2] - 2026-12-16
 
 The second beta fixes `cmod test`, one of the promised commands. Runners take arguments. A timeout ends the whole test. A test that prints a lot, or leaves a process running, no longer looks timed out or hangs. `--coverage` writes a profile per test and reports on every test. Tests whose names differ only by extension get their own binaries, and `framework = "gtest"` links with the googletest port. `cmod build` and `cmod verify` warn about a vendored copy they cannot check. The schema reference's example is now a manifest cmod loads.
