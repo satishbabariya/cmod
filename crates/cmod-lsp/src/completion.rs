@@ -7,48 +7,22 @@
 //! - C++ keywords in module contexts
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::Value;
 
-/// Completion provider for cmod LSP.
-pub struct CompletionProvider {
-    /// Project root directory.
-    project_root: Option<PathBuf>,
-    /// Known module names from the dependency graph.
-    known_modules: Vec<ModuleInfo>,
-}
+use crate::modules::{module_name, ModuleIndex};
 
-/// Information about a known module.
-#[derive(Debug, Clone)]
-pub struct ModuleInfo {
-    /// Module name.
-    pub name: String,
-    /// Module description.
-    pub description: Option<String>,
-    /// Whether this is a local module.
-    pub is_local: bool,
-    /// Available partitions.
-    pub partitions: Vec<String>,
-    /// Root file path for go-to-definition.
-    pub root_path: Option<PathBuf>,
-    /// Module version.
-    pub version: Option<String>,
-    /// Repository URL.
-    pub repository: Option<String>,
+/// Completion provider for cmod LSP.
+#[derive(Default)]
+pub struct CompletionProvider {
+    /// The modules the project can import.
+    modules: Arc<ModuleIndex>,
 }
 
 impl CompletionProvider {
-    pub fn new() -> Self {
-        CompletionProvider {
-            project_root: None,
-            known_modules: Vec::new(),
-        }
-    }
-
-    /// Set the project root and scan for modules.
-    pub fn set_project_root(&mut self, root: PathBuf) {
-        self.project_root = Some(root.clone());
-        self.scan_modules(&root);
+    pub fn new(modules: Arc<ModuleIndex>) -> Self {
+        CompletionProvider { modules }
     }
 
     /// Provide completions at a given position in a document.
@@ -63,8 +37,8 @@ impl CompletionProvider {
         let prefix = &current_line[..byte_offset];
 
         // Import statement completion
-        if prefix.trim_start().starts_with("import") {
-            return self.complete_import(prefix);
+        if let Some(start) = import_name_start(prefix) {
+            return self.complete_import(content, line, current_line, start, byte_offset);
         }
 
         // export module completion
@@ -80,106 +54,91 @@ impl CompletionProvider {
         Vec::new()
     }
 
-    fn complete_import(&self, prefix: &str) -> Vec<Value> {
-        let import_prefix = prefix
-            .trim_start()
-            .strip_prefix("import")
-            .unwrap_or("")
-            .trim();
-
-        // Split on ':' to distinguish module prefix from partition prefix.
-        // e.g., "foo:" → mod_prefix="foo", part_prefix=""
-        //        "foo:ba" → mod_prefix="foo", part_prefix="ba"
-        let (mod_prefix, part_prefix) = if let Some((m, p)) = import_prefix.split_once(':') {
-            (m, Some(p))
+    /// Complete the name of an import: `current_line[start..cursor]` is what
+    /// is typed of it.
+    ///
+    /// A partition is imported as `import :part;`, and only within its own
+    /// module, so only that module's are offered.
+    fn complete_import(
+        &self,
+        content: &str,
+        line: usize,
+        current_line: &str,
+        start: usize,
+        cursor: usize,
+    ) -> Vec<Value> {
+        let typed = &current_line[start..cursor];
+        // The edit replaces the whole name, as an editor's own idea of the
+        // word at the cursor may end at a `.` or a `:`.
+        let rest = &current_line[cursor..];
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | ':')))
+            .unwrap_or(rest.len());
+        let semicolon = if rest[end..].trim_start().starts_with(';') {
+            ""
         } else {
-            (import_prefix, None)
+            ";"
+        };
+        let range = serde_json::json!({
+            "start": { "line": line, "character": utf16_len(&current_line[..start]) },
+            "end": { "line": line, "character": utf16_len(&current_line[..cursor + end]) },
+        });
+        let item = |name: &str, detail: &str| {
+            serde_json::json!({
+                "label": name,
+                "kind": 9, // Module
+                "detail": detail,
+                "textEdit": { "range": range, "newText": format!("{name}{semicolon}") },
+            })
         };
 
+        let declared = module_name(content);
+        let own_module = declared.as_deref().and_then(|name| name.split(':').next());
         let mut items = Vec::new();
-
-        for module in &self.known_modules {
-            let mod_matches = module.name.starts_with(mod_prefix) || mod_prefix.is_empty();
-
-            if !mod_matches {
-                continue;
-            }
-
-            match part_prefix {
-                Some(pp) => {
-                    // User typed "module:" — show matching partitions only.
-                    if module.name == mod_prefix {
-                        for partition in &module.partitions {
-                            if partition.starts_with(pp) || pp.is_empty() {
-                                items.push(serde_json::json!({
-                                    "label": format!("{}:{}", module.name, partition),
-                                    "kind": 9,
-                                    "detail": "Module partition",
-                                    "insertText": format!("{}:{};", module.name, partition),
-                                }));
-                            }
-                        }
+        for module in self.modules.offered() {
+            if Some(module.name.as_str()) == own_module {
+                for partition in &module.partitions {
+                    let name = format!(":{partition}");
+                    let itself = declared.as_deref() == Some(&format!("{}{name}", module.name));
+                    if name.starts_with(typed) && !itself {
+                        items.push(item(&name, "Module partition"));
                     }
                 }
-                None => {
-                    // No colon yet — show whole module and its partitions.
-                    items.push(serde_json::json!({
-                        "label": &module.name,
-                        "kind": 9, // Module
-                        "detail": module.description.as_deref().unwrap_or("C++ module"),
-                        "insertText": format!("{};", module.name),
-                        "documentation": {
-                            "kind": "markdown",
-                            "value": format!(
-                                "**Module:** `{}`\n\n{}{}",
-                                module.name,
-                                if module.is_local { "Local module\n" } else { "" },
-                                module.description.as_deref().unwrap_or(""),
-                            ),
-                        },
-                    }));
-
-                    for partition in &module.partitions {
-                        items.push(serde_json::json!({
-                            "label": format!("{}:{}", module.name, partition),
-                            "kind": 9,
-                            "detail": "Module partition",
-                            "insertText": format!("{}:{};", module.name, partition),
-                        }));
-                    }
-                }
+            } else if module.name.starts_with(typed) {
+                let description = module.description.as_deref();
+                let mut offer = item(&module.name, description.unwrap_or("C++ module"));
+                offer["documentation"] = serde_json::json!({
+                    "kind": "markdown",
+                    "value": format!(
+                        "**Module:** `{}`\n\n{}{}",
+                        module.name,
+                        if module.is_local { "Local module\n" } else { "" },
+                        description.unwrap_or(""),
+                    ),
+                });
+                items.push(offer);
             }
         }
-
-        // Add standard library modules (only when not in partition mode)
-        if part_prefix.is_none() {
-            for std_mod in &["std", "std.compat"] {
-                if std_mod.starts_with(mod_prefix) || mod_prefix.is_empty() {
-                    items.push(serde_json::json!({
-                        "label": std_mod,
-                        "kind": 9,
-                        "detail": "C++ Standard Library module",
-                        "insertText": format!("{};", std_mod),
-                    }));
-                }
+        for name in ["std", "std.compat"] {
+            if name.starts_with(typed) {
+                items.push(item(name, "C++ Standard Library module"));
             }
         }
-
         items
     }
 
     fn complete_module_declaration(&self, _prefix: &str) -> Vec<Value> {
         let mut items = Vec::new();
 
-        // Prefer the manifest-backed module name populated by scan_modules().
-        if let Some(local_mod) = self.known_modules.iter().find(|m| m.is_local) {
+        // Prefer the module name the manifest gives, the first in the index.
+        if let Some(local_mod) = self.modules.offered().iter().find(|m| m.is_local) {
             items.push(serde_json::json!({
                 "label": &local_mod.name,
                 "kind": 9,
                 "detail": "Local module name (from cmod.toml)",
                 "insertText": format!("{};", local_mod.name),
             }));
-        } else if let Some(ref root) = self.project_root {
+        } else if let Some(root) = self.modules.root() {
             // Fallback: derive from directory name.
             let name = root
                 .file_name()
@@ -226,141 +185,6 @@ impl CompletionProvider {
         content.contains("export module")
             || content.contains("import")
             || content.contains("module;")
-    }
-
-    fn scan_modules(&mut self, root: &std::path::Path) {
-        self.known_modules.clear();
-
-        // Read cmod.toml for dependencies
-        let manifest_path = root.join("cmod.toml");
-        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-            if let Ok(manifest) = cmod_core::manifest::Manifest::from_str(&content) {
-                // Add local module
-                if let Some(ref module) = manifest.module {
-                    self.known_modules.push(ModuleInfo {
-                        name: module.name.clone(),
-                        description: manifest.package.description.clone(),
-                        is_local: true,
-                        partitions: Vec::new(),
-                        root_path: Some(root.join(&module.root)),
-                        version: Some(manifest.package.version.clone()),
-                        repository: None,
-                    });
-                }
-
-                // Add dependency modules
-                for (name, dep) in &manifest.dependencies {
-                    let is_optional = matches!(
-                        dep,
-                        cmod_core::manifest::Dependency::Detailed(d) if d.optional
-                    );
-                    let dep_features = match dep {
-                        cmod_core::manifest::Dependency::Detailed(d) if !d.features.is_empty() => {
-                            Some(d.features.join(", "))
-                        }
-                        _ => None,
-                    };
-                    let description = if is_optional {
-                        Some(format!(
-                            "optional dependency{}",
-                            dep_features
-                                .as_ref()
-                                .map(|f| format!(" (features: {})", f))
-                                .unwrap_or_default()
-                        ))
-                    } else {
-                        dep_features.map(|f| format!("features: {}", f))
-                    };
-                    self.known_modules.push(ModuleInfo {
-                        name: name.clone(),
-                        description,
-                        is_local: false,
-                        partitions: Vec::new(),
-                        root_path: None,
-                        version: None,
-                        repository: None,
-                    });
-                }
-            }
-        }
-
-        // Scan source directories for module partitions.
-        // Use manifest-aware discovery (sources/exclude) when available,
-        // falling back to the default "src" directory.
-        let manifest_path = root.join("cmod.toml");
-        // Outside a build: the default context's settings.
-        let build = std::fs::read_to_string(&manifest_path)
-            .ok()
-            .and_then(|content| cmod_core::manifest::Manifest::from_str(&content).ok())
-            .and_then(|manifest| manifest.default_build().ok())
-            .unwrap_or_default();
-
-        if let Ok(sources) = cmod_build::runner::discover_build_sources(root, &build) {
-            for source in &sources {
-                if let Ok(Some(name)) = cmod_build::runner::extract_module_name(source) {
-                    if name.contains(':') {
-                        // This is a partition
-                        if let Some((parent, partition)) = name.split_once(':') {
-                            if let Some(module) =
-                                self.known_modules.iter_mut().find(|m| m.name == parent)
-                            {
-                                module.partitions.push(partition.to_string());
-                            }
-                        }
-                    } else if !self.known_modules.iter().any(|m| m.name == name) {
-                        self.known_modules.push(ModuleInfo {
-                            name,
-                            description: None,
-                            is_local: true,
-                            partitions: Vec::new(),
-                            root_path: Some(source.clone()),
-                            version: None,
-                            repository: None,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Enrich dependency modules with lockfile info: a workspace
-        // member's dependencies are in its workspace's (#275)
-        let lockfile_path = lockfile_of(root);
-        if let Ok(lockfile_content) = std::fs::read_to_string(&lockfile_path) {
-            if let Ok(lockfile) = cmod_core::lockfile::Lockfile::from_str(&lockfile_content) {
-                for module in &mut self.known_modules {
-                    if !module.is_local {
-                        if let Some(pkg) = lockfile.find_package(&module.name) {
-                            module.version = Some(pkg.version.clone());
-                            module.repository = pkg.repo.clone();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Find the root file path for a module name.
-    pub fn find_module_root(&self, module_name: &str) -> Option<PathBuf> {
-        self.known_modules
-            .iter()
-            .find(|m| m.name == module_name)
-            .and_then(|m| m.root_path.clone())
-    }
-
-    /// Find module info by name.
-    pub fn find_module_info(&self, module_name: &str) -> Option<&ModuleInfo> {
-        self.known_modules.iter().find(|m| m.name == module_name)
-    }
-
-    /// Get known modules for external use (e.g., rescan trigger check).
-    pub fn known_modules(&self) -> &[ModuleInfo] {
-        &self.known_modules
-    }
-}
-
-impl Default for CompletionProvider {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -426,137 +250,144 @@ fn utf16_offset_to_byte_offset(s: &str, utf16_offset: usize) -> usize {
     s.len()
 }
 
-/// The `cmod.lock` that holds the dependencies of the package in `root`:
-/// for a workspace member, the workspace's, found as every `cmod` command
-/// finds it; else its own.
-fn lockfile_of(root: &std::path::Path) -> std::path::PathBuf {
-    cmod_core::config::Config::load_package(root)
-        .ok()
-        .and_then(|config| cmod_workspace::workspace::enclosing_workspace(&config))
-        .map(|ws| ws.lockfile_path)
-        .unwrap_or_else(|| root.join("cmod.lock"))
+/// The length of `s` in UTF-16 code units, which LSP positions count.
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// Where the imported name starts in `prefix`, a line up to the cursor,
+/// when it is an `import` or `export import` with a space after it.
+fn import_name_start(prefix: &str) -> Option<usize> {
+    let line = prefix.trim_start();
+    let line = match line.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => line,
+    };
+    let rest = line.strip_prefix("import")?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| prefix.len() - rest.trim_start().len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Opened in a workspace member, completions give a dependency the
-    /// version and repository the workspace's `cmod.lock` has, not those of
-    /// a lockfile left in the member by an earlier cmod (#275).
-    #[test]
-    fn test_member_dependencies_come_from_the_workspace_lock() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::write(
-            root.join("cmod.toml"),
-            "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"app\"]\n",
-        )
-        .unwrap();
-        let lock = |version: &str| {
-            format!(
-                "version = 1\n\n[[package]]\nname = \"fmt\"\nversion = \"{version}\"\n\
-                 source = \"git\"\nrepo = \"https://github.com/fmtlib/fmt\"\n\
-                 commit = \"0123456789abcdef0123456789abcdef01234567\"\n"
-            )
-        };
-        std::fs::write(root.join("cmod.lock"), lock("11.0.2")).unwrap();
-        let app = root.join("app");
-        std::fs::create_dir_all(app.join("src")).unwrap();
-        std::fs::write(
-            app.join("cmod.toml"),
+    /// A project in `dir` whose files are `files`.
+    fn project(dir: &std::path::Path, files: &[(&str, &str)]) -> CompletionProvider {
+        for (path, content) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let modules = Arc::new(ModuleIndex::new());
+        modules.set_root(dir.to_path_buf());
+        CompletionProvider::new(modules)
+    }
+
+    const FILES: &[(&str, &str)] = &[
+        (
+            "cmod.toml",
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
-             [dependencies]\nfmt = { git = \"https://github.com/fmtlib/fmt\", version = \"^11\" }\n",
-        )
-        .unwrap();
-        std::fs::write(app.join("cmod.lock"), lock("9.1.0")).unwrap();
+             [module]\nname = \"local.app\"\nroot = \"src/lib.cppm\"\n\n\
+             [dependencies]\n\"github.com/acme/maths\" = \"^1\"\n",
+        ),
+        ("src/lib.cppm", "export module local.app;\n"),
+        ("src/part.cppm", "export module local.app:part;\n"),
+        (
+            "build/deps/github.com_acme_maths/cmod.toml",
+            "[package]\nname = \"maths\"\nversion = \"1.0.0\"\n",
+        ),
+        (
+            "build/deps/github.com_acme_maths/src/vec.cppm",
+            "export module sm.vec;\n",
+        ),
+        (
+            "build/deps/github.com_acme_maths/src/vec_impl.cppm",
+            "export module sm.vec:impl;\n",
+        ),
+    ];
 
-        let mut provider = CompletionProvider::new();
-        provider.scan_modules(&app);
-        let fmt = provider
-            .known_modules
-            .iter()
-            .find(|m| m.name == "fmt")
-            .expect("fmt is known");
-        assert_eq!(fmt.version.as_deref(), Some("11.0.2"));
-
-        // A package outside a workspace keeps its own
-        let mut provider = CompletionProvider::new();
-        std::fs::remove_file(root.join("cmod.toml")).unwrap();
-        provider.scan_modules(&app);
-        let fmt = provider
-            .known_modules
-            .iter()
-            .find(|m| m.name == "fmt")
-            .unwrap();
-        assert_eq!(fmt.version.as_deref(), Some("9.1.0"));
+    /// What each item of a completion at the end of `content` makes of its
+    /// last line.
+    fn completed(provider: &CompletionProvider, content: &str) -> Vec<String> {
+        completed_at(provider, content, content.lines().last().unwrap().len())
     }
 
-    #[test]
-    fn test_completion_provider_new() {
-        let provider = CompletionProvider::new();
-        assert!(provider.known_modules.is_empty());
+    fn completed_at(provider: &CompletionProvider, content: &str, character: usize) -> Vec<String> {
+        let line = content.lines().count() - 1;
+        let text = content.lines().last().unwrap();
+        let items = provider.complete(content, line, character);
+        items
+            .iter()
+            .map(|item| {
+                let edit = &item["textEdit"];
+                let at = |end: &str| edit["range"][end]["character"].as_u64().unwrap() as usize;
+                assert_eq!(edit["range"]["start"]["line"], line);
+                format!(
+                    "{}{}{}",
+                    &text[..at("start")],
+                    edit["newText"].as_str().unwrap(),
+                    &text[at("end")..]
+                )
+            })
+            .collect()
     }
 
+    /// A dependency's modules are offered by the names its sources declare,
+    /// never its `cmod.toml` key, which no import can name.
     #[test]
-    fn test_complete_import() {
-        let mut provider = CompletionProvider::new();
-        provider.known_modules.push(ModuleInfo {
-            name: "github.fmtlib.fmt".into(),
-            description: Some("Format library".into()),
-            is_local: false,
-            partitions: vec!["core".into()],
-            root_path: None,
-            version: None,
-            repository: None,
-        });
-
-        let items = provider.complete("import ", 0, 7);
-        assert!(!items.is_empty());
-
-        // Should include fmt module and its partition
-        let labels: Vec<&str> = items
-            .iter()
-            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
-            .collect();
-        assert!(labels.contains(&"github.fmtlib.fmt"));
-        assert!(labels.contains(&"github.fmtlib.fmt:core"));
+    fn test_complete_import_offers_what_can_be_imported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = project(tmp.path(), FILES);
+        assert_eq!(
+            completed(&provider, "int x;\nimport "),
+            [
+                "import local.app;",
+                "import sm.vec;",
+                "import std;",
+                "import std.compat;"
+            ]
+        );
+        assert_eq!(
+            completed(&provider, "export import sm"),
+            ["export import sm.vec;"]
+        );
+        assert!(completed(&provider, "import zlib").is_empty());
     }
 
+    /// The edit replaces the whole name, across the dots an editor splits
+    /// words at, and adds no second semicolon.
     #[test]
-    fn test_complete_import_with_prefix() {
-        let mut provider = CompletionProvider::new();
-        provider.known_modules.push(ModuleInfo {
-            name: "github.fmtlib.fmt".into(),
-            description: None,
-            is_local: false,
-            partitions: vec![],
-            root_path: None,
-            version: None,
-            repository: None,
-        });
-        provider.known_modules.push(ModuleInfo {
-            name: "github.gabime.spdlog".into(),
-            description: None,
-            is_local: false,
-            partitions: vec![],
-            root_path: None,
-            version: None,
-            repository: None,
-        });
+    fn test_complete_import_replaces_the_whole_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = project(tmp.path(), FILES);
+        assert_eq!(completed(&provider, "import sm."), ["import sm.vec;"]);
+        assert_eq!(
+            completed_at(&provider, "import sm.ma; // maths", 10),
+            ["import sm.vec; // maths"]
+        );
+    }
 
-        let items = provider.complete("import github.fmt", 0, 17);
-        let labels: Vec<&str> = items
-            .iter()
-            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
-            .collect();
-        assert!(labels.contains(&"github.fmtlib.fmt"));
-        assert!(!labels.contains(&"github.gabime.spdlog"));
+    /// A partition can only be imported as `:part`, within its module.
+    #[test]
+    fn test_complete_partitions_within_their_module() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = project(tmp.path(), FILES);
+        assert_eq!(
+            completed(&provider, "export module local.app;\nimport :"),
+            ["import :part;"]
+        );
+        // Neither its own partition nor its own module
+        assert_eq!(
+            completed(&provider, "export module local.app:part;\nimport "),
+            ["import sm.vec;", "import std;", "import std.compat;"]
+        );
+        assert!(completed(&provider, "export module other;\nimport :").is_empty());
     }
 
     #[test]
     fn test_complete_std_modules() {
-        let provider = CompletionProvider::new();
+        let provider = CompletionProvider::default();
         let items = provider.complete("import ", 0, 7);
         let labels: Vec<&str> = items
             .iter()
@@ -568,7 +399,7 @@ mod tests {
 
     #[test]
     fn test_complete_module_keywords() {
-        let provider = CompletionProvider::new();
+        let provider = CompletionProvider::default();
         let content = "export module test;\nimport std;\n\n";
         let items = provider.complete(content, 2, 0);
         assert!(!items.is_empty());

@@ -21,6 +21,7 @@ use cmod_core::error::CmodError;
 
 use crate::completion::CompletionProvider;
 use crate::diagnostics::DiagnosticsEngine;
+use crate::modules::ModuleIndex;
 
 /// LSP server state.
 pub struct LspServer {
@@ -28,6 +29,9 @@ pub struct LspServer {
     root: Option<PathBuf>,
     /// Open documents (URI → content).
     documents: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The modules the project can import, which the completion provider
+    /// and the diagnostics engine share.
+    modules: Arc<ModuleIndex>,
     /// Completion provider.
     completion: CompletionProvider,
     /// Diagnostics engine.
@@ -125,11 +129,13 @@ pub struct JsonRpcError {
 impl LspServer {
     /// Create a new LSP server.
     pub fn new() -> Self {
+        let modules = Arc::new(ModuleIndex::new());
         LspServer {
             root: None,
             documents: Arc::new(Mutex::new(BTreeMap::new())),
-            completion: CompletionProvider::new(),
-            diagnostics: DiagnosticsEngine::new(),
+            completion: CompletionProvider::new(modules.clone()),
+            diagnostics: DiagnosticsEngine::new(modules.clone()),
+            modules,
             capabilities: ServerCapabilities {
                 text_document_sync: 1, // Full sync
                 completion_provider: Some(CompletionOptions {
@@ -285,8 +291,7 @@ impl LspServer {
                 // Convert file:// URI to path
                 let path = uri_to_path(root_uri);
                 self.root = Some(path.clone());
-                self.completion.set_project_root(path.clone());
-                self.diagnostics.set_project_root(path);
+                self.modules.set_root(path);
             }
         }
     }
@@ -351,15 +356,16 @@ impl LspServer {
 
         let path = uri_to_path(uri);
 
-        // If cmod.toml was saved, refresh completion provider and invalidate graph cache
+        // A saved file may declare another module, a saved cmod.toml name
+        // another dependency
+        self.modules.invalidate();
+
+        // If cmod.toml was saved, invalidate graph cache
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         if file_name == "cmod.toml" {
-            if let Some(ref root) = self.root {
-                self.completion.set_project_root(root.clone());
-            }
             self.module_graph = None;
             self.graph_timestamp = None;
         }
@@ -484,7 +490,7 @@ impl LspServer {
                 let module_name = word.trim_end_matches(';');
 
                 // Try to find rich metadata from known modules
-                if let Some(info) = self.completion.find_module_info(module_name) {
+                if let Some(info) = self.modules.find(module_name) {
                     let mut hover_parts = vec![format!("**Module:** `{}`", info.name)];
 
                     if let Some(ref ver) = info.version {
@@ -552,7 +558,8 @@ impl LspServer {
 
         // Look up module in known modules
         let module_name = word.trim_end_matches(';');
-        if let Some(root_path) = self.completion.find_module_root(module_name) {
+        let module = self.modules.find(module_name);
+        if let Some(root_path) = module.and_then(|m| m.root_path) {
             let target_uri = format!("file://{}", root_path.display());
             return Some(serde_json::json!({
                 "uri": target_uri,
@@ -1668,7 +1675,7 @@ mod tests {
         .unwrap();
 
         server.root = Some(tmp.path().to_path_buf());
-        server.completion.set_project_root(tmp.path().to_path_buf());
+        server.modules.set_root(tmp.path().to_path_buf());
 
         // Set a cached graph
         server.module_graph = Some(ModuleGraph::new());

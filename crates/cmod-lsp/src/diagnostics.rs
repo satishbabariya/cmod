@@ -7,14 +7,18 @@
 //! - Dependency issues
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::modules::{module_name, Lookup, ModuleIndex};
+
 /// Diagnostics engine for cmod LSP.
+#[derive(Default)]
 pub struct DiagnosticsEngine {
-    /// Project root directory.
-    project_root: Option<PathBuf>,
+    /// The modules the project can import.
+    modules: Arc<ModuleIndex>,
 }
 
 /// LSP diagnostic severity.
@@ -57,13 +61,8 @@ pub struct Position {
 }
 
 impl DiagnosticsEngine {
-    pub fn new() -> Self {
-        DiagnosticsEngine { project_root: None }
-    }
-
-    /// Set the project root.
-    pub fn set_project_root(&mut self, root: PathBuf) {
-        self.project_root = Some(root);
+    pub fn new(modules: Arc<ModuleIndex>) -> Self {
+        DiagnosticsEngine { modules }
     }
 
     /// Generate diagnostics for a file.
@@ -96,10 +95,23 @@ impl DiagnosticsEngine {
         // Try to parse the manifest
         match cmod_core::manifest::Manifest::from_str(&content) {
             Ok(manifest) => {
+                // Keys that still work but should change or go
+                let mut warnings = manifest.cfg_warnings();
+                warnings.extend(manifest.deprecation_warnings());
+                for warning in warnings {
+                    diagnostics.push(make_diagnostic(
+                        find_error_line(&warning, &content).unwrap_or(0),
+                        0,
+                        DiagnosticSeverity::Warning,
+                        &warning,
+                        "cmod-deprecated",
+                    ));
+                }
+
                 // Validate the manifest
                 if let Err(e) = manifest.validate() {
                     diagnostics.push(make_diagnostic(
-                        0,
+                        find_error_line(&e.to_string(), &content).unwrap_or(0),
                         0,
                         DiagnosticSeverity::Error,
                         &format!("{}", e),
@@ -164,42 +176,27 @@ impl DiagnosticsEngine {
     fn diagnose_source_content(&self, content: &str) -> Vec<Value> {
         let mut diagnostics = Vec::new();
 
+        // Header units (`import <vector>;`) are not modules
+        let imports = cmod_build::runner::extract_import_lines(content)
+            .into_iter()
+            .filter(|(_, name)| !name.starts_with(['<', '"']));
+        for (line, name) in imports {
+            let (severity, message, code) = if name.is_empty() {
+                let message = "empty module name in import statement".to_string();
+                (DiagnosticSeverity::Error, message, "cmod-import")
+            } else if let Some((message, code)) = self.unknown_import(content, &name) {
+                (DiagnosticSeverity::Warning, message, code)
+            } else {
+                continue;
+            };
+            diagnostics.push(make_diagnostic(line as u32, 0, severity, &message, code));
+        }
+
         let lines: Vec<&str> = content.lines().collect();
         let mut module_decls: Vec<(u32, String)> = Vec::new();
 
         for (line_num, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
-
-            // Check import statements
-            if let Some(import_name) = extract_import_name(trimmed) {
-                // Validate module name format
-                if import_name.is_empty() {
-                    diagnostics.push(make_diagnostic(
-                        line_num as u32,
-                        0,
-                        DiagnosticSeverity::Error,
-                        "empty module name in import statement",
-                        "cmod-import",
-                    ));
-                }
-
-                // Check for known module existence (if project root set)
-                if let Some(ref root) = self.project_root {
-                    if !import_name.starts_with("std") && !self.is_known_module(&import_name, root)
-                    {
-                        diagnostics.push(make_diagnostic(
-                            line_num as u32,
-                            0,
-                            DiagnosticSeverity::Warning,
-                            &format!(
-                                "module '{}' not found in dependencies; add with `cmod add`",
-                                import_name
-                            ),
-                            "cmod-unknown-import",
-                        ));
-                    }
-                }
-            }
 
             // Check for common module declaration issues
             if trimmed.starts_with("export module") && !trimmed.ends_with(';') {
@@ -243,29 +240,29 @@ impl DiagnosticsEngine {
         diagnostics
     }
 
-    fn is_known_module(&self, name: &str, root: &Path) -> bool {
-        let manifest_path = root.join("cmod.toml");
-        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-            if let Ok(manifest) = cmod_core::manifest::Manifest::from_str(&content) {
-                // Check dependencies
-                if manifest.dependencies.contains_key(name) {
-                    return true;
-                }
-                // Check local module
-                if let Some(ref module) = manifest.module {
-                    if module.name == name {
-                        return true;
-                    }
-                }
-            }
+    /// The warning for an import of `name` in `content` that no package the
+    /// project uses declares; `None` when one does, or might: a dependency
+    /// that is not fetched yet is not read.
+    fn unknown_import(&self, content: &str, name: &str) -> Option<(String, &'static str)> {
+        if name == "std" || name.starts_with("std.") {
+            return None;
         }
-        false
-    }
-}
-
-impl Default for DiagnosticsEngine {
-    fn default() -> Self {
-        Self::new()
+        if name.starts_with(':') {
+            // A partition of the module this file is part of
+            let declared = module_name(content)?;
+            let module = declared.split(':').next().unwrap_or_default();
+            // Its interface may not be saved yet
+            self.modules.find(module)?;
+            let missing = self.modules.lookup(&format!("{module}{name}")) == Lookup::Missing;
+            return missing.then(|| {
+                let message = format!("module '{module}' has no partition '{name}'");
+                (message, "cmod-unknown-partition")
+            });
+        }
+        (self.modules.lookup(name) == Lookup::Missing).then(|| {
+            let message = format!("module '{name}' not found in dependencies; add with `cmod add`");
+            (message, "cmod-unknown-import")
+        })
     }
 }
 
@@ -376,22 +373,6 @@ fn is_cpp_source(filename: &str) -> bool {
     extensions.iter().any(|ext| filename.ends_with(ext))
 }
 
-fn extract_import_name(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with("import") {
-        return None;
-    }
-
-    let rest = trimmed.strip_prefix("import")?.trim();
-    let name = rest.trim_end_matches(';').trim();
-
-    if name.starts_with('<') || name.starts_with('"') {
-        return None; // Header import, not module import
-    }
-
-    Some(name.to_string())
-}
-
 fn make_diagnostic(
     line: u32,
     character: u32,
@@ -499,12 +480,49 @@ pub fn propagate_diagnostics(
     result
 }
 
-fn find_error_line(error_msg: &str, _content: &str) -> Option<u32> {
-    // Try to extract line number from error message
-    for part in error_msg.split_whitespace() {
-        if let Some(line_str) = part.strip_prefix("line") {
-            if let Ok(line) = line_str.trim_matches(':').parse::<u32>() {
-                return Some(line.saturating_sub(1)); // Convert to 0-based
+/// The line (from 0) of `content`, a `cmod.toml`, that `message` is about:
+/// the one it numbers ("TOML parse error at line 5, column 1"), or the one
+/// that sets the key or opens the table it starts by naming (`` `bulid` ``,
+/// `` `[compat] llvm` ``, `[target.'cfg(...)']`).
+fn find_error_line(message: &str, content: &str) -> Option<u32> {
+    let mut words = message.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "line" {
+            let number = words.next()?.trim_end_matches([',', ':']);
+            return number.parse::<u32>().ok().map(|n| n.saturating_sub(1));
+        }
+    }
+
+    let named = match message.split('`').nth(1) {
+        _ if message.starts_with("[target.") => &message[..message.find("]:")? + 1],
+        Some(named) => named,
+        None => return None,
+    };
+    // A key in a table, a table, or a name that may be either
+    let (table, key) = match named.split_once("] ") {
+        Some((table, key)) => (&table[1..], Some(key)),
+        None if named.starts_with('[') => (named.trim_matches(['[', ']']), None),
+        None => ("", Some(named)),
+    };
+    let mut current = "";
+    for (number, line) in content.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            let header = line.split(']').next().unwrap_or_default();
+            current = header.trim_start_matches('[').trim();
+            // `[target.'cfg(...)']` may only be written as its
+            // `[target.'cfg(...)'.build]`
+            let opens = key.unwrap_or(table);
+            let inside = current.strip_prefix(opens);
+            let names_table = key.is_none() || table.is_empty();
+            if names_table && inside.is_some_and(|rest| rest.is_empty() || rest.starts_with('.')) {
+                return Some(number as u32);
+            }
+        } else if current == table {
+            if let Some((name, _)) = line.split_once('=') {
+                if Some(name.trim()) == key {
+                    return Some(number as u32);
+                }
             }
         }
     }
@@ -515,26 +533,112 @@ fn find_error_line(error_msg: &str, _content: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_diagnostics_engine_new() {
-        let engine = DiagnosticsEngine::new();
-        assert!(engine.project_root.is_none());
+    /// The line, code and message of each diagnostic.
+    fn summary(diagnostics: &[Value]) -> Vec<(u64, &str, &str)> {
+        diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    d["range"]["start"]["line"].as_u64().unwrap(),
+                    d["code"].as_str().unwrap(),
+                    d["message"].as_str().unwrap(),
+                )
+            })
+            .collect()
     }
 
+    /// Only an import no package declares is reported: not a dependency's
+    /// module, another module of the package, a partition of the file's own
+    /// module, a standard module or a header unit, whatever comment follows.
     #[test]
-    fn test_extract_import_name() {
-        assert_eq!(extract_import_name("import std;"), Some("std".to_string()));
-        assert_eq!(
-            extract_import_name("import github.fmtlib.fmt;"),
-            Some("github.fmtlib.fmt".to_string())
+    fn test_diagnose_unknown_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |path: &str, content: &str| {
+            let path = tmp.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "cmod.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\n\"github.com/acme/maths\" = \"^1\"\n",
         );
-        assert_eq!(
-            extract_import_name("import my.module:partition;"),
-            Some("my.module:partition".to_string())
+        write("src/app.cppm", "export module app;\n");
+        write("src/part.cppm", "export module app:part;\n");
+        write("src/other.cppm", "export module app.other;\n");
+        let modules = Arc::new(ModuleIndex::new());
+        modules.set_root(tmp.path().to_path_buf());
+        let engine = DiagnosticsEngine::new(modules.clone());
+        let content = "export module app;\n\
+                       import sm.vec;\n\
+                       export import app.other; // comment\n\
+                       import :part;\n\
+                       import std;\n\
+                       import <vector>;\n\
+                       // import commented.out;\n\
+                       import :nope;\n\
+                       import stdexec;\n";
+        let partition = (
+            7,
+            "cmod-unknown-partition",
+            "module 'app' has no partition ':nope'",
         );
-        assert_eq!(extract_import_name("import <iostream>;"), None);
-        assert_eq!(extract_import_name("import \"header.h\";"), None);
-        assert_eq!(extract_import_name("int x = 0;"), None);
+
+        // The dependency is not fetched: any module may be its
+        let not_fetched = engine.diagnose_source_content(content);
+        assert_eq!(summary(&not_fetched), []);
+
+        write(
+            "build/deps/github.com_acme_maths/cmod.toml",
+            "[package]\nname = \"maths\"\nversion = \"1.0.0\"\n",
+        );
+        write(
+            "build/deps/github.com_acme_maths/src/vec.cppm",
+            "export module sm.vec;\n",
+        );
+        modules.invalidate();
+        let fetched = engine.diagnose_source_content(content);
+        let unknown = "module 'stdexec' not found in dependencies; add with `cmod add`";
+        assert_eq!(
+            summary(&fetched),
+            [partition, (8, "cmod-unknown-import", unknown)]
+        );
+    }
+
+    /// Each problem in a `cmod.toml` is on the line it is about.
+    #[test]
+    fn test_manifest_diagnostics_are_on_their_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cmod.toml");
+        let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n";
+        let cases = [
+            ("[build]\ntyp = \"binary\"\n", "cmod-parse", 5),
+            ("[features]\n\n[bulid]\nlto = true\n", "cmod-parse", 6),
+            (
+                "[compat]\ncpp = \">=20\"\nllvm = \">=18\"\n",
+                "cmod-deprecated",
+                6,
+            ),
+            (
+                "[workspace]\nmembers = []\nresolver = \"2\"\n",
+                "cmod-deprecated",
+                6,
+            ),
+            (
+                "[build]\n\n[target.'cfg(target_os = \"darwin\")'.build]\nsources = []\n",
+                "cmod-deprecated",
+                6,
+            ),
+        ];
+        for (rest, code, line) in cases {
+            std::fs::write(&path, format!("{package}{rest}")).unwrap();
+            let diagnostics = DiagnosticsEngine::default().diagnose_file(&path);
+            let found: Vec<_> = summary(&diagnostics)
+                .into_iter()
+                .map(|(line, code, _)| (code, line))
+                .collect();
+            assert_eq!(found, [(code, line)], "{rest}");
+        }
     }
 
     #[test]
@@ -548,7 +652,7 @@ mod tests {
 
     #[test]
     fn test_diagnose_source_empty_import() {
-        let engine = DiagnosticsEngine::new();
+        let engine = DiagnosticsEngine::default();
         let diagnostics = engine.diagnose_source_content("import ;\n");
         assert!(diagnostics.iter().any(|d| {
             d.get("message")
@@ -605,7 +709,7 @@ mod tests {
 
     #[test]
     fn test_diagnose_duplicate_module_declaration() {
-        let engine = DiagnosticsEngine::new();
+        let engine = DiagnosticsEngine::default();
         let diagnostics =
             engine.diagnose_source_content("export module mymod;\nexport module other;\n");
         assert!(diagnostics.iter().any(|d| {
@@ -615,7 +719,7 @@ mod tests {
 
     #[test]
     fn test_diagnose_no_duplicate_single_declaration() {
-        let engine = DiagnosticsEngine::new();
+        let engine = DiagnosticsEngine::default();
         let diagnostics = engine.diagnose_source_content("export module mymod;\nimport std;\n");
         assert!(!diagnostics.iter().any(|d| {
             d.get("code").and_then(|c| c.as_str()).unwrap_or("") == "cmod-duplicate-module"

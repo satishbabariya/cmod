@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cmod lsp` knows the modules a dependency provides.** It compared an import with the keys of `[dependencies]`, so `import sm.vec;` from `github.com/cmod-ecosystem/maths` was reported as "not found in dependencies" in a project that builds, and completion offered `github.com/cmod-ecosystem/maths;`, which is not C++. The package's own other modules, its partitions (`import :part;`) and any import followed by a comment were reported too. The server now reads the modules from the sources of the package, or of every workspace member, and of the packages they use, where a build finds them. An import is reported only when all of them could be read: while a dependency is not fetched yet, nothing is. `export import` is checked and completed like `import`.
+- **`cmod lsp` completes an import as a whole.** Partitions are offered as `:part`, in files of their own module, the only place C++ accepts them. The completion replaces the whole dotted name (`import sm.` became `import sm.sm.vec;` in editors that end a word at a dot) and adds no second semicolon.
+- **`cmod lsp` shows a problem in `cmod.toml` on its line**, not on the first, and warns about the deprecated keys `cmod build` warns about.
+
 ## [0.1.0-beta.2] - 2026-12-16
 
 The second beta fixes `cmod test`, one of the promised commands. Runners take arguments. A timeout ends the whole test. A test that prints a lot, or leaves a process running, no longer looks timed out or hangs. `--coverage` writes a profile per test and reports on every test. Tests whose names differ only by extension get their own binaries, and `framework = "gtest"` links with the googletest port. `cmod build` and `cmod verify` warn about a vendored copy they cannot check. The schema reference's example is now a manifest cmod loads.

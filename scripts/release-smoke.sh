@@ -247,6 +247,43 @@ if grep -q 'cmod-ecosystem/json' cmod.toml; then fail "cmod remove left the depe
 echo "ok: every promised command ran"
 cd "$WORK"
 
+step "the editor server: a dependency's modules, and a misspelt key"
+mkdir editor && cd editor
+"$CMOD" init
+"$CMOD" add github.com/cmod-ecosystem/maths --branch cmod-support
+cat > src/main.cpp <<'CPP'
+import sm.vec;
+import local.editor;
+int main() { return 0; }
+CPP
+"$CMOD" build
+# lsp <file> <text>: open <file> in the editor as <text>, save it, and
+# complete at the end of <text>'s first line.
+lsp() {
+  local uri="file://$PWD/$1" text=$2 msg
+  for msg in \
+    '"id":1,"method":"initialize","params":{"rootUri":"file://'"$PWD"'"}' \
+    '"method":"textDocument/didOpen","params":{"textDocument":{"uri":"'"$uri"'","text":"'"$text"'"}}' \
+    '"method":"textDocument/didSave","params":{"textDocument":{"uri":"'"$uri"'"}}' \
+    '"id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"'"$uri"'"},"position":{"line":0,"character":'"${#text}"'}}' \
+    '"id":3,"method":"shutdown"'; do
+    msg="{\"jsonrpc\":\"2.0\",$msg}"
+    printf 'Content-Length: %d\r\n\r\n%s' "${#msg}" "$msg"
+  done | "$CMOD" lsp
+}
+lsp src/main.cpp "import sm." > lsp.log
+if grep -q 'cmod-unknown-import' lsp.log; then cat lsp.log; fail "cmod lsp reports an import that builds"; fi
+grep -q '"newText":"sm.vec;"' lsp.log || { cat lsp.log; fail "cmod lsp does not complete sm.vec"; }
+echo 'import sm.nothing;' >> src/main.cpp
+lsp src/main.cpp "import github" > lsp.log
+grep -q "module 'sm.nothing' not found" lsp.log || { cat lsp.log; fail "cmod lsp accepts an unknown import"; }
+if grep -q '"newText":"github' lsp.log; then cat lsp.log; fail "cmod lsp completes an import with a dependency's key"; fi
+printf '\n[bulid]\nlto = true\n' >> cmod.toml
+lsp cmod.toml "" > lsp.log
+grep -q 'did you mean `build`' lsp.log || { cat lsp.log; fail "cmod lsp does not report [bulid]"; }
+echo "ok: cmod lsp checks and completes imports, and checks cmod.toml"
+cd "$WORK"
+
 step "a code generator (ADR 0006): local tool"
 cp -R "$FIXTURES/mkinc" "$FIXTURES/calc" .
 (cd calc && "$CMOD" build)
