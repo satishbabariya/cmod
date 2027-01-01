@@ -1565,6 +1565,33 @@ fn test_unknown_cfg_key_fails_to_load() {
     assert!(stderr.contains("did you mean `target_os`"), "{}", stderr);
 }
 
+/// A path dependency that lives in `vendor/` is not a vendored copy: it has
+/// no checksums, and `cmod verify` accepts it.
+#[test]
+fn test_verify_accepts_a_path_dependency_in_vendor() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    run_cmod(root, &["init", "--name", "app", "--vcs", "none"]);
+    fs::create_dir_all(root.join("vendor/lib/src")).unwrap();
+    fs::write(
+        root.join("vendor/lib/cmod.toml"),
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let mut manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    manifest.push_str("\n[dependencies.lib]\npath = \"vendor/lib\"\n");
+    fs::write(root.join("cmod.toml"), manifest).unwrap();
+    for args in [&["resolve"], &["verify"]] {
+        let output = run_cmod(root, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains(".cmod-checksum.json"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// ADR 0011, C4: a setting that only warned in the betas stops every
 /// command, naming the file and what to write instead, in a package and in
 /// a member of the workspace that has it.

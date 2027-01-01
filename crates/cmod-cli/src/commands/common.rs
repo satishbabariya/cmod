@@ -1031,16 +1031,26 @@ fn short_commit(commit: &str) -> &str {
     &commit[..8.min(commit.len())]
 }
 
+/// The commit a vendored copy of `pkg` must be. `None` for a path
+/// dependency: its lock entry says `commit = "local"`, and `cmod vendor`
+/// never copies it.
+fn vendored_commit(pkg: &LockedPackage) -> Option<&str> {
+    let is_path = pkg.source.as_deref() == Some("path")
+        || pkg.repo.as_deref().is_some_and(|r| r.starts_with("path:"));
+    pkg.commit.as_deref().filter(|_| !is_path)
+}
+
 /// Check that the vendored copy of `pkg` in `dir` is its locked commit: the
 /// commit [`VENDOR_CHECKSUM_FILE`] records, with every file it lists
 /// unchanged, or for a vendored git checkout (as older `cmod vendor` left
 /// them) its HEAD, with every tracked file unchanged. A copy with neither,
 /// which `cmod vendor` never makes, cannot be checked and is an error
-/// (#264; ADR 0011, C4). A package with no locked commit is taken as it is.
+/// (#264; ADR 0011, C4). A package with no locked commit is taken as it is,
+/// and so is a path dependency, which may well be in `vendor/` itself.
 pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<(), CmodError> {
     verify_vendored_commit(pkg, dir)?;
     let is_checkout = dir.join(".git").exists() && !dir.join(VENDOR_CHECKSUM_FILE).exists();
-    if pkg.commit.is_none() || !is_checkout {
+    if vendored_commit(pkg).is_none() || !is_checkout {
         return Ok(());
     }
     let reason = match modified_tracked_files(dir) {
@@ -1063,7 +1073,7 @@ pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<(), CmodError>
 /// files changed: only its HEAD is compared. For a directory that may be a
 /// checkout in `build/deps/`, which a build checks in its own way.
 pub fn verify_vendored_commit(pkg: &LockedPackage, dir: &Path) -> Result<(), CmodError> {
-    let Some(expected) = pkg.commit.as_deref() else {
+    let Some(expected) = vendored_commit(pkg) else {
         return Ok(());
     };
     let stale = |actual: &str| {
@@ -1155,7 +1165,8 @@ pub fn modified_tracked_files(dir: &Path) -> Result<Vec<String>, CmodError> {
     Ok(statuses
         .iter()
         .filter(|entry| entry.status() != git2::Status::CURRENT)
-        .filter_map(|entry| entry.path().map(String::from))
+        // Not `path()`, which has no answer for a name that is not UTF-8
+        .map(|entry| String::from_utf8_lossy(entry.path_bytes()).into_owned())
         .collect())
 }
 
@@ -2443,6 +2454,23 @@ mod tests {
             "{}",
             err
         );
+    }
+
+    /// A path dependency kept in `vendor/` is the user's own directory, not
+    /// a copy `cmod vendor` made: it is taken as it is.
+    #[test]
+    fn verify_vendored_accepts_a_path_dependency_in_vendor() {
+        let tmp = TempDir::new().unwrap();
+        let mut pkg = git_package("local");
+        pkg.source = Some("path".to_string());
+        pkg.repo = Some("path:vendor/dep".to_string());
+        let dir = vendored(tmp.path(), COMMIT);
+        std::fs::remove_file(dir.join(VENDOR_CHECKSUM_FILE)).unwrap();
+        verify_vendored(&pkg, &dir).unwrap();
+
+        let (dir, _) = checkout(&tmp.path().join("git"));
+        std::fs::write(dir.join("cmod.toml"), "[package]\nname = \"mine\"\n").unwrap();
+        verify_vendored(&pkg, &dir).unwrap();
     }
 
     /// A vendored copy with neither the checksum file nor `.git` cannot be
