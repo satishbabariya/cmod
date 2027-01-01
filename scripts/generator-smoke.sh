@@ -11,7 +11,7 @@
 # Usage: scripts/generator-smoke.sh <path-to-cmod> <clang|gcc|msvc>
 set -euo pipefail
 
-CMOD=$1
+CMOD=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 COMPILER=$2
 FIXTURE=$(cd "$(dirname "$0")/../crates/cmod-cli/tests/fixtures/generators" && pwd)
 
