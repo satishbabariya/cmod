@@ -1,8 +1,10 @@
-minimumReleaseAgeExclude:
-  - glob@14.0.8
-# Build-time tools only (satori, linkinator); these lift their transitive
-# dependencies to the releases that fix the advisories npm reports.
+# Build-time tools only (astro's svgo, satori, linkinator); these lift their
+# transitive dependencies to the releases that fix the advisories npm reports.
+# css-select is here because svgo's own range stops at a version that needs the
+# affected css-what and domutils.
 overrides:
+  css-select: ^7.0.0
+  css-what: ^8.1.0
   fflate: ^0.7.5
-  glob: ^14.0.8
+  glob: ^15.0.14
   minimatch: ^11.0.10
