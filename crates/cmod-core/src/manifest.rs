@@ -2590,6 +2590,13 @@ impl Manifest {
         })
     }
 
+    /// [`Manifest::save_dependencies`] for `[dev-dependencies]`.
+    pub fn save_dev_dependencies(&self, path: &Path) -> Result<(), CmodError> {
+        edit_toml_file(path, |doc| {
+            sync_dependency_table(doc, &["dev-dependencies"], &self.dev_dependencies)
+        })
+    }
+
     /// Find the manifest file by searching upward from the given directory.
     pub fn find(start_dir: &Path) -> Option<PathBuf> {
         let mut dir = start_dir.to_path_buf();
