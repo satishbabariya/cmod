@@ -127,8 +127,8 @@ Releases follow a branch + changelog pattern (maintainers only):
      [cmod-ecosystem](https://github.com/cmod-ecosystem) port added to a new
      project, with a program that must print what `ecosystem/*/expected.txt`
      says (see `ecosystem/README.md`). Run the `Ecosystem` workflow on the
-     release branch too: it runs the same check on Linux, macOS and Windows
-     (MSVC), with cmod built from the branch.
+     release branch too: it runs the same check on Linux (x86-64 and
+     arm64), macOS and Windows (MSVC), with cmod built from the branch.
    - `scripts/import-std-smoke.sh target/release/cmod clang` (ADR 0009): a
      library module and programs that import `std`, built once and linked.
      On Linux it needs Clang 18 or later with libc++ (Ubuntu:

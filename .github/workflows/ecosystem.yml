@@ -55,6 +55,11 @@ jobs:
             os: ubuntu-24.04
             compiler: gcc
             skip: maths
+          # ADR 0011, C3. The release binary for this platform is
+          # cross-compiled, so a run with `cmod_version` is the only one of
+          # it before a user's.
+          - name: Linux arm64, Clang 18
+            os: ubuntu-24.04-arm
           - name: macOS arm64, LLVM Clang
             os: macos-latest
           - name: Windows x86-64, MSVC
