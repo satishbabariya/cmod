@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-beta.3] - 2027-01-01
+
+The third beta adds `cmod add --dev` and `cmod remove --dev`, and fixes more of `cmod test`: `--coverage` counts the package's own code, and tests are built with the package's `stdlib` and `sysroot`. `cmod lsp` knows the modules a dependency provides, so it no longer reports valid imports. Linux arm64 is a supported platform, checked before each release. The next release, 0.1.0-rc.1, turns deprecation warnings into errors (ADR 0011).
+
 ### Added
 
 - **Linux arm64 is a supported platform** (ADR 0011, #311). The release binary for `aarch64-unknown-linux-gnu` was published but never run by a release check. The Ecosystem workflow now has a Linux arm64 leg with Clang 18, which builds and runs a program against every cmod-ecosystem port, with cmod built from the branch before a release and with the published binary after it.
