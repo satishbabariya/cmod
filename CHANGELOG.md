@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Linux arm64 is a supported platform** (ADR 0011, #311). The release binary for `aarch64-unknown-linux-gnu` was published but never run by a release check. The Ecosystem workflow now has a Linux arm64 leg with Clang 18, which builds and runs a program against every cmod-ecosystem port, with cmod built from the branch before a release and with the published binary after it.
+- **`cmod add --dev` and `cmod remove --dev`** (#302). They write to `[dev-dependencies]` and update `cmod.lock`, as `cmod add` and `cmod remove` do for `[dependencies]`, so a test framework no longer has to be added to `cmod.toml` by hand: `cmod add --dev github.com/cmod-ecosystem/googletest --branch cmod-support`.
+
+### Fixed
+
+- **`cmod remove` keeps a package another table still declares in `cmod.lock`.** A name that was in `[dependencies]` and also in a `[target.*.dependencies]` block or in `[build-dependencies]` lost its lock entry, so the next `--locked` command failed.
 
 ## [0.1.0-beta.2] - 2026-12-16
 
