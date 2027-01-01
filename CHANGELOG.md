@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`cmod remove` keeps a package another table still declares in `cmod.lock`.** A name that was in `[dependencies]` and also in a `[target.*.dependencies]` block or in `[build-dependencies]` lost its lock entry, so the next `--locked` command failed.
 
+### Internal
+
+- **The release gate checks an upgrade from every beta** (#311, C5). `scripts/release-smoke.sh` made a project with the previous release only. It now makes one with each published beta too, and builds it with the new cmod, `--locked` and not: `cmod.lock` and `cmod.toml` must come out byte for byte.
+
 ## [0.1.0-beta.2] - 2026-12-16
 
 The second beta fixes `cmod test`, one of the promised commands. Runners take arguments. A timeout ends the whole test. A test that prints a lot, or leaves a process running, no longer looks timed out or hangs. `--coverage` writes a profile per test and reports on every test. Tests whose names differ only by extension get their own binaries, and `framework = "gtest"` links with the googletest port. `cmod build` and `cmod verify` warn about a vendored copy they cannot check. The schema reference's example is now a manifest cmod loads.
