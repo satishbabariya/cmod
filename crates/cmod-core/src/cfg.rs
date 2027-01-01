@@ -92,6 +92,15 @@ impl CfgPredicate {
     fn from_key_value(key: &str, value: &str) -> Result<Self, CfgError> {
         Ok(match key {
             "target_arch" => CfgPredicate::TargetArch(value.to_string()),
+            // Matched macOS, with a warning, until 0.1.0-rc.1 (ADR 0011).
+            // Not left to match nothing: that would drop settings from a
+            // macOS build without a word.
+            "target_os" if value == "darwin" => {
+                return Err(CfgError::Invalid(format!(
+                    "`target_os = \"darwin\"` {}: write `target_os = \"macos\"`",
+                    crate::error::NO_LONGER_ACCEPTED
+                )));
+            }
             "target_os" => CfgPredicate::TargetOs(value.to_string()),
             "target_family" => match value {
                 "unix" | "windows" => CfgPredicate::TargetFamily(value.to_string()),
@@ -158,8 +167,6 @@ impl CfgPredicate {
     fn eval(&self, ctx: &CfgContext) -> Result<bool, CfgError> {
         Ok(match self {
             CfgPredicate::TargetArch(v) => normalize_arch(v) == ctx.arch,
-            // `darwin` is the deprecated spelling of `macos`.
-            CfgPredicate::TargetOs(v) if v == "darwin" => ctx.os == "macos",
             CfgPredicate::TargetOs(v) => *v == ctx.os,
             CfgPredicate::TargetFamily(v) => *v == ctx.family,
             CfgPredicate::TargetEnv(v) => *v == ctx.env,
@@ -183,11 +190,6 @@ impl CfgPredicate {
     /// A note for a spelling that still matches but should be changed.
     fn warning(&self) -> Option<String> {
         match self {
-            CfgPredicate::TargetOs(v) if v == "darwin" => Some(
-                "`target_os = \"darwin\"` is deprecated and will stop matching in a later \
-                 release; use `target_os = \"macos\"`"
-                    .to_string(),
-            ),
             CfgPredicate::TargetArch(v) if normalize_arch(v) != v => Some(format!(
                 "`target_arch = \"{}\"` is matched as `target_arch = \"{}\"`; write that instead",
                 v,
@@ -395,8 +397,8 @@ impl TargetSelector {
         }
     }
 
-    /// Notes for spellings that still match but should change, such as the
-    /// deprecated `target_os = "darwin"`.
+    /// Notes for spellings that match but should change, such as
+    /// `target_arch = "arm64"`.
     pub fn warnings(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .expr()
@@ -1039,28 +1041,19 @@ mod tests {
         assert!(sel.warnings()[0].contains("aarch64"));
     }
 
+    /// ADR 0011, C4: `darwin` is an error that names `macos`, wherever it
+    /// is in the expression.
     #[test]
-    fn test_target_os_darwin_is_deprecated_but_matches() {
-        for triple in [
-            "arm64-apple-darwin",
-            "aarch64-apple-darwin",
-            "x86_64-apple-darwin23.1.0",
-        ] {
-            assert!(
-                matches(r#"cfg(target_os = "darwin")"#, triple),
-                "{}",
-                triple
-            );
-        }
-        assert!(!matches(
+    fn test_target_os_darwin_is_an_error() {
+        for expr in [
             r#"cfg(target_os = "darwin")"#,
-            "x86_64-unknown-linux-gnu"
-        ));
-        let sel = TargetSelector::parse(r#"cfg(any(target_os = "darwin", unix))"#).unwrap();
-        let warnings = sel.warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("deprecated"));
-        assert!(warnings[0].contains(r#"target_os = "macos""#));
+            r#"cfg(any(target_os = "darwin", unix))"#,
+            r#"cfg(not(target_os = "darwin"))"#,
+        ] {
+            let err = TargetSelector::parse(expr).unwrap_err().to_string();
+            assert!(err.contains(r#"`target_os = "darwin"`"#), "{}", err);
+            assert!(err.contains(r#"write `target_os = "macos"`"#), "{}", err);
+        }
         assert!(TargetSelector::parse(r#"cfg(target_os = "macos")"#)
             .unwrap()
             .warnings()

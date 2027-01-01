@@ -16,8 +16,6 @@ use cmod_core::manifest::{Build, Dependency, Manifest};
 use cmod_core::shell::Shell;
 use cmod_core::types::{sanitize_package_name_for_path, Profile};
 
-/// Print a manifest's notes about `[target.*]` keys that still work but
-/// should change, such as the deprecated `target_os = "darwin"`.
 /// `[build] optimization` wins over the profile, so `optimization =
 /// "debug"` makes a `--release` build compile as a debug one. `cmod init`
 /// wrote that line before 0.1.0-alpha.19 (#246): say so when it applies.
@@ -39,11 +37,10 @@ pub fn warn_optimization_override(
     }
 }
 
-/// Warn about `manifest`'s `[target.*]` keys that cannot match, and the
-/// keys it sets that are deprecated (#249).
+/// Print a manifest's notes about `[target.*]` keys that match but should
+/// change, such as `target_arch = "arm64"`.
 pub fn warn_cfg(shell: &Shell, manifest: &Manifest, manifest_path: &Path) {
-    let mut warnings = manifest.cfg_warnings();
-    warnings.extend(manifest.deprecation_warnings());
+    let warnings = manifest.cfg_warnings();
     if warnings.is_empty() {
         return;
     }
@@ -874,7 +871,7 @@ pub use cmod_workspace::workspace::enclosing_workspace;
 /// reads the root manifest's path dependencies from the directory it runs
 /// in.
 pub fn lockfile_owner(config: Config, shell: &Shell) -> Result<Config, CmodError> {
-    match enclosing_workspace(&config) {
+    match enclosing_workspace(&config)? {
         Some(ws) => {
             enter_workspace_root(&ws, shell)?;
             Ok(ws)
@@ -917,7 +914,7 @@ impl Drop for InDir {
 /// read, and a warning says so.
 pub fn load_config(dir: &Path, shell: &Shell) -> Result<Config, CmodError> {
     let mut config = Config::load(dir)?;
-    if let Some(ws) = enclosing_workspace(&config) {
+    if let Some(ws) = enclosing_workspace(&config)? {
         let own = config.lockfile_path.clone();
         config.join_workspace(ws.root);
         if own.is_file() {
@@ -1034,18 +1031,50 @@ fn short_commit(commit: &str) -> &str {
     &commit[..8.min(commit.len())]
 }
 
+/// The commit a vendored copy of `pkg` must be. `None` for a path
+/// dependency: its lock entry says `commit = "local"`, and `cmod vendor`
+/// never copies it.
+fn vendored_commit(pkg: &LockedPackage) -> Option<&str> {
+    let is_path = pkg.source.as_deref() == Some("path")
+        || pkg.repo.as_deref().is_some_and(|r| r.starts_with("path:"));
+    pkg.commit.as_deref().filter(|_| !is_path)
+}
+
 /// Check that the vendored copy of `pkg` in `dir` is its locked commit: the
 /// commit [`VENDOR_CHECKSUM_FILE`] records, with every file it lists
-/// unchanged, or for a vendored git checkout its HEAD. A package with no
-/// locked commit is taken as it is.
-///
-/// Returns a warning for a copy whose files cannot be checked: one without
-/// [`VENDOR_CHECKSUM_FILE`] and `.git`, which `cmod vendor` never makes
-/// (#264). It is to be an error in a later release. A vendored git
-/// checkout's files are checked by [`vendored_checkout_changes`].
-pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<Option<String>, CmodError> {
-    let Some(expected) = pkg.commit.as_deref() else {
-        return Ok(None);
+/// unchanged, or for a vendored git checkout (as older `cmod vendor` left
+/// them) its HEAD, with every tracked file unchanged. A copy with neither,
+/// which `cmod vendor` never makes, cannot be checked and is an error
+/// (#264; ADR 0011, C4). A package with no locked commit is taken as it is,
+/// and so is a path dependency, which may well be in `vendor/` itself.
+pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<(), CmodError> {
+    verify_vendored_commit(pkg, dir)?;
+    let is_checkout = dir.join(".git").exists() && !dir.join(VENDOR_CHECKSUM_FILE).exists();
+    if vendored_commit(pkg).is_none() || !is_checkout {
+        return Ok(());
+    }
+    let reason = match modified_tracked_files(dir) {
+        Ok(changed) if changed.is_empty() => return Ok(()),
+        Ok(changed) => format!(
+            "vendored {} has local changes ({}); {}",
+            pkg.name,
+            changed.join(", "),
+            VENDOR_AGAIN
+        ),
+        Err(e) => format!(
+            "vendored {}: its files cannot be checked ({}); {}",
+            pkg.name, e, VENDOR_AGAIN
+        ),
+    };
+    Err(CmodError::SecurityViolation { reason })
+}
+
+/// [`verify_vendored`] without reading whether a git checkout's tracked
+/// files changed: only its HEAD is compared. For a directory that may be a
+/// checkout in `build/deps/`, which a build checks in its own way.
+pub fn verify_vendored_commit(pkg: &LockedPackage, dir: &Path) -> Result<(), CmodError> {
+    let Some(expected) = vendored_commit(pkg) else {
+        return Ok(());
     };
     let stale = |actual: &str| {
         CmodError::Other(format!(
@@ -1092,7 +1121,7 @@ pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<Option<String>
                 ),
             });
         }
-        return Ok(None);
+        return Ok(());
     }
 
     if dir.join(".git").exists() {
@@ -1104,53 +1133,21 @@ pub fn verify_vendored(pkg: &LockedPackage, dir: &Path) -> Result<Option<String>
         if head != expected {
             return Err(stale(&head));
         }
-        return Ok(None);
+        return Ok(());
     }
-    Ok(Some(format!(
-        "vendored {} in {} has no {}, so its files are not checked against commit {}; {}",
-        pkg.name,
-        dir.display(),
-        VENDOR_CHECKSUM_FILE,
-        short_commit(expected),
-        VENDOR_AGAIN
-    )))
-}
-
-const VENDOR_AGAIN: &str =
-    "run `cmod vendor --sync` to vendor it again; this will be an error in a later release";
-
-/// A warning when `dir`, a vendored git checkout (as older `cmod vendor`
-/// left them), has tracked files that differ from its HEAD, or when that
-/// cannot be read (#264). Only HEAD was checked before, so neither is an
-/// error yet.
-pub fn vendored_checkout_changes(pkg: &LockedPackage, dir: &Path) -> Option<String> {
-    if !dir.join(".git").exists() || dir.join(VENDOR_CHECKSUM_FILE).exists() {
-        return None;
-    }
-    match modified_tracked_files(dir) {
-        Ok(changed) if changed.is_empty() => None,
-        Ok(changed) => Some(format!(
-            "vendored {} has local changes ({}); {}",
+    Err(CmodError::SecurityViolation {
+        reason: format!(
+            "vendored {} in {} has no {}, so its files cannot be checked against commit {}; {}",
             pkg.name,
-            changed.join(", "),
+            dir.display(),
+            VENDOR_CHECKSUM_FILE,
+            short_commit(expected),
             VENDOR_AGAIN
-        )),
-        Err(e) => Some(format!(
-            "vendored {}: its files cannot be checked ({}); {}",
-            pkg.name, e, VENDOR_AGAIN
-        )),
-    }
+        ),
+    })
 }
 
-/// Print `warning` about a vendored package once per run: a command can
-/// walk the dependencies more than once (`cmod test` does, for
-/// `[dev-dependencies]`).
-fn warn_vendored_once(shell: &cmod_core::shell::Shell, warning: String) {
-    static WARNED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
-    if WARNED.lock().unwrap().insert(warning.clone()) {
-        shell.warn(warning);
-    }
-}
+const VENDOR_AGAIN: &str = "run `cmod vendor --sync` to vendor it again";
 
 /// Tracked files of the git checkout in `dir` that differ from its HEAD
 /// (build outputs and other untracked files aside), relative to `dir`.
@@ -1168,7 +1165,8 @@ pub fn modified_tracked_files(dir: &Path) -> Result<Vec<String>, CmodError> {
     Ok(statuses
         .iter()
         .filter(|entry| entry.status() != git2::Status::CURRENT)
-        .filter_map(|entry| entry.path().map(String::from))
+        // Not `path()`, which has no answer for a name that is not UTF-8
+        .map(|entry| String::from_utf8_lossy(entry.path_bytes()).into_owned())
         .collect())
 }
 
@@ -1227,6 +1225,20 @@ pub fn locked_checkout_on_disk(
             .filter(|head| head.to_string() == *expected)
             .map(|_| d),
         _ => verify_vendored(pkg, &d).ok().map(|_| d),
+    }
+}
+
+/// [`verify_vendored`] for `pkg` when a build would take it from `vendor/`.
+pub fn check_vendored(
+    pkg: &LockedPackage,
+    vendor_dir: &Path,
+    deps_dir: &Path,
+) -> Result<(), CmodError> {
+    match find_dep_on_disk(vendor_dir, deps_dir, &pkg.name) {
+        Some(d) if !d.starts_with(deps_dir) && d.join("cmod.toml").exists() => {
+            verify_vendored(pkg, &d)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1289,13 +1301,7 @@ pub fn ensure_dep_on_disk(
                     return Ok(Some(d));
                 }
             } else {
-                let warnings = [
-                    verify_vendored(pkg, &d)?,
-                    vendored_checkout_changes(pkg, &d),
-                ];
-                for warning in warnings.into_iter().flatten() {
-                    warn_vendored_once(shell, warning);
-                }
+                verify_vendored(pkg, &d)?;
                 return Ok(Some(d));
             }
         }
@@ -2374,7 +2380,7 @@ mod tests {
     fn verify_vendored_checks_the_commit_and_every_file() {
         let tmp = TempDir::new().unwrap();
         let dir = vendored(tmp.path(), COMMIT);
-        assert_eq!(verify_vendored(&git_package(COMMIT), &dir).unwrap(), None);
+        verify_vendored(&git_package(COMMIT), &dir).unwrap();
         // A package without a locked commit is taken as it is.
         let mut unlocked = git_package(COMMIT);
         unlocked.commit = None;
@@ -2411,42 +2417,81 @@ mod tests {
     }
 
     /// A vendored git checkout (as older `cmod vendor` left them) must be
-    /// at the locked commit.
+    /// at the locked commit, with no tracked file changed (ADR 0011, C4).
     #[test]
-    fn verify_vendored_checks_the_head_of_a_vendored_checkout() {
+    fn verify_vendored_checks_a_vendored_checkout() {
         let tmp = TempDir::new().unwrap();
-        let (dir, commit) = checkout(&tmp.path().join("vendor"));
-        assert_eq!(verify_vendored(&git_package(&commit), &dir).unwrap(), None);
+        let vendor = tmp.path().join("vendor");
+        let (dir, commit) = checkout(&vendor);
+        let pkg = git_package(&commit);
+        verify_vendored(&pkg, &dir).unwrap();
         assert!(verify_vendored(&git_package(COMMIT), &dir).is_err());
 
-        // A changed tracked file is warned about (#264), not an error
-        assert_eq!(vendored_checkout_changes(&git_package(&commit), &dir), None);
+        // An untracked file (a build output) is not a change; an edited one is.
+        std::fs::write(dir.join("out.o"), "x").unwrap();
+        verify_vendored(&pkg, &dir).unwrap();
         std::fs::write(dir.join("cmod.toml"), "[package]\nname = \"evil\"\n").unwrap();
-        assert_eq!(verify_vendored(&git_package(&commit), &dir).unwrap(), None);
-        let warning = vendored_checkout_changes(&git_package(&commit), &dir).unwrap();
+        let err = verify_vendored(&pkg, &dir).unwrap_err();
         assert!(
-            warning.contains("has local changes (cmod.toml)")
-                && warning.contains("will be an error in a later release"),
+            matches!(err, CmodError::SecurityViolation { .. }),
+            "{:?}",
+            err
+        );
+        let err = err.to_string();
+        assert!(
+            err.contains("has local changes (cmod.toml)") && err.contains("cmod vendor --sync"),
             "{}",
-            warning
+            err
+        );
+        let deps = tmp.path().join("deps");
+        assert_eq!(locked_checkout_on_disk(&pkg, &vendor, &deps), None);
+
+        // Files that cannot be checked: an index git cannot read.
+        std::fs::write(dir.join(".git/index"), "not an index").unwrap();
+        let err = verify_vendored(&pkg, &dir).unwrap_err().to_string();
+        assert!(
+            err.contains("its files cannot be checked") && err.contains("cmod vendor --sync"),
+            "{}",
+            err
         );
     }
 
-    /// A vendored copy with neither the checksum file nor `.git` cannot be
-    /// checked: a warning, to be an error later (#264).
+    /// A path dependency kept in `vendor/` is the user's own directory, not
+    /// a copy `cmod vendor` made: it is taken as it is.
     #[test]
-    fn verify_vendored_warns_about_a_copy_it_cannot_check() {
+    fn verify_vendored_accepts_a_path_dependency_in_vendor() {
+        let tmp = TempDir::new().unwrap();
+        let mut pkg = git_package("local");
+        pkg.source = Some("path".to_string());
+        pkg.repo = Some("path:vendor/dep".to_string());
+        let dir = vendored(tmp.path(), COMMIT);
+        std::fs::remove_file(dir.join(VENDOR_CHECKSUM_FILE)).unwrap();
+        verify_vendored(&pkg, &dir).unwrap();
+
+        let (dir, _) = checkout(&tmp.path().join("git"));
+        std::fs::write(dir.join("cmod.toml"), "[package]\nname = \"mine\"\n").unwrap();
+        verify_vendored(&pkg, &dir).unwrap();
+    }
+
+    /// A vendored copy with neither the checksum file nor `.git` cannot be
+    /// checked: an error (ADR 0011, C4).
+    #[test]
+    fn verify_vendored_refuses_a_copy_it_cannot_check() {
         let tmp = TempDir::new().unwrap();
         let dir = vendored(tmp.path(), COMMIT);
         std::fs::remove_file(dir.join(VENDOR_CHECKSUM_FILE)).unwrap();
-        let warning = verify_vendored(&git_package(COMMIT), &dir)
-            .unwrap()
-            .unwrap();
+        let err = verify_vendored(&git_package(COMMIT), &dir).unwrap_err();
         assert!(
-            warning.contains(&format!("has no {VENDOR_CHECKSUM_FILE}"))
-                && warning.contains("cmod vendor --sync"),
+            matches!(err, CmodError::SecurityViolation { .. }),
+            "{:?}",
+            err
+        );
+        let err = err.to_string();
+        assert!(
+            err.contains(&format!("has no {VENDOR_CHECKSUM_FILE}"))
+                && err.contains("cmod vendor --sync"),
             "{}",
-            warning
+            err
         );
     }
 

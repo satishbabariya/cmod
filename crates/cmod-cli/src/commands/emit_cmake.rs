@@ -33,7 +33,9 @@ use cmod_core::shell::Shell;
 use cmod_core::types::{BuildType, ModuleUnitKind};
 use cmod_workspace::WorkspaceManager;
 
-use super::common::{detect_include_dirs, locked_checkout_on_disk, BuildPackages, FeaturePlan};
+use super::common::{
+    check_vendored, detect_include_dirs, locked_checkout_on_disk, BuildPackages, FeaturePlan,
+};
 use super::host::HostBuilds;
 
 /// Run `cmod emit-cmake`.
@@ -444,7 +446,9 @@ impl<'a> PackageGraph<'a> {
             return None;
         };
         let checkout = locked_checkout_on_disk(pkg, &self.root.vendor_dir(), &self.root.deps_dir());
-        if checkout.is_none() {
+        if let Err(e) = check_vendored(pkg, &self.root.vendor_dir(), &self.root.deps_dir()) {
+            shell.warn(format!("{}: {}; it has no target", name, e));
+        } else if checkout.is_none() {
             shell.warn(format!(
                 "{}: not checked out at the locked commit, so it has no target; \
                  run `cmod build` first",

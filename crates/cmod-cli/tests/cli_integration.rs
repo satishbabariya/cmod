@@ -1565,24 +1565,80 @@ fn test_unknown_cfg_key_fails_to_load() {
     assert!(stderr.contains("did you mean `target_os`"), "{}", stderr);
 }
 
+/// A path dependency that lives in `vendor/` is not a vendored copy: it has
+/// no checksums, and `cmod verify` accepts it.
 #[test]
-fn test_target_os_darwin_warns() {
+fn test_verify_accepts_a_path_dependency_in_vendor() {
     let tmp = TempDir::new().unwrap();
-    run_cmod(
-        tmp.path(),
-        &["init", "--name", "cfgdarwin", "--vcs", "none"],
-    );
-    append_target(tmp.path(), "[target.'cfg(target_os = \"darwin\")']");
+    let root = tmp.path();
+    run_cmod(root, &["init", "--name", "app", "--vcs", "none"]);
+    fs::create_dir_all(root.join("vendor/lib/src")).unwrap();
+    fs::write(
+        root.join("vendor/lib/cmod.toml"),
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let mut manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    manifest.push_str("\n[dependencies.lib]\npath = \"vendor/lib\"\n");
+    fs::write(root.join("cmod.toml"), manifest).unwrap();
+    for args in [&["resolve"], &["verify"]] {
+        let output = run_cmod(root, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains(".cmod-checksum.json"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
 
-    let output = run_cmod(tmp.path(), &["resolve"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{}", stderr);
-    assert!(
-        stderr.contains("warning: cmod.toml: [target.'cfg(target_os = \"darwin\")']"),
-        "{}",
-        stderr
-    );
-    assert!(stderr.contains("use `target_os = \"macos\"`"), "{}", stderr);
+/// ADR 0011, C4: a setting that only warned in the betas stops every
+/// command, naming the file and what to write instead, in a package and in
+/// a member of the workspace that has it.
+#[test]
+fn test_settings_no_longer_accepted() {
+    for (setting, fix) in [
+        (
+            "[target.'cfg(target_os = \"darwin\")'.build]\nsources = []\n",
+            "write `target_os = \"macos\"`",
+        ),
+        (
+            "[workspace]\nmembers = [\"m\"]\nresolver = \"2\"\n",
+            "delete it",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("m")).unwrap();
+        let package = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n";
+        fs::write(root.join("cmod.toml"), format!("{package}{setting}")).unwrap();
+        fs::write(root.join("m/cmod.toml"), package).unwrap();
+        let mut dirs = vec![root.to_path_buf()];
+        if setting.contains("members") {
+            dirs.push(root.join("m"));
+        }
+        for dir in dirs {
+            for args in [
+                &["build"][..],
+                &["resolve"],
+                &["verify"],
+                &["build", "--dry-run"],
+            ] {
+                let output = run_cmod(&dir, args);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{args:?}: {stderr}");
+                assert!(
+                    stderr.contains("is no longer accepted"),
+                    "{args:?}: {stderr}"
+                );
+                assert!(stderr.contains(fix), "{args:?}: {stderr}");
+                assert!(stderr.contains("cmod.toml: "), "{args:?}: {stderr}");
+            }
+        }
+        let output = run_cmod(root, &["toolchain", "show"]);
+        assert!(!output.status.success(), "toolchain show used the defaults");
+        assert!(!root.join("m/cmod.lock").exists());
+    }
 }
 
 // --- [target.'cfg(...)'.build] blocks (ADR 0003 section 2) ---

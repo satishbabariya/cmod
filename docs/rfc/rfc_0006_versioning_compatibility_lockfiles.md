@@ -58,9 +58,10 @@ name = "github.com/acme/math"
 
 [compat]
 cpp = ">=20"
-llvm = ">=17"
-abi = "itanium"
 ```
+
+`[compat] llvm` and `[compat] abi` were never read and are no longer
+accepted (ADR 0011).
 
 ---
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cfg::{CfgContext, TargetSelector};
 use crate::configure::{ConfigValue, CONFIG_VALUE_EXPECTED};
-use crate::error::CmodError;
+use crate::error::{CmodError, NO_LONGER_ACCEPTED};
 use crate::types::{Abi, BuildType, Compiler, OptimizationLevel};
 
 /// Top-level cmod.toml manifest.
@@ -922,11 +922,13 @@ pub struct Compat {
     #[serde(default)]
     pub cpp: Option<String>,
     #[serde(default)]
-    pub llvm: Option<String>,
-    #[serde(default)]
-    pub abi: Option<Abi>,
-    #[serde(default)]
     pub platforms: Vec<String>,
+    /// Refused ([`Manifest::check_removed_keys`]), whatever its value.
+    #[serde(default, skip_serializing)]
+    pub llvm: Option<toml::Value>,
+    /// Refused ([`Manifest::check_removed_keys`]), whatever its value.
+    #[serde(default, skip_serializing)]
+    pub abi: Option<toml::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1252,8 +1254,9 @@ pub struct Workspace {
     pub exclude: Vec<String>,
     #[serde(default)]
     pub dependencies: BTreeMap<String, Dependency>,
-    #[serde(default)]
-    pub resolver: Option<String>,
+    /// Refused ([`Manifest::check_removed_keys`]), whatever its value.
+    #[serde(default, skip_serializing)]
+    pub resolver: Option<toml::Value>,
     /// Dependency overrides for development (replace git deps with local paths).
     ///
     /// ```toml
@@ -1511,7 +1514,8 @@ impl Manifest {
 
     /// The checks loading runs, every problem reported at once: the
     /// dependency names ([`crate::types::check_dependency_name`]), the
-    /// `[target.*]` keys ([`Manifest::check_target_keys`]), the
+    /// `[target.*]` keys ([`Manifest::check_target_keys`]), the keys cmod no
+    /// longer has ([`Manifest::check_removed_keys`]), the
     /// generated headers ([`Manifest::check_generate`]) and the names of
     /// system libraries and frameworks ([`Manifest::check_link_names`]).
     pub fn check(&self) -> Result<(), String> {
@@ -1532,6 +1536,7 @@ impl Manifest {
         if let Err(e) = self.check_target_keys() {
             errors.push(e);
         }
+        errors.extend(self.check_removed_keys());
         errors.extend(self.check_build_dependencies());
         errors.extend(self.check_generate());
         errors.extend(self.check_link_names());
@@ -2324,38 +2329,38 @@ impl Manifest {
         errors
     }
 
-    /// Notes about `[target.*]` keys that still work but should change,
-    /// such as the deprecated `target_os = "darwin"`. Keys that do not parse
-    /// are skipped; loading reports them.
-    /// The keys this manifest sets that do nothing and are going (#249):
-    /// ADR 0010 announces a breaking change with a warning first, and an
-    /// error only in a later release.
-    pub fn deprecation_warnings(&self) -> Vec<String> {
+    /// One message per key this manifest sets that cmod no longer has
+    /// (#249). Nothing ever read them: each warned from 0.1.0-alpha.22 and
+    /// is an error since 0.1.0-rc.1 (ADR 0011, C4).
+    pub fn check_removed_keys(&self) -> Vec<String> {
         let gone = |key: &str, extra: &str| {
-            format!("`{key}` does nothing and will be removed in a later release: delete it{extra}")
+            format!("`{key}` {NO_LONGER_ACCEPTED}: it did nothing, so delete it{extra}")
         };
-        let mut warnings = Vec::new();
+        let mut errors = Vec::new();
         if self
             .workspace
             .as_ref()
             .is_some_and(|w| w.resolver.is_some())
         {
-            warnings.push(gone(
+            errors.push(gone(
                 "[workspace] resolver",
                 " (`cmod init --workspace` wrote it before 0.1.0-alpha.22)",
             ));
         }
         if let Some(compat) = &self.compat {
             if compat.llvm.is_some() {
-                warnings.push(gone("[compat] llvm", ""));
+                errors.push(gone("[compat] llvm", ""));
             }
             if compat.abi.is_some() {
-                warnings.push(gone("[compat] abi", ""));
+                errors.push(gone("[compat] abi", ""));
             }
         }
-        warnings
+        errors
     }
 
+    /// Notes about `[target.*]` keys that match but should change, such as
+    /// `target_arch = "arm64"`. Keys that do not parse are skipped; loading
+    /// reports them.
     pub fn cfg_warnings(&self) -> Vec<String> {
         self.target
             .keys()
@@ -3914,10 +3919,6 @@ type = "binary"
             r#"cfg(target_os = "linux")"#,
             "x86_64-apple-darwin"
         ));
-        assert!(eval_cfg(
-            r#"cfg(target_os = "darwin")"#,
-            "arm64-apple-darwin"
-        ));
     }
 
     #[test]
@@ -4047,7 +4048,6 @@ win-only = "^3.0"
         for triple in ["arm64-apple-darwin", "aarch64-apple-darwin"] {
             assert!(eval_cfg(r#"cfg(target_arch = "aarch64")"#, triple));
             assert!(eval_cfg(r#"cfg(target_os = "macos")"#, triple));
-            assert!(eval_cfg(r#"cfg(target_os = "darwin")"#, triple));
         }
         assert!(eval_cfg(
             r#"cfg(target_os = "macos")"#,
@@ -4359,50 +4359,52 @@ dep = "^1.0""#,
         assert!(err.contains("taget_os"), "{}", err);
     }
 
-    /// #249: `[workspace] resolver`, `[compat] llvm` and `[compat] abi` do
-    /// nothing: setting one warns. A new workspace no longer writes
-    /// `resolver`.
+    /// ADR 0011, C4: `[workspace] resolver`, `[compat] llvm` and `[compat]
+    /// abi` (#249) are errors that say to delete the key, whatever its value.
     #[test]
-    fn test_deprecated_keys_warn() {
-        let m = Manifest::from_str(
-            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
-             [compat]\ncpp = \">=20\"\nllvm = \">=17\"\nabi = \"itanium\"\n\n\
-             [workspace]\nmembers = []\nresolver = \"2\"\n",
-        )
-        .unwrap();
-        let w = m.deprecation_warnings();
-        assert_eq!(w.len(), 3, "{w:?}");
-        for key in ["[workspace] resolver", "[compat] llvm", "[compat] abi"] {
-            assert!(w.iter().any(|x| x.contains(key)), "{key}: {w:?}");
+    fn test_removed_keys_are_errors() {
+        let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n";
+        for (key, rest) in [
+            ("[workspace] resolver", "[workspace]\nresolver = \"2\"\n"),
+            ("[workspace] resolver", "[workspace]\nresolver = 2\n"),
+            ("[compat] llvm", "[compat]\nllvm = \">=17\"\n"),
+            ("[compat] llvm", "[compat]\nllvm = 17\n"),
+            ("[compat] abi", "[compat]\nabi = \"itanium\"\n"),
+        ] {
+            let err = load_err(&format!("{package}{rest}"));
+            assert!(
+                err.starts_with(&format!("`{key}` is no longer accepted"))
+                    && err.contains("delete it"),
+                "{rest}: {err}"
+            );
         }
-        let plain = Manifest::from_str(
-            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[compat]\ncpp = \">=20\"\n",
-        )
-        .unwrap();
-        assert!(plain.deprecation_warnings().is_empty());
-        assert!(default_workspace_manifest("ws")
-            .deprecation_warnings()
-            .is_empty());
+        // All of them at once.
+        let err = load_err(&format!(
+            "{package}[compat]\nllvm = \"17\"\nabi = \"msvc\"\n\n[workspace]\nresolver = \"2\"\n"
+        ));
+        assert_eq!(err.lines().count(), 3, "{err}");
+
+        // What `cmod init` writes has none of them.
+        for manifest in [default_manifest("a"), default_workspace_manifest("ws")] {
+            assert!(Manifest::from_str(&toml::to_string(&manifest).unwrap()).is_ok());
+        }
+        assert!(Manifest::from_str(&format!("{package}[compat]\ncpp = \">=20\"\n")).is_ok());
     }
 
+    /// ADR 0011, C4: `target_os = "darwin"` is an error that names the
+    /// table and `macos`.
     #[test]
-    fn test_cfg_warnings_for_darwin() {
-        let manifest = Manifest::from_str(&manifest_with(
+    fn test_load_rejects_darwin() {
+        let err = load_err(&manifest_with(
             r#"[target.'cfg(target_os = "darwin")'.dependencies]
 dep = "^1.0""#,
-        ))
-        .unwrap();
-        let warnings = manifest.cfg_warnings();
-        assert_eq!(warnings.len(), 1, "{:?}", warnings);
-        assert!(warnings[0].starts_with(r#"[target.'cfg(target_os = "darwin")']"#));
-        assert!(warnings[0].contains("deprecated"));
-        // It still matches macOS, normalised or not.
-        assert!(manifest
-            .effective_dependencies("arm64-apple-darwin")
-            .contains_key("dep"));
-        assert!(manifest
-            .effective_dependencies("x86_64-apple-darwin23.1.0")
-            .contains_key("dep"));
+        ));
+        assert!(
+            err.starts_with(r#"[target.'cfg(target_os = "darwin")']: "#),
+            "{}",
+            err
+        );
+        assert!(err.contains(r#"write `target_os = "macos"`"#), "{}", err);
     }
 
     #[test]

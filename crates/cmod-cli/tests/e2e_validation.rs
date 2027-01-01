@@ -1766,7 +1766,7 @@ fn test_e2e_workspace_member_dev_dependencies_reach_its_tests_only() {
 
 /// #249: `[build] parallel = false` compiles one unit at a time, as
 /// `--jobs 1` (no "Parallelism" line), and `incremental = false` rebuilds
-/// everything every time, as `--force`. A deprecated key warns.
+/// everything every time, as `--force`.
 #[test]
 fn test_e2e_build_parallel_and_incremental_take_effect() {
     if !has_llvm_clang() {
@@ -1784,8 +1784,7 @@ fn test_e2e_build_parallel_and_incremental_take_effect() {
         dir.join("cmod.toml"),
         manifest
             .replace("parallel = true", "parallel = false")
-            .replace("incremental = true", "incremental = false")
-            .replace("[compat]\n", "[compat]\nllvm = \">=17\"\n"),
+            .replace("incremental = true", "incremental = false"),
     )
     .unwrap();
     for _ in 0..2 {
@@ -1800,7 +1799,6 @@ fn test_e2e_build_parallel_and_incremental_take_effect() {
             !log.contains("Parallelism"),
             "parallel = false ran jobs in parallel:\n{log}"
         );
-        assert!(log.contains("`[compat] llvm` does nothing"), "{log}");
     }
 }
 
@@ -3278,6 +3276,36 @@ fn test_e2e_vendored_dependency_builds_offline() {
     assert!(output.status.success(), "{}", stderr(&output));
     let output = run_cmod_with_llvm(&root, &["--offline", "build"]);
     assert!(output.status.success(), "{}", stderr(&output));
+
+    // ADR 0011, C4: a copy that cannot be checked, and a vendored git
+    // checkout with a changed file, are errors from `build`, its dry run
+    // and `verify`; what each says to run repairs them.
+    let refused = |why: &str| {
+        for args in [
+            &["--offline", "build"][..],
+            &["--offline", "build", "--dry-run"],
+            &["verify"],
+        ] {
+            let output = run_cmod_with_llvm(&root, args);
+            let log = format!("{}{}", stdout(&output), stderr(&output));
+            assert!(!output.status.success(), "{args:?}: {log}");
+            assert!(log.contains(why), "{args:?}: {log}");
+            assert!(log.contains("cmod vendor --sync"), "{args:?}: {log}");
+        }
+        let output = run_cmod(&root, &["vendor", "--sync"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let output = run_cmod_with_llvm(&root, &["--offline", "build"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+    };
+    fs::remove_file(vendored.join(".cmod-checksum.json")).unwrap();
+    refused("has no .cmod-checksum.json");
+
+    fs::remove_dir_all(&vendored).unwrap();
+    git2::Repository::clone(upstream.to_str().unwrap(), &vendored).unwrap();
+    let output = run_cmod_with_llvm(&root, &["--offline", "build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    fs::write(vendored.join("src/lib.cppm"), "export module evil;\n").unwrap();
+    refused("has local changes (src/lib.cppm)");
 }
 
 // ─── Group 22: Cache Operations ─────────────────────────────────────────────

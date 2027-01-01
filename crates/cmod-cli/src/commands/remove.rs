@@ -10,7 +10,7 @@ pub fn run(name: String, dev: bool, shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
     let mut config = super::common::load_config(&cwd, shell)?;
     // The lockfile: the package's, or its workspace's (#269)
-    let workspace = super::common::enclosing_workspace(&config);
+    let workspace = super::common::enclosing_workspace(&config)?;
     let lockfile_path = match &workspace {
         Some(ws) => ws.lockfile_path.clone(),
         None => config.lockfile_path.clone(),

@@ -114,7 +114,7 @@ pub fn run(
 
     // The lockfile: the package's, or its workspace's (#269), which holds
     // every member's dependencies
-    let workspace = match super::common::enclosing_workspace(&config) {
+    let workspace = match super::common::enclosing_workspace(&config)? {
         Some(ws) => Some(ws.root),
         None if config.manifest.is_workspace() => Some(config.root.clone()),
         None => None,

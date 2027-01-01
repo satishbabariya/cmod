@@ -6,22 +6,30 @@ use cmod_core::error::CmodError;
 use cmod_core::shell::Shell;
 use cmod_core::types::{Compiler, ToolchainSpec};
 
+/// The package's configuration, or `None` for the defaults: outside a
+/// package, or when its manifest cannot be read. A manifest refused for a
+/// setting earlier releases accepted is an error (ADR 0011, C4).
+fn load_config(cwd: &Path) -> Result<Option<Config>, CmodError> {
+    match Config::load(cwd) {
+        Ok(config) => Ok(Some(config)),
+        Err(e) if e.is_removed_setting() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Run `cmod toolchain show` — display the active toolchain configuration.
 pub fn show(shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
 
-    let spec = if let Ok(config) = Config::load(&cwd) {
-        from_manifest(&config)
-    } else {
-        ToolchainSpec::default()
-    };
+    let config = load_config(&cwd)?;
+    let spec = config.as_ref().map(from_manifest).unwrap_or_default();
 
     shell.status("Toolchain", "active configuration");
     shell.status("Compiler", &spec.compiler);
     if let Some(ref ver) = spec.compiler_version {
         shell.status("Requires", format!("version {}", ver));
     }
-    let backend = resolved_backend(Config::load(&cwd).ok().as_ref());
+    let backend = resolved_backend(config.as_ref());
     let version = backend.version();
     shell.status(
         "Resolved",
@@ -59,7 +67,7 @@ pub fn show(shell: &Shell) -> Result<(), CmodError> {
 /// missing dependency scanner, are warned about.
 pub fn check(shell: &Shell) -> Result<(), CmodError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(&cwd).ok();
+    let config = load_config(&cwd)?;
 
     let spec = config.as_ref().map(from_manifest).unwrap_or_default();
 

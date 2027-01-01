@@ -95,10 +95,8 @@ impl DiagnosticsEngine {
         // Try to parse the manifest
         match cmod_core::manifest::Manifest::from_str(&content) {
             Ok(manifest) => {
-                // Keys that still work but should change or go
-                let mut warnings = manifest.cfg_warnings();
-                warnings.extend(manifest.deprecation_warnings());
-                for warning in warnings {
+                // Keys that work but should change
+                for warning in manifest.cfg_warnings() {
                     diagnostics.push(make_diagnostic(
                         find_error_line(&warning, &content).unwrap_or(0),
                         0,
@@ -142,7 +140,9 @@ impl DiagnosticsEngine {
             }
             Err(e) => {
                 // Find the line number from the error if possible
-                let line = find_error_line(&format!("{}", e), &content).unwrap_or(0);
+                let message = e.to_string();
+                let reason = message.strip_prefix("invalid manifest: ");
+                let line = find_error_line(reason.unwrap_or(&message), &content).unwrap_or(0);
                 diagnostics.push(make_diagnostic(
                     line,
                     0,
@@ -616,16 +616,21 @@ mod tests {
             ("[features]\n\n[bulid]\nlto = true\n", "cmod-parse", 6),
             (
                 "[compat]\ncpp = \">=20\"\nllvm = \">=18\"\n",
-                "cmod-deprecated",
+                "cmod-parse",
                 6,
             ),
             (
                 "[workspace]\nmembers = []\nresolver = \"2\"\n",
-                "cmod-deprecated",
+                "cmod-parse",
                 6,
             ),
             (
                 "[build]\n\n[target.'cfg(target_os = \"darwin\")'.build]\nsources = []\n",
+                "cmod-parse",
+                6,
+            ),
+            (
+                "[build]\n\n[target.'cfg(target_arch = \"arm64\")'.build]\nsources = []\n",
                 "cmod-deprecated",
                 6,
             ),

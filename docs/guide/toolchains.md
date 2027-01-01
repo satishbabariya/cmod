@@ -254,8 +254,6 @@ Use `[compat]` to declare compatibility requirements:
 ```toml
 [compat]
 cpp = ">=20"                            # Minimum C++ standard
-llvm = ">=17"                           # Minimum LLVM version
-abi = "itanium"                         # ABI variant: "itanium" or "msvc"
 platforms = ["linux", "macos"]          # Supported platforms
 ```
 

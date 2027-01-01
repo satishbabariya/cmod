@@ -236,9 +236,8 @@ platforms = ["linux", "macos"]      # Supported platforms
   `cxx_standard` when it is resolved. When your `[toolchain] target` is
   set, a dependency fails to resolve if none of its `platforms` occurs in
   that triple.
-- `llvm` and `abi` are deprecated: no command reads them, loading a
-  manifest that sets one warns, and a later release will refuse them
-  (#249). Delete them.
+- `llvm` and `abi` are no longer accepted: no command ever read them, and a
+  manifest that sets one fails to load. Delete them.
 
 ## `[toolchain]`
 
@@ -615,9 +614,9 @@ exclude = ["experimental/*"]
 fmt = { path = "../my-local-fmt" }  # Override for local development
 ```
 
-`resolver` is deprecated: no command reads it, loading a manifest that
-sets it warns, and a later release will refuse it (#249). `cmod init
---workspace` wrote `resolver = "2"` before 0.1.0-alpha.22; delete it.
+`resolver` is no longer accepted: no command ever read it, and a manifest
+that sets it fails to load. `cmod init --workspace` wrote `resolver = "2"`
+before 0.1.0-alpha.22; delete it.
 
 ## `[metadata]`
 
@@ -737,8 +736,8 @@ unix-utils = "^1.0"
 
 The target triple is normalised before matching: on Apple Silicon
 (`arm64-apple-darwin`), `target_arch = "aarch64"` and `target_os = "macos"`
-both match. `target_os = "darwin"` still matches macOS but is deprecated, and
-cmod warns about it.
+both match. `target_os = "darwin"` is an error when the manifest is loaded:
+write `"macos"`.
 
 An unknown key or word is an error when the manifest is loaded, not a
 condition that is silently false: `cfg(taget_os = "linux")` fails with

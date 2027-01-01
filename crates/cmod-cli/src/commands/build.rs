@@ -2637,7 +2637,9 @@ pub(crate) fn root_package(
             let found = super::common::locked_checkout_on_disk(pkg, &vendor_dir, &deps_dir);
             if found.is_none() {
                 let on_disk = super::common::find_dep_on_disk(&vendor_dir, &deps_dir, &pkg.name);
-                if let Some(dir) = on_disk.filter(|d| d.join("cmod.toml").exists()) {
+                if let Err(e) = super::common::check_vendored(pkg, &vendor_dir, &deps_dir) {
+                    shell.warn(format!("{}; it is not read", e));
+                } else if let Some(dir) = on_disk.filter(|d| d.join("cmod.toml").exists()) {
                     shell.warn(format!(
                         "{} in {} is not the commit cmod.lock locks, and is not read; run \
                          `cmod build` to check out the locked commit",
@@ -2670,6 +2672,8 @@ fn dep_checkout<'a>(
     let deps_dir = config.deps_dir();
     move |pkg| {
         if dry_run {
+            // A vendored copy the build would refuse is not "not fetched".
+            super::common::check_vendored(pkg, &vendor_dir, &deps_dir)?;
             Ok(super::common::locked_checkout_on_disk(
                 pkg,
                 &vendor_dir,

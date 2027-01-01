@@ -11,6 +11,9 @@ use cmod_core::manifest::{edit_toml_file, sync_string_array, Dependency, Manifes
 /// configuration, whose lockfile the members share (#269). `None` for a
 /// package outside a workspace, for a workspace root, and when a
 /// `cmod.toml` on the way cannot be read: the package is then used alone.
+/// An error when the workspace lists the package and is refused only for a
+/// setting earlier releases accepted (ADR 0011, C4): used alone, the member
+/// would silently get a lockfile of its own after an upgrade.
 ///
 /// Only the lockfile, its packages and the resolution are the workspace's:
 /// callers never run the root's hooks for a command started in a member.
@@ -20,9 +23,9 @@ use cmod_core::manifest::{edit_toml_file, sync_string_array, Dependency, Manifes
 ///
 /// Every command run in a member finds its workspace here, and so does the
 /// LSP server, for the lockfile a member's dependencies are in (#275).
-pub fn enclosing_workspace(config: &Config) -> Option<Config> {
+pub fn enclosing_workspace(config: &Config) -> Result<Option<Config>, CmodError> {
     if config.manifest.is_workspace() {
-        return None;
+        return Ok(None);
     }
     let package = canonical_dir(&config.root);
     for ancestor in package.ancestors().skip(1) {
@@ -31,20 +34,56 @@ pub fn enclosing_workspace(config: &Config) -> Option<Config> {
             continue;
         }
         if !owned_like(&path, &config.manifest_path) {
-            return None;
+            return Ok(None);
         }
-        let root = Config::load_package(ancestor).ok()?;
+        let refused = |e: CmodError| {
+            if e.is_removed_setting() && lists_member(ancestor, &package) {
+                Err(e)
+            } else {
+                Ok(None)
+            }
+        };
+        let root = match Config::load_package(ancestor) {
+            Ok(root) => root,
+            Err(e) => return refused(e),
+        };
         if let Some(security) = &root.manifest.security {
-            security.check_build_tools().ok()?;
+            if security.check_build_tools().is_err() {
+                return Ok(None);
+            }
         }
         if !root.manifest.is_workspace() {
             continue;
         }
-        let ws = WorkspaceManager::load(ancestor).ok()?;
+        let ws = match WorkspaceManager::load(ancestor) {
+            Ok(ws) => ws,
+            Err(e) => return refused(e),
+        };
         let member = ws.members.iter().any(|m| canonical_dir(&m.path) == package);
-        return member.then_some(root);
+        return Ok(member.then_some(root));
     }
-    None
+    Ok(None)
+}
+
+/// Whether the `[workspace]` of `root`'s `cmod.toml`, which need not load
+/// as a manifest, lists the package in `package`.
+fn lists_member(root: &Path, package: &Path) -> bool {
+    let Some(table) = std::fs::read_to_string(root.join("cmod.toml"))
+        .ok()
+        .and_then(|content| content.parse::<toml::Table>().ok())
+    else {
+        return false;
+    };
+    let patterns = |key: &str| -> Vec<String> {
+        let list = table.get("workspace").and_then(|ws| ws.get(key));
+        list.and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect()
+    };
+    matched_member_dirs(root, &patterns("members"), &patterns("exclude"))
+        .is_ok_and(|dirs| dirs.iter().any(|(_, dir)| canonical_dir(dir) == package))
 }
 
 /// Whether the `cmod.toml` at `path` can be trusted as `reference`'s
@@ -920,12 +959,54 @@ mod tests {
             .unwrap();
         }
         let member = Config::load_package(&root.join("crates/a")).unwrap();
-        let ws = enclosing_workspace(&member).expect("the member's workspace");
+        let ws = enclosing_workspace(&member)
+            .unwrap()
+            .expect("the member's workspace");
         assert_eq!(canonical_dir(&ws.root), canonical_dir(root));
         let other = Config::load_package(&root.join("other")).unwrap();
-        assert!(enclosing_workspace(&other).is_none());
+        assert!(enclosing_workspace(&other).unwrap().is_none());
         let ws_root = Config::load_package(root).unwrap();
-        assert!(enclosing_workspace(&ws_root).is_none());
+        assert!(enclosing_workspace(&ws_root).unwrap().is_none());
+    }
+
+    /// ADR 0011, C4: a setting that is no longer accepted, in the workspace's
+    /// root or in another member, is an error in a member, not a reason to
+    /// use the member alone. A package that is not a member is used alone,
+    /// and so is a member whose workspace has any other error, as before.
+    #[test]
+    fn test_enclosing_workspace_reports_a_removed_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let package = |dir: &str, rest: &str| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            let name = if dir.is_empty() { "ws" } else { dir };
+            std::fs::write(
+                root.join(dir).join("cmod.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{rest}"),
+            )
+            .unwrap();
+        };
+        let members = "[workspace]\nmembers = [\"a\", \"b\"]\n";
+        package("a", "");
+        package("b", "");
+        package("other", "");
+        let member = Config::load_package(&root.join("a")).unwrap();
+        let other = Config::load_package(&root.join("other")).unwrap();
+
+        package("", &format!("{members}resolver = \"2\"\n"));
+        let err = enclosing_workspace(&member).err().unwrap().to_string();
+        assert!(err.contains("`[workspace] resolver`"), "{err}");
+        assert!(enclosing_workspace(&other).unwrap().is_none());
+
+        package("", members);
+        package("b", "[target.'cfg(target_os = \"darwin\")'.dependencies]\n");
+        let err = enclosing_workspace(&member).err().unwrap().to_string();
+        assert!(err.contains("write `target_os = \"macos\"`"), "{err}");
+        assert!(enclosing_workspace(&other).unwrap().is_none());
+
+        package("b", "");
+        package("", &format!("{members}memebrs = []\n"));
+        assert!(enclosing_workspace(&member).unwrap().is_none());
     }
 
     /// A workspace `cmod.toml` that is a link is not trusted: in a shared
@@ -948,7 +1029,7 @@ mod tests {
         )
         .unwrap();
         let member = Config::load_package(&root.join("a")).unwrap();
-        assert!(enclosing_workspace(&member).is_none());
+        assert!(enclosing_workspace(&member).unwrap().is_none());
     }
 
     fn setup_workspace() -> TempDir {
