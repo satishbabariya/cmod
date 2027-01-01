@@ -146,7 +146,7 @@ No special configuration is needed. This is the default when `framework` is omit
 
 ### Catch2
 
-Set `framework = "catch2"` and add Catch2 under `[dev-dependencies]` (by hand: `cmod add` writes `[dependencies]`):
+Set `framework = "catch2"` and add Catch2 as a dev-dependency with `cmod add --dev github.com/cmod-ecosystem/Catch2 --branch cmod-support`:
 
 ```toml
 [test]
@@ -169,7 +169,7 @@ TEST_CASE("addition works", "[math]") {
 
 ### GoogleTest
 
-Add GoogleTest as a dev-dependency, as for Catch2:
+Add GoogleTest as a dev-dependency with `cmod add --dev github.com/cmod-ecosystem/googletest --branch cmod-support`:
 
 ```toml
 [dev-dependencies]
@@ -198,7 +198,7 @@ Set `framework = "custom"` (or omit the field) for any other framework or hand-w
 
 ## Dev-Dependencies
 
-`[dev-dependencies]` lists packages only the tests use, such as a test framework or a helper library:
+`[dev-dependencies]` lists packages only the tests use, such as a test framework or a helper library. `cmod add --dev` adds one and `cmod remove --dev` removes it:
 
 ```toml
 [dev-dependencies]

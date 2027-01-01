@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`cmod add --dev` and `cmod remove --dev`** (#302). They write to `[dev-dependencies]` and update `cmod.lock`, as `cmod add` and `cmod remove` do for `[dependencies]`, so a test framework no longer has to be added to `cmod.toml` by hand: `cmod add --dev github.com/cmod-ecosystem/googletest --branch cmod-support`.
+
 ### Fixed
 
+- **`cmod remove` keeps a package another table still declares in `cmod.lock`.** A name that was in `[dependencies]` and also in a `[target.*.dependencies]` block or in `[build-dependencies]` lost its lock entry, so the next `--locked` command failed.
 - **`cmod test --coverage` counts the package's own code** (#303). Only the tests were instrumented, so the report showed the package's sources at 0% or not at all, whatever the tests ran. The package, its path dependencies and its workspace's members are now built with the coverage flags too, into `build/<profile>-coverage/`, so a coverage run and a plain build never use or rebuild each other's objects. Test binaries of a coverage run are there too; the profiles and `merged.profdata` stay in `build/<profile>/coverage/`. Git dependencies are not instrumented. `--coverage` with GCC or MSVC is refused before anything is built, instead of after the build.
 
 ## [0.1.0-beta.2] - 2026-12-16

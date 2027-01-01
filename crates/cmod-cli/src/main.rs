@@ -106,6 +106,10 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
 
+        /// Add to [dev-dependencies], which only `cmod test` uses
+        #[arg(long)]
+        dev: bool,
+
         /// Write the lock even when it changes code that runs at build time
         /// (a new commit of a fetched tool, or of a package that runs one)
         #[arg(long)]
@@ -116,6 +120,10 @@ enum Commands {
     Remove {
         /// Name of the dependency to remove
         name: String,
+
+        /// Remove from [dev-dependencies]
+        #[arg(long)]
+        dev: bool,
     },
 
     /// Resolve dependencies and generate/update the lockfile
@@ -592,6 +600,7 @@ fn main() {
             rev,
             path,
             features,
+            dev,
             allow_build_tools,
         } => commands::add::run(
             dep,
@@ -600,12 +609,13 @@ fn main() {
             rev,
             path,
             features,
+            dev,
             allow_build_tools,
             cli.locked,
             cli.offline,
             &shell,
         ),
-        Commands::Remove { name } => commands::remove::run(name, &shell),
+        Commands::Remove { name, dev } => commands::remove::run(name, dev, &shell),
         Commands::Resolve { allow_build_tools } => commands::resolve::run(
             cli.locked,
             cli.offline,
