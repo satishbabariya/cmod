@@ -26,6 +26,7 @@ Add a dependency.
 ```
 cmod add github.com/acme/math-core
 cmod add github.com/acme/math-core@^1.2
+cmod add --dev github.com/acme/test-utils
 ```
 
 ---
@@ -35,6 +36,7 @@ Remove a dependency.
 
 ```
 cmod remove math-core
+cmod remove --dev github.com/acme/test-utils
 ```
 
 ---

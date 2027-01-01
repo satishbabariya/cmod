@@ -179,9 +179,10 @@ cmod add <DEP> [OPTIONS]
 | `--rev <HASH>` | Pin to an exact Git revision |
 | `--path <PATH>` | Add as a local path dependency |
 | `--features <LIST>` | Features to enable (comma-separated) |
+| `--dev` | Add to `[dev-dependencies]`, which only `cmod test` uses |
 | `--allow-build-tools` | Write the lock even when adding changes code that runs at build time, as for `cmod resolve` |
 
-`cmod add` writes the entry to `[dependencies]` (`"*"` when no version is given), then resolves and writes `cmod.lock`. With `--branch` or `--rev`, a `@version` is recorded but not used to resolve: a pinned dependency resolves through its pin (see [Pinned dependencies](dependencies.md#pinned-dependencies-branch-rev-tag)).
+`cmod add` writes the entry to `[dependencies]`, or with `--dev` to [`[dev-dependencies]`](testing.md#dev-dependencies) (`"*"` when no version is given), then resolves and writes `cmod.lock`. With `--branch` or `--rev`, a `@version` is recorded but not used to resolve: a pinned dependency resolves through its pin (see [Pinned dependencies](dependencies.md#pinned-dependencies-branch-rev-tag)).
 
 **Examples:**
 
@@ -197,6 +198,9 @@ cmod add my-utils --path ./libs/utils
 
 # Add with features enabled
 cmod add "github.com/acme/lib@^1.0" --features simd,logging
+
+# Add a test framework, for `cmod test` only
+cmod add --dev github.com/cmod-ecosystem/googletest --branch cmod-support
 ```
 
 ### `cmod remove`
@@ -204,13 +208,19 @@ cmod add "github.com/acme/lib@^1.0" --features simd,logging
 Remove a dependency from `cmod.toml`.
 
 ```
-cmod remove <NAME>
+cmod remove <NAME> [OPTIONS]
 ```
 
-**Example:**
+| Argument/Option | Description |
+|-----------------|-------------|
+| `<NAME>` | Name of the dependency to remove |
+| `--dev` | Remove from `[dev-dependencies]` instead of `[dependencies]` |
+
+**Examples:**
 
 ```bash
 cmod remove "github.com/fmtlib/fmt"
+cmod remove --dev github.com/cmod-ecosystem/googletest
 ```
 
 ### `cmod resolve`
