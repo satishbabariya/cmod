@@ -87,7 +87,7 @@ Section 1 would otherwise keep each one until 0.2.0. They are:
 |---|---|
 | `[workspace] resolver`, `[compat] llvm`, `[compat] abi` (#249) | A load error that says to delete the key |
 | `target_os = "darwin"` in a `cfg(...)` | A load error that names `macos`. It does not silently stop matching: that would drop settings from a macOS build without a word. |
-| A vendored copy without a checksum file, or a vendored checkout with changed tracked files (#264) | An error from `cmod build` and `cmod verify` that names `cmod vendor --sync` |
+| A vendored copy with neither a checksum file nor `.git`, and a vendored git checkout whose tracked files have changed or cannot be checked (#264). A clean checkout of the locked commit stays accepted. | An error from `cmod build` and `cmod verify` that names `cmod vendor --sync` |
 
 They become errors in `v0.1.0-rc.1`, not in a beta: ADR 0010 promises that
 every later beta accepts what a beta accepted. Each has then warned in at
@@ -104,7 +104,7 @@ least one beta.
 | C3 | Linux arm64 runs every release. | An Ecosystem workflow leg on `ubuntu-24.04-arm` with Clang 18 runs the release binary's ecosystem check. |
 | C4 | Nothing deprecated is left (section 3). | Unit tests: each row of section 3's table is an error with the message it describes. |
 | C5 | Upgrading from any beta keeps a project building. | `release-smoke.sh` makes a project with each beta's published binary, not only the previous release's, and builds it `--locked` with the new one. `tests/upgrade.rs` loads every beta's fixture. A project that uses something section 3 makes an error is the one exception, and the 0.1.0 release notes say so. |
-| C6 | 0.1.0 is a release candidate that passed. | 0.1.0 is cut from the last `v0.1.0-rc.N`'s commit, with only the version, CHANGELOG, README and blog changed. That candidate passed every gate before and after its tag. |
+| C6 | 0.1.0 is a release candidate that passed. | 0.1.0 is cut from the last `v0.1.0-rc.N`'s commit, with only the version, CHANGELOG, README, blog and that candidate's upgrade fixture changed. That candidate passed every gate before and after its tag. |
 
 ### 5. Not criteria
 

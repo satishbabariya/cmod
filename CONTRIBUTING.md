@@ -134,6 +134,8 @@ Releases follow a branch + changelog pattern (maintainers only):
      On Linux it needs Clang 18 or later with libc++ (Ubuntu:
      `clang-18 libc++-18-dev libc++abi-18-dev`), or GCC 15 (`gcc` and the
      `gcc:15` image); CI runs it with MSVC too.
+   - `scripts/generator-smoke.sh target/release/cmod clang`: templates, a tool
+     step and their rebuilds (ADR 0006). CI runs it on debug builds only.
    - Windows, and the other platforms again: run the `check` workflow of
      [cmod-ecosystem/llvm-tblgen](https://github.com/cmod-ecosystem/llvm-tblgen)
      with `cmod_ref` set to the commit to be tagged. It builds cmod from that
