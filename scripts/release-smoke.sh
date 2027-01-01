@@ -8,10 +8,11 @@
 # Usage: scripts/release-smoke.sh <path-to-cmod> <expected-version>
 #   e.g. scripts/release-smoke.sh target/release/cmod 0.1.0-alpha.10
 #
-# Needs git, network access to github.com (the previous release, from this
-# clone's tags or origin's, is installed with install.sh to check an
-# upgrade; or set CMOD_PREVIOUS=vX.Y.Z), and a Clang that builds C++20
-# modules with its clang-scan-deps (CXX and SCAN_DEPS, or on PATH).
+# Needs git, curl, network access to github.com (the previous release and
+# every beta, from this clone's tags and origin's, are installed with
+# install.sh to check an upgrade; CMOD_PREVIOUS=vX.Y.Z names another
+# previous release), and a Clang that builds C++20 modules with its
+# clang-scan-deps (CXX and SCAN_DEPS, or on PATH).
 # cmake and ninja are optional (the CMake export check is skipped without
 # them), and so is clang-format (cmod fmt is skipped without it).
 #
@@ -104,33 +105,53 @@ grep -q 'did you mean `type`' build.log || { cat build.log; fail "no suggestion 
 echo "ok: an unknown table, or key in a table, in cmod.toml is refused"
 cd "$WORK"
 
-step "a project made by the previous release builds unchanged (ADR 0010, B2)"
-# The newest release tag before this version, or CMOD_PREVIOUS (a tag).
-# `sort -V` orders 0.1.0-alpha.9 before 0.1.0-alpha.10, but would put a
-# final 0.1.0 before its pre-releases: set CMOD_PREVIOUS there.
-# A shallow clone (CI's checkout) has no tags: then origin's.
+# The release tags up to this version, oldest first, from this clone and
+# from origin: a clone can lack the newest, and CI's has none. `sort -V`
+# orders alpha.9 before alpha.10; the suffix puts a final 0.1.0 after its
+# pre-releases.
 release_tags() {
-  local tags
-  tags=$(git -C "$REPO" tag --list 'v[0-9]*')
-  [ -n "$tags" ] || tags=$(git -C "$REPO" ls-remote --tags --refs origin \
-    | sed -n 's|.*refs/tags/\(v[0-9].*\)$|\1|p')
-  printf '%s\n' "$tags"
+  local origin_tags
+  origin_tags=$(git -C "$REPO" ls-remote --tags --refs origin 'v[0-9]*') || return 1
+  { git -C "$REPO" tag --list 'v[0-9]*'
+    printf '%s\n' "$origin_tags" | sed -n 's|.*refs/tags/||p'
+    echo "v$VERSION"
+  } | sed '/-/!s/$/-zfinal/' | sort -V | uniq | sed 's/-zfinal$//' \
+    | awk -v cur="v$VERSION" '!past {print} $0 == cur {past=1}'
 }
-PREV=${CMOD_PREVIOUS:-$(release_tags | sort -V \
-  | awk -v cur="v$VERSION" '$0 == cur {exit} {last=$0} END {print last}')}
+TAGS=$(release_tags) || fail "could not list origin's release tags"
+PREV=${CMOD_PREVIOUS:-$(printf '%s\n' "$TAGS" | awk -v cur="v$VERSION" '$0 != cur {last=$0} END {print last}')}
 [ -n "$PREV" ] || fail "no release before $VERSION in this clone's or origin's tags: set CMOD_PREVIOUS"
-# Installed into this HOME, as a user upgrading would have it.
-sh "$REPO/install.sh" --version "$PREV" > install-prev.log 2>&1 \
-  || { cat install-prev.log; fail "could not install $PREV"; }
-OLD=$HOME/.cmod/bin/cmod
-case "$("$OLD" --version)" in
-  *"${PREV#v}"*) ;;
-  *) fail "$OLD is not $PREV" ;;
-esac
-mkdir upgrade && cd upgrade
-"$OLD" init
-"$OLD" add github.com/cmod-ecosystem/json --branch cmod-support
-cat > src/main.cpp <<'CPP'
+# Every beta, and the previous release whatever it is. This version's own
+# beta counts once it is published: between releases main still has its
+# version, and a project made by it must build with main.
+UPGRADE_FROM=$PREV
+for tag in $(printf '%s\n' "$TAGS" | grep -E '^v[0-9.]+-beta\.[0-9]+$' || true); do
+  [ "$tag" != "$PREV" ] || continue
+  # Only a 404 means that: after any other answer, installing it decides.
+  if [ "$tag" = "v$VERSION" ] && [ "$(curl -sI -o /dev/null -w '%{http_code}' \
+    "https://github.com/satishbabariya/cmod/releases/download/$tag/checksums-$tag.sha256")" = 404 ]; then
+    echo "== skipped: an upgrade from $tag, the version under test (not published)"
+    continue
+  fi
+  UPGRADE_FROM="$UPGRADE_FROM $tag"
+done
+
+# A subshell, with a HOME of its own: one release's cache must not supply
+# what another's project needs.
+upgrade_from() ( # upgrade_from <tag>
+  from=$1
+  export HOME=$WORK/upgrade-$from/home
+  mkdir -p "$HOME"
+  cd "$WORK/upgrade-$from"
+  # Installed into this HOME, as a user upgrading would have it.
+  sh "$REPO/install.sh" --version "$from" > install.log 2>&1 \
+    || { cat install.log; fail "could not install $from"; }
+  OLD=$HOME/.cmod/bin/cmod
+  [ "$(run_out "$OLD" --version)" = "cmod ${from#v}" ] || fail "$OLD is not $from"
+  mkdir upgrade && cd upgrade
+  "$OLD" init
+  "$OLD" add github.com/cmod-ecosystem/json --branch cmod-support
+  cat > src/main.cpp <<'CPP'
 #include <cstdio>
 #include <nlohmann/json.hpp>
 import local.upgrade;
@@ -140,19 +161,23 @@ int main() {
     return 0;
 }
 CPP
-"$OLD" build
-expect "$PREV builds it" "42" "$(run_out "$OLD" run -q)"
-cp cmod.lock lock.before
-cp cmod.toml toml.before
-# Then the new cmod, in the same tree and build directory: --locked accepts
-# the old lock, and neither build rewrites the lock or the manifest.
-"$CMOD" --locked build
-expect "$VERSION builds $PREV's project --locked" "42" "$(run_out "$CMOD" --locked run -q)"
-"$CMOD" build
-cmp -s cmod.lock lock.before || { diff lock.before cmod.lock || true; fail "$VERSION rewrote $PREV's cmod.lock"; }
-cmp -s cmod.toml toml.before || { diff toml.before cmod.toml || true; fail "$VERSION rewrote $PREV's cmod.toml"; }
-echo "ok: $PREV's cmod.lock and cmod.toml are left as they were"
-cd "$WORK"
+  "$OLD" build
+  expect "$from builds it" "42" "$(run_out "$OLD" run -q)"
+  cp cmod.lock lock.before
+  cp cmod.toml toml.before
+  # Then the new cmod, in the same tree and build directory: --locked accepts
+  # the old lock, and neither build rewrites the lock or the manifest.
+  "$CMOD" --locked build
+  expect "$VERSION builds $from's project --locked" "42" "$(run_out "$CMOD" --locked run -q)"
+  "$CMOD" build
+  cmp -s cmod.lock lock.before || { diff lock.before cmod.lock || true; fail "$VERSION rewrote $from's cmod.lock"; }
+  cmp -s cmod.toml toml.before || { diff toml.before cmod.toml || true; fail "$VERSION rewrote $from's cmod.toml"; }
+  echo "ok: $from's cmod.lock and cmod.toml are left as they were"
+)
+for tag in $UPGRADE_FROM; do
+  step "a project made by $tag builds unchanged (ADR 0010, B2; ADR 0011, C5)"
+  upgrade_from "$tag"
+done
 
 step "a workspace"
 cp -R "$REPO/examples/workspace" ws && cd ws

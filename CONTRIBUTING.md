@@ -119,8 +119,8 @@ Releases follow a branch + changelog pattern (maintainers only):
    and do not tag if any check fails:
    - `scripts/release-smoke.sh target/release/cmod X.Y.Z`: init, build, run,
      a git dependency, a lockfile and a manifest table from a newer cmod
-     (refused, ADR 0010), a project made by the previous release (built
-     unchanged, ADR 0010), a workspace, tests, code generators with and
+     (refused, ADR 0010), a project made by the previous release and by each
+     beta (built unchanged, ADR 0010 and 0011), a workspace, tests, code generators with and
      without consent, and the CMake export, from empty directories with a
      fresh HOME.
    - `scripts/ecosystem-check.sh target/release/cmod`: every
@@ -157,8 +157,8 @@ Releases follow a branch + changelog pattern (maintainers only):
    `crates/cmod-core/tests/fixtures/upgrade/0.1.0-alpha.18/README.md` and
    commit the `cmod.toml` and `cmod.lock` they write, unedited, under
    `tests/fixtures/upgrade/X.Y.Z/`, in a pull request. `release-smoke.sh`
-   checks the upgrade from the previous release itself: it installs that
-   release from this clone's tags (or `CMOD_PREVIOUS`).
+   checks the upgrade itself: it installs the previous release (or
+   `CMOD_PREVIOUS`) and every beta, and builds a project made by each.
 
 ## RFCs
 
