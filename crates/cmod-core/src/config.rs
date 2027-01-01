@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::error::CmodError;
 use crate::manifest::{Build, Manifest};
 use crate::shell::Verbosity;
-use crate::types::Profile;
+use crate::types::{sanitize_package_name_for_path, Profile};
 
 /// Global context for a cmod session.
 ///
@@ -314,6 +314,23 @@ impl Config {
             .map(|l| l.exclude.clone())
             .unwrap_or_default()
     }
+}
+
+/// Find a dependency on disk, checking `vendor/` first, then `build/deps/`.
+///
+/// Both directories name a package's directory after it with path
+/// separators replaced (`github.com_user_repo`), as `cmod vendor` and the
+/// resolver write it. `vendor/github.com/user/repo`, laid out by hand, is
+/// found too.
+pub fn find_dep_on_disk(vendor_dir: &Path, deps_dir: &Path, pkg_name: &str) -> Option<PathBuf> {
+    let sanitized = sanitize_package_name_for_path(pkg_name);
+    [
+        vendor_dir.join(&sanitized),
+        vendor_dir.join(pkg_name),
+        deps_dir.join(&sanitized),
+    ]
+    .into_iter()
+    .find(|path| path.exists())
 }
 
 #[cfg(test)]

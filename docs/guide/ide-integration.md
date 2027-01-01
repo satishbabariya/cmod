@@ -22,6 +22,8 @@ The server communicates via JSON-RPC over stdin/stdout, following the LSP specif
 | Diagnostics | `textDocument/publishDiagnostics` | Import errors, manifest validation, build errors |
 | Code Actions | `textDocument/codeAction` | Quick fixes for missing imports, syntax errors |
 
+Imports are checked against, and completed with, the modules the sources of your package and its dependencies declare, such as `sm.vec` from `github.com/cmod-ecosystem/maths`. A dependency's sources are on disk after the first `cmod build` or `cmod vendor`; until then its modules are not offered, and an import that no package declares is not reported, since it may be one of them.
+
 ## Custom cmod Methods
 
 | Method | Direction | Description |

@@ -1007,22 +1007,7 @@ pub fn remote_cache_client(
     client
 }
 
-/// Find a dependency on disk, checking `vendor/` first, then `build/deps/`.
-///
-/// Both directories name a package's directory after it with path
-/// separators replaced (`github.com_user_repo`), as `cmod vendor` and the
-/// resolver write it. `vendor/github.com/user/repo`, laid out by hand, is
-/// found too.
-pub fn find_dep_on_disk(vendor_dir: &Path, deps_dir: &Path, pkg_name: &str) -> Option<PathBuf> {
-    let sanitized = sanitize_package_name_for_path(pkg_name);
-    [
-        vendor_dir.join(&sanitized),
-        vendor_dir.join(pkg_name),
-        deps_dir.join(&sanitized),
-    ]
-    .into_iter()
-    .find(|path| path.exists())
-}
+pub use cmod_core::config::find_dep_on_disk;
 
 /// The file `cmod vendor` writes in each package it vendors: the commit it
 /// exported and the SHA-256 of every file, so a build can tell the vendored

@@ -2430,10 +2430,20 @@ pub fn extract_module_name_from_content(content: &str) -> Result<Option<String>,
 /// Returns the imported module (or partition) names, e.g. `["base", ":detail"]`.
 /// Skips comments, the global module fragment, and module declarations.
 pub fn extract_imports_from_content(content: &str) -> Vec<String> {
+    extract_import_lines(content)
+        .into_iter()
+        .map(|(_, name)| name)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The imports [`extract_imports_from_content`] finds, each with its line
+/// (from 0), and `import ;` too, as an empty name.
+pub fn extract_import_lines(content: &str) -> Vec<(usize, String)> {
     let mut imports = Vec::new();
     let mut in_block_comment = false;
 
-    for line in content.lines() {
+    for (number, line) in content.lines().enumerate() {
         let trimmed = line.trim();
 
         if in_block_comment {
@@ -2472,10 +2482,7 @@ pub fn extract_imports_from_content(content: &str) -> Vec<String> {
                 .filter_map(|stop| after_import.find(stop))
                 .min()
                 .unwrap_or(after_import.len());
-            let name = after_import[..end].trim();
-            if !name.is_empty() {
-                imports.push(name.to_string());
-            }
+            imports.push((number, after_import[..end].trim().to_string()));
         }
     }
 

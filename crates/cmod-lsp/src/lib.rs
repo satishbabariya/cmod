@@ -9,4 +9,5 @@
 
 pub mod completion;
 pub mod diagnostics;
+pub mod modules;
 pub mod server;
