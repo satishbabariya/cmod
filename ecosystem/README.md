@@ -37,7 +37,7 @@ modules (`CXX`, and `SCAN_DEPS` for `clang-scan-deps`).
 `ECOSYSTEM_COMPILER=gcc` switches the programs to GCC, and
 `ECOSYSTEM_COMPILER=msvc` to MSVC: run it from Git Bash inside a Visual
 Studio developer environment, where `cl`, `link` and `lib` are on `PATH`.
-The `Ecosystem` workflow runs every program on Linux (Clang 18), macOS
+The `Ecosystem` workflow runs every program on Linux x86-64 and arm64 (Clang 18), macOS
 (LLVM Clang) and Windows (MSVC).
 
 Abseil and protobuf link on macOS only with cmod 0.1.0-alpha.12 or later:

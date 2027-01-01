@@ -32,15 +32,15 @@ cmod defaults to Clang and uses `clang-scan-deps` for module dependency discover
 
 ## Supported Platforms
 
-These are the platforms and toolchains the release gates build and run on every release (ADR 0010, section 4):
+These are the platforms and toolchains the release gates build and run on every release (ADR 0010, section 4, and ADR 0011, section 2):
 
-| | Linux x86-64 | macOS arm64 | Windows x86-64 |
-|---|---|---|---|
-| Clang | 18 or later (ecosystem gate on 18) | Homebrew LLVM, as the gate installs it | — |
-| GCC | 14 or later; `import std` needs 15 | — | — |
-| MSVC | — | — | Visual Studio 18 (19.5x) |
+| | Linux x86-64 | Linux arm64 | macOS arm64 | Windows x86-64 |
+|---|---|---|---|---|
+| Clang | 18 or later (ecosystem gate on 18) | 18 or later (ecosystem gate on 18) | Homebrew LLVM, as the gate installs it | — |
+| GCC | 14 or later; `import std` needs 15 | — | — | — |
+| MSVC | — | — | — | Visual Studio 18 (19.5x) |
 
-The gates are `scripts/release-smoke.sh`, `scripts/import-std-smoke.sh`, the ecosystem check (a program built against each [cmod-ecosystem](https://github.com/cmod-ecosystem) port from a new project) and the llvm-tblgen port's `check` workflow (see `CONTRIBUTING.md`, Releases). Release binaries are also published for Linux arm64, Linux musl, macOS x86-64 and Windows arm64; no gate runs them yet.
+The gates are `scripts/release-smoke.sh`, `scripts/import-std-smoke.sh`, the ecosystem check (a program built against each [cmod-ecosystem](https://github.com/cmod-ecosystem) port from a new project) and the llvm-tblgen port's `check` workflow (see `CONTRIBUTING.md`, Releases). On Linux arm64 the gate is the ecosystem check. Release binaries are also published for Linux musl, macOS x86-64 and Windows arm64; no gate runs them yet.
 
 ## C++ Standard
 

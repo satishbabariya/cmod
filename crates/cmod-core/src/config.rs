@@ -45,6 +45,13 @@ pub struct Config {
     /// Skip build cache lookups.
     pub no_cache: bool,
 
+    /// Compile the package's own code with coverage instrumentation
+    /// (`cmod test --coverage`), into a build directory of its own
+    /// ([`Config::build_dir`]), so instrumented and plain objects never mix.
+    /// Set for the root, its path dependencies and workspace members, never
+    /// for a git dependency or a host build.
+    pub coverage: bool,
+
     /// Set when the package is built as a host tool (ADR 0006): the
     /// `<triple>-<compiler>` directory under `build/host/` the build writes
     /// to ([`Config::build_dir`]), whatever the profile. `None` for a build
@@ -139,6 +146,7 @@ impl Config {
             enabled_features: Vec::new(),
             no_default_features: false,
             no_cache: false,
+            coverage: false,
             host: None,
             host_dir: None,
             host_cxx: None,
@@ -147,8 +155,8 @@ impl Config {
         })
     }
 
-    /// Build output directory: `build/<profile>`, or for a host build
-    /// (ADR 0006) `build/host/<triple>-<compiler>` (see [`Config::host`]),
+    /// Build output directory: `build/<profile>`, `build/<profile>-coverage`
+    /// with [`Config::coverage`], or for a host build (ADR 0006) `build/host/<triple>-<compiler>` (see [`Config::host`]),
     /// or [`Config::host_dir`] when it is set.
     pub fn build_dir(&self) -> PathBuf {
         if let Some(dir) = &self.host_dir {
@@ -157,17 +165,38 @@ impl Config {
         if let Some(host) = &self.host {
             return self.root.join("build").join("host").join(host);
         }
-        let profile_name = match self.profile {
-            Profile::Debug => "debug",
-            Profile::Release => "release",
+        let profile_name = match (self.profile, self.coverage) {
+            (Profile::Debug, false) => "debug",
+            (Profile::Release, false) => "release",
+            (Profile::Debug, true) => "debug-coverage",
+            (Profile::Release, true) => "release-coverage",
         };
         self.root.join("build").join(profile_name)
     }
 
+    /// Where `cmod test --coverage` writes its profiles and the merged one:
+    /// `build/<profile>/coverage`, or `build/<profile>/<member>/coverage`
+    /// for a workspace member, when `self` is the workspace root's.
+    pub fn coverage_report_dir(&self, member: Option<&str>) -> PathBuf {
+        let profile_name = match self.profile {
+            Profile::Debug => "debug",
+            Profile::Release => "release",
+        };
+        let mut dir = self.root.join("build").join(profile_name);
+        if let Some(member) = member {
+            dir.push(member);
+        }
+        dir.join("coverage")
+    }
+
     /// The directory this build writes the package's `[[generate]]`
-    /// outputs to: `gen/include` under [`Config::build_dir`]. For a build
-    /// for the target that is [`crate::manifest::generated_include_dir`].
+    /// outputs to: [`crate::manifest::generated_include_dir`] for a build
+    /// for the target, with or without coverage (the headers are the same),
+    /// and `gen/include` under [`Config::build_dir`] for a host build.
     pub fn generated_include_dir(&self) -> PathBuf {
+        if self.host_dir.is_none() && self.host.is_none() {
+            return crate::manifest::generated_include_dir(&self.root, self.profile);
+        }
         self.build_dir().join("gen").join("include")
     }
 
@@ -385,6 +414,27 @@ version = "0.1.0"
             config.generated_include_dir(),
             crate::manifest::generated_include_dir(tmp.path(), Profile::Release)
         );
+
+        // A coverage build has a directory of its own, and shares the
+        // generated headers and the documented report directory.
+        config.coverage = true;
+        assert_eq!(
+            config.build_dir(),
+            tmp.path().join("build/release-coverage")
+        );
+        assert_eq!(
+            config.generated_include_dir(),
+            crate::manifest::generated_include_dir(tmp.path(), Profile::Release)
+        );
+        assert_eq!(
+            config.coverage_report_dir(None),
+            tmp.path().join("build/release/coverage")
+        );
+        assert_eq!(
+            config.coverage_report_dir(Some("core")),
+            tmp.path().join("build/release/core/coverage")
+        );
+        config.coverage = false;
 
         // A host build (ADR 0006) writes under build/host/, whatever the
         // profile, and so do its generated headers.

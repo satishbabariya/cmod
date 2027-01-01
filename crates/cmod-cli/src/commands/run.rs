@@ -63,6 +63,7 @@ pub fn run(
         false,
         vec![],
         None,
+        false,
     )?;
 
     // For workspace projects, resolve the target member binary

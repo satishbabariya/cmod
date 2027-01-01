@@ -1983,6 +1983,7 @@ fn collect_path_deps_of(
 
         let mut dep_config = Config::load_package(&dep_path)?;
         dep_config.profile = config.profile;
+        dep_config.coverage = config.coverage;
         // A host build's path dependencies are built for the host too, each
         // under its own `build/host/` (ADR 0006).
         dep_config.host = config.host.clone();

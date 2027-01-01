@@ -656,6 +656,7 @@ fn main() {
                 distributed,
                 workers,
                 report.clone(),
+                false,
             )
             .map(|()| {
                 if let Some(report) = &report {

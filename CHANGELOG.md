@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Linux arm64 is a supported platform** (ADR 0011, #311). The release binary for `aarch64-unknown-linux-gnu` was published but never run by a release check. The Ecosystem workflow now has a Linux arm64 leg with Clang 18, which builds and runs a program against every cmod-ecosystem port, with cmod built from the branch before a release and with the published binary after it.
 - **`cmod add --dev` and `cmod remove --dev`** (#302). They write to `[dev-dependencies]` and update `cmod.lock`, as `cmod add` and `cmod remove` do for `[dependencies]`, so a test framework no longer has to be added to `cmod.toml` by hand: `cmod add --dev github.com/cmod-ecosystem/googletest --branch cmod-support`.
 
 ### Fixed
@@ -17,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cmod lsp` knows the modules a dependency provides.** It compared an import with the keys of `[dependencies]`, so `import sm.vec;` from `github.com/cmod-ecosystem/maths` was reported as "not found in dependencies" in a project that builds, and completion offered `github.com/cmod-ecosystem/maths;`, which is not C++. The package's own other modules, its partitions (`import :part;`) and any import followed by a comment were reported too. The server now reads the modules from the sources of the package, or of every workspace member, and of the packages they use, where a build finds them. An import is reported only when all of them could be read: while a dependency is not fetched yet, nothing is. `export import` is checked and completed like `import`.
 - **`cmod lsp` completes an import as a whole.** Partitions are offered as `:part`, in files of their own module, the only place C++ accepts them. The completion replaces the whole dotted name (`import sm.` became `import sm.sm.vec;` in editors that end a word at a dot) and adds no second semicolon.
 - **`cmod lsp` shows a problem in `cmod.toml` on its line**, not on the first, and warns about the deprecated keys `cmod build` warns about.
+- **`cmod test --coverage` counts the package's own code** (#303). Only the tests were instrumented, so the report showed the package's sources at 0% or not at all, whatever the tests ran. The package, its path dependencies and its workspace's members are now built with the coverage flags too, into `build/<profile>-coverage/`, so a coverage run and a plain build never use or rebuild each other's objects. Test binaries of a coverage run are there too; the profiles and `merged.profdata` stay in `build/<profile>/coverage/`. Git dependencies are not instrumented. `--coverage` with GCC or MSVC is refused before anything is built, instead of after the build.
+
+### Internal
+
+- **The release gate checks an upgrade from every beta** (#311, C5). `scripts/release-smoke.sh` made a project with the previous release only. It now makes one with each published beta too, and builds it with the new cmod, `--locked` and not: `cmod.lock` and `cmod.toml` must come out byte for byte.
 
 ## [0.1.0-beta.2] - 2026-12-16
 

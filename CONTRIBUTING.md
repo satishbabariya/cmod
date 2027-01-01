@@ -119,21 +119,23 @@ Releases follow a branch + changelog pattern (maintainers only):
    and do not tag if any check fails:
    - `scripts/release-smoke.sh target/release/cmod X.Y.Z`: init, build, run,
      a git dependency, a lockfile and a manifest table from a newer cmod
-     (refused, ADR 0010), a project made by the previous release (built
-     unchanged, ADR 0010), a workspace, tests, code generators with and
+     (refused, ADR 0010), a project made by the previous release and by each
+     beta (built unchanged, ADR 0010 and 0011), a workspace, tests, code generators with and
      without consent, and the CMake export, from empty directories with a
      fresh HOME.
    - `scripts/ecosystem-check.sh target/release/cmod`: every
      [cmod-ecosystem](https://github.com/cmod-ecosystem) port added to a new
      project, with a program that must print what `ecosystem/*/expected.txt`
      says (see `ecosystem/README.md`). Run the `Ecosystem` workflow on the
-     release branch too: it runs the same check on Linux, macOS and Windows
-     (MSVC), with cmod built from the branch.
+     release branch too: it runs the same check on Linux (x86-64 and
+     arm64), macOS and Windows (MSVC), with cmod built from the branch.
    - `scripts/import-std-smoke.sh target/release/cmod clang` (ADR 0009): a
      library module and programs that import `std`, built once and linked.
      On Linux it needs Clang 18 or later with libc++ (Ubuntu:
      `clang-18 libc++-18-dev libc++abi-18-dev`), or GCC 15 (`gcc` and the
      `gcc:15` image); CI runs it with MSVC too.
+   - `scripts/generator-smoke.sh target/release/cmod clang`: templates, a tool
+     step and their rebuilds (ADR 0006). CI runs it on debug builds only.
    - Windows, and the other platforms again: run the `check` workflow of
      [cmod-ecosystem/llvm-tblgen](https://github.com/cmod-ecosystem/llvm-tblgen)
      with `cmod_ref` set to the commit to be tagged. It builds cmod from that
@@ -148,7 +150,7 @@ Releases follow a branch + changelog pattern (maintainers only):
      dependency, one by path and one by git from a user-depth directory.
 4. Tag `vX.Y.Z` on `main` — the tag triggers the `Release` workflow, which
    builds and publishes multi-platform binaries. Then install the published
-   binary with `install.sh` and run the first two checks again. Run the
+   binary with `install.sh` and run the scripts in step 3 again. Run the
    `Ecosystem` workflow and the llvm-tblgen `check` workflow again with
    `cmod_version` set to the tag: on Windows both install cmod with the
    README's PowerShell steps.
@@ -157,8 +159,8 @@ Releases follow a branch + changelog pattern (maintainers only):
    `crates/cmod-core/tests/fixtures/upgrade/0.1.0-alpha.18/README.md` and
    commit the `cmod.toml` and `cmod.lock` they write, unedited, under
    `tests/fixtures/upgrade/X.Y.Z/`, in a pull request. `release-smoke.sh`
-   checks the upgrade from the previous release itself: it installs that
-   release from this clone's tags (or `CMOD_PREVIOUS`).
+   checks the upgrade itself: it installs the previous release (or
+   `CMOD_PREVIOUS`) and every beta, and builds a project made by each.
 
 ## RFCs
 
