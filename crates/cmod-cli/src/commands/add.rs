@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use cmod_core::config::Config;
@@ -7,7 +8,8 @@ use cmod_core::manifest::{Dependency, DetailedDependency, Manifest};
 use cmod_core::shell::Shell;
 use cmod_resolver::Resolver;
 
-/// Run `cmod add <dep>` — add a dependency.
+/// Run `cmod add <dep>` — add a dependency, to `[dev-dependencies]` with
+/// `dev` (#302).
 ///
 /// Adding re-resolves with the lock: when that changes code run at build
 /// time (ADR 0006 section 9), neither the manifest nor the lock is written
@@ -20,6 +22,7 @@ pub fn run(
     rev: Option<String>,
     path: Option<String>,
     features: Vec<String>,
+    dev: bool,
     allow_build_tools: bool,
     _locked: bool,
     offline: bool,
@@ -41,7 +44,7 @@ pub fn run(
 
     // Check if dependency already exists
     let mut previous = None;
-    if let Some(existing) = config.manifest.dependencies.get(&dep_key) {
+    if let Some(existing) = declared(&mut config.manifest, dev).get(&dep_key) {
         let new_version = version_constraint.as_deref();
         let existing_version = existing.version_req();
 
@@ -53,7 +56,7 @@ pub fn run(
                 new_version.unwrap_or("*")
             ));
             // Remove the old entry so resolver can re-add
-            previous = config.manifest.dependencies.remove(&dep_key);
+            previous = declared(&mut config.manifest, dev).remove(&dep_key);
         } else {
             shell.status(
                 "Unchanged",
@@ -128,13 +131,10 @@ pub fn run(
 
     let mut lockfile = match &workspace {
         None => {
-            if config.manifest.dependencies.contains_key(&dep_key) {
+            if declared(&mut config.manifest, dev).contains_key(&dep_key) {
                 return Err(CmodError::DependencyAlreadyExists { name: dep_key });
             }
-            config
-                .manifest
-                .dependencies
-                .insert(dep_key.clone(), dependency);
+            declared(&mut config.manifest, dev).insert(dep_key.clone(), dependency);
             // The lock keeps the package's `[dev-dependencies]` (#256)
             let manifest = super::resolve::resolution_manifest(&config)?;
             let lockfile = resolver.resolve(&manifest, existing_lock.as_ref(), false, false)?;
@@ -145,21 +145,18 @@ pub fn run(
                 allow_build_tools,
                 shell,
             )?;
-            config.manifest.save_dependencies(&config.manifest_path)?;
+            save(&config, dev)?;
             lockfile
         }
         Some(root) => {
-            if config.manifest.dependencies.contains_key(&dep_key) {
+            if declared(&mut config.manifest, dev).contains_key(&dep_key) {
                 return Err(CmodError::DependencyAlreadyExists { name: dep_key });
             }
             // The workspace is resolved from the members' manifests on
             // disk: write this one, and put it back if the lock is refused.
             let before = std::fs::read(&config.manifest_path)?;
-            config
-                .manifest
-                .dependencies
-                .insert(dep_key.clone(), dependency);
-            config.manifest.save_dependencies(&config.manifest_path)?;
+            declared(&mut config.manifest, dev).insert(dep_key.clone(), dependency);
+            save(&config, dev)?;
             let resolved = Config::load_package(root).and_then(|ws| {
                 super::common::enter_workspace_root(&ws, shell)?;
                 let manifest = super::resolve::resolution_manifest(&ws)?;
@@ -184,13 +181,32 @@ pub fn run(
     };
     lockfile.save(&lockfile_path)?;
 
+    let table = if dev { " to [dev-dependencies]" } else { "" };
     if let Some(pkg) = lockfile.find_package(&dep_key) {
-        shell.status("Adding", format!("'{}' v{}", dep_key, pkg.version));
+        shell.status("Adding", format!("'{}' v{}{}", dep_key, pkg.version, table));
     } else {
-        shell.status("Adding", format!("'{}'", dep_key));
+        shell.status("Adding", format!("'{}'{}", dep_key, table));
     }
 
     Ok(())
+}
+
+/// The manifest's `[dev-dependencies]` with `dev`, else `[dependencies]`.
+fn declared(manifest: &mut Manifest, dev: bool) -> &mut BTreeMap<String, Dependency> {
+    if dev {
+        &mut manifest.dev_dependencies
+    } else {
+        &mut manifest.dependencies
+    }
+}
+
+/// Write the table [`declared`] names to the package's `cmod.toml`.
+fn save(config: &Config, dev: bool) -> Result<(), CmodError> {
+    if dev {
+        config.manifest.save_dev_dependencies(&config.manifest_path)
+    } else {
+        config.manifest.save_dependencies(&config.manifest_path)
+    }
 }
 
 /// Parse a dependency specifier like `github.com/fmtlib/fmt@^10.2`.

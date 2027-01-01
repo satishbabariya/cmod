@@ -187,8 +187,8 @@ Key data flows:
 
 | Command | Description |
 |---|---|
-| `cmod add <dep>[@version]` | Add a dependency |
-| `cmod remove <name>` | Remove a dependency |
+| `cmod add [--dev] <dep>[@version]` | Add a dependency (`--dev`: to `[dev-dependencies]`) |
+| `cmod remove [--dev] <name>` | Remove a dependency |
 | `cmod resolve` | Resolve dependencies and generate/update lockfile |
 | `cmod update [name] [--patch]` | Update dependencies |
 | `cmod deps [--tree] [--why <name>]` | Inspect the dependency graph |

@@ -512,6 +512,122 @@ fn test_e2e_add_and_remove_keep_the_manifest_as_written() {
     );
 }
 
+/// `--dev` (#302): `cmod add` and `cmod remove` change `[dev-dependencies]`
+/// and the lock, and leave `[dependencies]` and the rest as written.
+#[test]
+fn test_e2e_add_and_remove_dev_dependency() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let written = "# The app.\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                   [dependencies]\nmylib = { path = \"./libs/mylib\" } # shipped\n";
+    fs::write(root.join("cmod.toml"), written).unwrap();
+    write_lib_package(&root.join("libs/mylib"), "mylib");
+    write_lib_package(&root.join("libs/checker"), "checker");
+    let manifest = || fs::read_to_string(root.join("cmod.toml")).unwrap();
+    let locked = |name: &str| {
+        fs::read_to_string(root.join("cmod.lock"))
+            .unwrap()
+            .contains(&format!("name = \"{name}\""))
+    };
+    let covered = || run_cmod(root, &["--locked", "resolve"]).status.success();
+
+    let out = run_cmod(
+        root,
+        &["add", "--dev", "checker", "--path", "./libs/checker"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("to [dev-dependencies]"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        manifest(),
+        format!("{written}\n[dev-dependencies]\nchecker = {{ path = \"./libs/checker\" }}\n")
+    );
+    assert!(locked("checker") && locked("mylib") && covered());
+
+    // Again with a new version and a feature: the source is kept
+    let out = run_cmod(
+        root,
+        &["add", "--dev", "checker@^0.1", "--features", "fast"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let changed = manifest();
+    assert!(
+        changed.contains(
+            "checker = { version = \"^0.1\", path = \"./libs/checker\", features = [\"fast\"] }"
+        ),
+        "{changed}"
+    );
+
+    // In both tables a name must be one requirement: nothing is written
+    let lock = fs::read_to_string(root.join("cmod.lock")).unwrap();
+    let out = run_cmod(root, &["add", "checker@^2", "--path", "./libs/checker"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(manifest(), changed);
+    assert_eq!(fs::read_to_string(root.join("cmod.lock")).unwrap(), lock);
+
+    // Each command looks in its own table, and names the other
+    for (args, hint) in [
+        (vec!["remove", "checker"], "cmod remove --dev checker"),
+        (vec!["remove", "--dev", "mylib"], "cmod remove mylib"),
+    ] {
+        let out = run_cmod(root, &args);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains(hint), "{}", stderr(&out));
+        assert_eq!(manifest(), changed);
+    }
+
+    let out = run_cmod(root, &["remove", "--dev", "checker"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(manifest(), format!("{written}\n[dev-dependencies]\n"));
+    assert!(!locked("checker") && locked("mylib") && covered());
+
+    // In both tables, removing one keeps the package locked for the other
+    let out = run_cmod(root, &["add", "--dev", "mylib", "--path", "./libs/mylib"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run_cmod(root, &["remove", "--dev", "mylib"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(locked("mylib") && covered());
+}
+
+/// `cmod remove` keeps the lock entry of a name `[target.*.dependencies]`
+/// or `[build-dependencies]` still declares.
+#[test]
+fn test_e2e_remove_keeps_what_another_table_locks() {
+    for table in ["target.'cfg(unix)'.dependencies", "build-dependencies"] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        // A build-dependency must be a program
+        fs::create_dir_all(root.join("mylib")).unwrap();
+        fs::write(
+            root.join("mylib/cmod.toml"),
+            "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\n\n[build]\ntype = \"binary\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("cmod.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\nmylib = {{ path = \"mylib\" }}\n\n\
+                 [{table}]\nmylib = {{ path = \"mylib\" }}\n"
+            ),
+        )
+        .unwrap();
+        for args in [
+            &["resolve"][..],
+            &["remove", "mylib"][..],
+            &["--locked", "resolve"][..],
+        ] {
+            let out = run_cmod(root, args);
+            assert!(out.status.success(), "{table}: {args:?}: {}", stderr(&out));
+        }
+        let lock = fs::read_to_string(root.join("cmod.lock")).unwrap();
+        assert!(lock.contains("name = \"mylib\""), "{table}: {lock}");
+    }
+}
+
 #[test]
 fn test_e2e_remove_nonexistent_fails() {
     let tmp = TempDir::new().unwrap();
@@ -1464,6 +1580,27 @@ fn test_e2e_lockfile_commands_use_the_workspace_lockfile() {
     let out = run_cmod(&member, &["remove", "alib"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!locked("alib"));
+
+    // A member's dev-dependency (#302) is locked at the root too, and one
+    // the workspace's lock cannot hold leaves the manifest as it was
+    let out = run_cmod(&member, &["add", "--dev", "alib", "--path", "../a"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let manifest = fs::read_to_string(member.join("cmod.toml")).unwrap();
+    assert!(
+        manifest.contains("[dev-dependencies]\nalib = { path = \"../a\" }"),
+        "{manifest}"
+    );
+    assert!(locked("alib") && locked("clib") && covered());
+    assert!(!member.join("cmod.lock").exists());
+    let out = run_cmod(&member, &["add", "--dev", "clib", "--path", "../a"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(member.join("cmod.toml")).unwrap(),
+        manifest
+    );
+    let out = run_cmod(&member, &["remove", "--dev", "alib"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!locked("alib") && locked("clib") && covered());
 }
 
 /// A build run inside a workspace member uses the workspace's `cmod.lock`
