@@ -114,7 +114,19 @@ pub enum CmodError {
     Other(String),
 }
 
+/// What a manifest error says about a setting cmod once accepted and now
+/// refuses (ADR 0011, C4).
+pub(crate) const NO_LONGER_ACCEPTED: &str = "is no longer accepted";
+
 impl CmodError {
+    /// Whether this refuses a manifest for a setting earlier releases
+    /// accepted with a warning (ADR 0011, C4). Code that goes on without a
+    /// manifest it cannot read reports this one instead: that manifest was
+    /// in use until the upgrade.
+    pub fn is_removed_setting(&self) -> bool {
+        matches!(self, CmodError::InvalidManifest { reason } if reason.contains(NO_LONGER_ACCEPTED))
+    }
+
     /// Return the process exit code for this error category.
     pub fn exit_code(&self) -> i32 {
         match self {

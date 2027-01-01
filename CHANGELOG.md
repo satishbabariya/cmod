@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Settings that only warned in the betas are now errors (ADR 0011, section 3, #311). Nothing else changes. If cmod stops with one of these after an upgrade, the message says what to change.
+
+### Changed
+
+- **`[workspace] resolver`, `[compat] llvm` and `[compat] abi` are refused** (#249). A manifest that sets one fails to load: delete the key, which never did anything. `cmod init --workspace` wrote `resolver = "2"` before 0.1.0-alpha.22.
+- **`target_os = "darwin"` in a `cfg(...)` is refused.** It matched macOS with a warning. Write `target_os = "macos"`.
+- **A vendored copy cmod cannot check stops `cmod build` and fails `cmod verify`** (#264). That is a directory under `vendor/` with neither `.cmod-checksum.json` nor `.git`, or a vendored git checkout whose tracked files were changed or cannot be read. `cmod vendor --sync` vendors the package again. A clean checkout of the locked commit is still accepted.
+- A command run in a workspace member reports such a setting in the workspace's `cmod.toml`, or in another member's, as an error. It does not go on with the member alone, which would give it a `cmod.lock` of its own.
+
 ## [0.1.0-beta.3] - 2027-01-01
 
 The third beta adds `cmod add --dev` and `cmod remove --dev`, and fixes more of `cmod test`: `--coverage` counts the package's own code, and tests are built with the package's `stdlib` and `sysroot`. `cmod lsp` knows the modules a dependency provides, so it no longer reports valid imports. Linux arm64 is a supported platform, checked before each release. The next release, 0.1.0-rc.1, turns deprecation warnings into errors (ADR 0011).

@@ -483,7 +483,7 @@ pub enum Refusal {
 /// on disk, only as that commit: a git checkout's HEAD must be the locked
 /// commit and its origin (the URL it was cloned from) the locked
 /// repository, and a vendored copy must be the locked commit
-/// ([`super::common::verify_vendored`]). A checkout moved to another commit
+/// ([`super::common::verify_vendored_commit`]). A checkout moved to another commit
 /// (by a refused `cmod update`, or by hand) never runs under the consent
 /// given to the locked one. Anything else fails closed: a package not
 /// locked, a lock entry that does not say what the walk found, a checkout
@@ -521,7 +521,7 @@ pub fn consent(
 
 /// Check that `dir`, the checkout or vendored copy of `locked`, is its
 /// locked `commit`: a git checkout's HEAD, and a vendored copy's checksums
-/// ([`super::common::verify_vendored`]). Returns the URL a git checkout
+/// ([`super::common::verify_vendored_commit`]). Returns the URL a git checkout
 /// was cloned from, if it says; or why it is not the locked commit.
 fn checkout_as_locked(
     locked: &LockedPackage,
@@ -555,7 +555,7 @@ fn checkout_as_locked(
         }
         origin = cmod_resolver::git::checkout_origin(&repo);
     }
-    super::common::verify_vendored(locked, dir).map_err(|e| e.to_string())?;
+    super::common::verify_vendored_commit(locked, dir).map_err(|e| e.to_string())?;
     Ok(origin)
 }
 
@@ -2132,6 +2132,12 @@ mod tests {
                 step("gen")
             ),
         );
+        // Not a git checkout, so vendored as far as the checks can tell.
+        std::fs::write(
+            checkout.join(super::super::common::VENDOR_CHECKSUM_FILE),
+            serde_json::json!({ "commit": COMMIT, "files": {} }).to_string(),
+        )
+        .unwrap();
         let list = entries
             .iter()
             .map(|e| format!("\"{e}\""))
@@ -2310,6 +2316,7 @@ mod tests {
         entries: &[&str],
     ) -> (Config, Lockfile, PathBuf, git2::Repository, String) {
         let (config, mut lock, checkout) = consenting_app(t, entries);
+        std::fs::remove_file(checkout.join(super::super::common::VENDOR_CHECKSUM_FILE)).unwrap();
         let repo = git2::Repository::init(&checkout).unwrap();
         let commit = commit_all(&repo, "v1");
         let g = lock.find_package("github.com/acme/g").unwrap().clone();

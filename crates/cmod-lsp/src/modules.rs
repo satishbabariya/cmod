@@ -373,7 +373,7 @@ fn project(root: &Path) -> Option<(Config, Vec<(Manifest, PathBuf)>)> {
             .map(|m| (m.manifest, m.path));
         return Some((config, std::iter::once(own).chain(members).collect()));
     }
-    let Some(workspace) = enclosing_workspace(&config) else {
+    let Some(workspace) = enclosing_workspace(&config).ok()? else {
         return Some((config, vec![own]));
     };
     // The workspace's view of the member has its `workspace = true`

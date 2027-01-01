@@ -186,36 +186,36 @@ fn validate_lockfile(
 
             let deps_dir = config.deps_dir();
             for pkg in &lockfile.packages {
-                if pkg.hash.is_none() {
-                    if pkg.source.as_deref() == Some("git") {
-                        warnings.push(format!(
-                            "package '{}' has no content hash; re-run `cmod resolve`",
-                            pkg.name
-                        ));
-                    }
-                    continue;
+                if pkg.hash.is_none() && pkg.source.as_deref() == Some("git") {
+                    warnings.push(format!(
+                        "package '{}' has no content hash; re-run `cmod resolve`",
+                        pkg.name
+                    ));
                 }
 
-                let Some(repo_path) =
-                    super::common::find_dep_on_disk(&config.vendor_dir(), &deps_dir, &pkg.name)
-                else {
-                    shell.verbose("Skipping", format!("{} — not checked out", pkg.name));
-                    continue;
-                };
-
                 // A vendored copy has no repository: its files are checked
-                // against the checksums `cmod vendor` recorded.
-                if !repo_path.starts_with(&deps_dir) {
-                    warnings.extend(super::common::vendored_checkout_changes(pkg, &repo_path));
-                    match super::common::verify_vendored(pkg, &repo_path) {
-                        Ok(None) => {
+                // against the checksums `cmod vendor` recorded, with or
+                // without a content hash in the lockfile.
+                let on_disk =
+                    super::common::find_dep_on_disk(&config.vendor_dir(), &deps_dir, &pkg.name);
+                if let Some(dir) = on_disk.as_ref().filter(|d| !d.starts_with(&deps_dir)) {
+                    match super::common::verify_vendored(pkg, dir) {
+                        Ok(()) => {
                             shell.verbose("Verified", format!("{} — vendored copy OK", pkg.name))
                         }
-                        Ok(Some(warning)) => warnings.push(warning),
                         Err(e) => errors.push(e.to_string()),
                     }
                     continue;
                 }
+
+                if pkg.hash.is_none() {
+                    continue;
+                }
+
+                let Some(repo_path) = on_disk else {
+                    shell.verbose("Skipping", format!("{} — not checked out", pkg.name));
+                    continue;
+                };
 
                 match super::common::modified_tracked_files(&repo_path) {
                     Ok(modified) if !modified.is_empty() => errors.push(format!(

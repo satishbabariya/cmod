@@ -1320,32 +1320,6 @@ impl Resolver {
             }
         }
 
-        // Check for mixed ABI (itanium + msvc) in the dependency graph
-        if let Some(compat) = project_compat {
-            if let Some(ref project_abi_variant) = compat.abi {
-                let project_abi_str = format!("{:?}", project_abi_variant).to_lowercase();
-                for pkg in &lockfile.packages {
-                    // Flag cross-ABI dependencies based on target platform hints
-                    let is_msvc_dep = pkg.name.contains("msvc") || pkg.name.contains("windows");
-                    let is_itanium_dep = pkg.name.contains("linux") || pkg.name.contains("darwin");
-
-                    if project_abi_str == "msvc" && is_itanium_dep {
-                        warnings.push(AbiWarning {
-                            package: pkg.name.clone(),
-                            reason: "potential ABI mismatch: itanium-style dep in MSVC project"
-                                .to_string(),
-                        });
-                    } else if project_abi_str == "itanium" && is_msvc_dep {
-                        warnings.push(AbiWarning {
-                            package: pkg.name.clone(),
-                            reason: "potential ABI mismatch: MSVC-style dep in itanium project"
-                                .to_string(),
-                        });
-                    }
-                }
-            }
-        }
-
         warnings
     }
 }

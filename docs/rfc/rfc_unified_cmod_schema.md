@@ -237,7 +237,7 @@ capabilities = ["lint", "diagnostics"]  # What the plugin may do
 - `[ide]`: IDE integration (RFC-0010). Experimental (ADR 0010): nothing reads it yet
 - `[abi]`: ABI metadata for BMI distribution. Experimental (ADR 0010): nothing reads it yet
 
-`[compat] llvm`, `[compat] abi` and `[workspace] resolver` are deprecated (#249): nothing reads them, a manifest that sets one loads with a warning, and a later release refuses them.
+`[compat] llvm`, `[compat] abi` and `[workspace] resolver` are no longer accepted (#249, ADR 0011): nothing ever read them, and a manifest that sets one fails to load, with an error that says to delete it.
 - `[plugins]`: Plugin system (RFC-0018)
 
 ## Target Keys: `cfg(...)`
@@ -266,8 +266,8 @@ as there are too many targets to list: a misspelled value (`target_os =
 
 So `target_arch = "aarch64"` and `target_os = "macos"` match
 `arm64-apple-darwin`, the default triple on Apple Silicon.
-`target_os = "darwin"` still matches macOS triples, with a deprecation
-warning, and will stop matching in a later release.
+`target_os = "darwin"` is an error when the manifest is loaded, which names
+`macos` (ADR 0011).
 
 Config keys come from the build:
 
@@ -907,7 +907,7 @@ outputs = ["AArch64GenAsmWriter.inc"]
 Existing configurations will be automatically upgraded:
 - Old `[package]` sections remain valid
 - New sections are added as needed
-- Deprecated fields generate warnings but continue to work
+- A deprecated field warns before a later release refuses it (ADR 0010, ADR 0011)
 
 ## Implementation Notes
 
