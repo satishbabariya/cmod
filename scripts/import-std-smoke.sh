@@ -2,7 +2,7 @@
 # ADR 0009: a library module and the program using it both `import std;`.
 # The standard library module is compiled once, the program runs, a second
 # build compiles and links nothing, and compile_commands.json names the
-# module's BMI.
+# module's BMI. With Clang, a test that imports std passes `cmod test`.
 #
 # Usage: scripts/import-std-smoke.sh <path-to-cmod> <clang|gcc|msvc>
 #   clang off macOS needs libc++ (the script sets stdlib = "libc++");
@@ -133,4 +133,19 @@ cd "$dir/app3"
 out=$(./build/debug/app3 | tr -d '\r')
 echo "$out"
 [ "$out" = "hello and c++17 5" ] || { echo "::error::unexpected output: $out"; exit 1; }
+# A test that imports std links the library's objects and the std module, so
+# it must be built with the same stdlib (#314).
+if [ "$COMPILER" = clang ]; then
+  mkdir -p "$dir/greet/tests"
+  cat > "$dir/greet/tests/test_greet.cpp" <<'CPP'
+import std;
+import local.greet;
+int main() {
+    std::vector<std::string> v{greet("tests")};
+    return v.front() == "hello tests" ? 0 : 1;
+}
+CPP
+  cd "$dir/greet"
+  "$CMOD" test
+fi
 echo "import std smoke passed ($COMPILER)"

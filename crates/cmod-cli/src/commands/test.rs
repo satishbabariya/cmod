@@ -925,8 +925,9 @@ fn epoch_millis() -> u64 {
 }
 
 /// The compiler backend that builds test binaries: `[toolchain] compiler`,
-/// the C++ standard, the profile and the target triple. Nothing else from
-/// `[build]` reaches test compiles, as before tests went through the backend.
+/// the C++ standard, the standard library, the sysroot, the profile and the
+/// target triple, as the package is built with. Nothing from `[build]`
+/// reaches test compiles, as before tests went through the backend.
 fn test_backend(config: &Config) -> Result<Box<dyn CompilerBackend>, CmodError> {
     let toolchain = config.manifest.toolchain.as_ref();
     let compiler = toolchain
@@ -938,6 +939,8 @@ fn test_backend(config: &Config) -> Result<Box<dyn CompilerBackend>, CmodError> 
             .unwrap_or_else(|| "20".to_string()),
         profile: config.profile,
         target: Some(super::build::build_triple(config)),
+        stdlib: toolchain.and_then(|tc| tc.stdlib.clone()),
+        sysroot: toolchain.and_then(|tc| tc.sysroot.clone()),
         ..Default::default()
     };
     make_backend(compiler, &backend_cfg)
@@ -2358,6 +2361,45 @@ mod tests {
                 "/p/build/obj/lib.o",
             ]
         );
+    }
+
+    // #314: a test links the package's objects and the `std` module, so it
+    // is built against the same standard library and sysroot as they are.
+    // GCC drives libstdc++ only and takes no `-stdlib=`.
+    #[test]
+    fn test_command_uses_the_toolchain_stdlib_and_sysroot() {
+        for (compiler, takes_stdlib) in [("clang", true), ("gcc", false)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = project_with_compiler(tmp.path(), compiler);
+            let toolchain = config.manifest.toolchain.as_mut().unwrap();
+            toolchain.stdlib = Some("libc++".to_string());
+            toolchain.sysroot = Some(PathBuf::from("/sdk"));
+            let cmd = test_backend(&config)
+                .unwrap()
+                .test_binary_command(&TestBinary {
+                    source: Path::new("/p/tests/main.cpp"),
+                    output: &tmp.path().join("test_main"),
+                    bmis: &[],
+                    flags: &[],
+                    objects: &[],
+                    libs: &Default::default(),
+                })
+                .unwrap();
+            let args = args_of(&cmd);
+            assert_eq!(
+                args.contains(&"-stdlib=libc++".to_string()),
+                takes_stdlib,
+                "{}: {:?}",
+                compiler,
+                args
+            );
+            assert!(
+                args.contains(&"--sysroot=/sdk".to_string()),
+                "{}: {:?}",
+                compiler,
+                args
+            );
+        }
     }
 
     #[test]
