@@ -117,6 +117,14 @@ A path is relative to the manifest that declares it. A git dependency can use it
 cmod add "github.com/acme/lib@^1.0" --features simd,logging
 ```
 
+### For tests only
+
+```bash
+cmod add --dev github.com/cmod-ecosystem/googletest --branch cmod-support
+```
+
+`--dev` writes to `[dev-dependencies]` and works with every option above. See [Dev-Dependencies](testing.md#dev-dependencies).
+
 ## Lockfiles
 
 ### What is `cmod.lock`?
@@ -236,6 +244,7 @@ Displays transitive dependency version conflicts.
 
 ```bash
 cmod remove "github.com/fmtlib/fmt"
+cmod remove --dev github.com/cmod-ecosystem/googletest   # from [dev-dependencies]
 ```
 
 ### Detect and remove unused

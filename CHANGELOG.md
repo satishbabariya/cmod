@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`cmod add --dev` and `cmod remove --dev`** (#302). They write to `[dev-dependencies]` and update `cmod.lock`, as `cmod add` and `cmod remove` do for `[dependencies]`, so a test framework no longer has to be added to `cmod.toml` by hand: `cmod add --dev github.com/cmod-ecosystem/googletest --branch cmod-support`.
+
+### Fixed
+
+- **`cmod remove` keeps a package another table still declares in `cmod.lock`.** A name that was in `[dependencies]` and also in a `[target.*.dependencies]` block or in `[build-dependencies]` lost its lock entry, so the next `--locked` command failed.
+
 ### Internal
 
 - **The release gate checks an upgrade from every beta** (#311, C5). `scripts/release-smoke.sh` made a project with the previous release only. It now makes one with each published beta too, and builds it with the new cmod, `--locked` and not: `cmod.lock` and `cmod.toml` must come out byte for byte.
