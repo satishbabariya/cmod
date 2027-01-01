@@ -13,7 +13,7 @@ The first release candidate for 0.1.0. Settings that only warned in the betas ar
 
 ### Changed
 
-- **`[workspace] resolver`, `[compat] llvm` and `[compat] abi` are refused** (#249). A manifest that sets one fails to load: delete the key, which never did anything. `cmod init --workspace` wrote `resolver = "2"` before 0.1.0-alpha.22.
+- **`[workspace] resolver`, `[compat] llvm` and `[compat] abi` are refused** (#249). A manifest that sets one fails to load: delete the key, which never did anything. `cmod init --workspace` wrote `resolver = "2"` before 0.1.0-alpha.22. A dependency's `cmod.toml` is held to the same rules, so one that sets such a key must drop it too.
 - **`target_os = "darwin"` in a `cfg(...)` is refused.** It matched macOS with a warning. Write `target_os = "macos"`.
 - **A vendored copy cmod cannot check stops `cmod build` and fails `cmod verify`** (#264). That is a directory under `vendor/` with neither `.cmod-checksum.json` nor `.git`, or a vendored git checkout whose tracked files were changed or cannot be read. `cmod vendor --sync` vendors the package again. A clean checkout of the locked commit is still accepted.
 - A command run in a workspace member reports such a setting in the workspace's `cmod.toml`, or in another member's, as an error. It does not go on with the member alone, which would give it a `cmod.lock` of its own.
