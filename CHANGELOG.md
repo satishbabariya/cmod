@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Settings that only warned in the betas are now errors (ADR 0011, section 3, #311). Nothing else changes. If cmod stops with one of these after an upgrade, the message says what to change.
+## [0.1.0-rc.1] - 2027-01-01
+
+The first release candidate for 0.1.0. Settings that only warned in the betas are now errors (ADR 0011, section 3, #311), and nothing else changes. A project made with `cmod init` by any beta builds unchanged. If cmod stops with one of these errors after an upgrade, the message says what to change. The one most likely to appear is `resolver = "2"` in the `[workspace]` table of a workspace made before 0.1.0-alpha.22: delete the line. If no bug turns up, 0.1.0 is this release with a new version number.
 
 ### Changed
 
