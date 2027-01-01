@@ -1,8 +1,8 @@
 # ADR 0011: What cmod needs before 0.1.0
 
-- Status: Proposed
-- Date: 2026-12-15
-- Issue: to be opened when accepted
+- Status: Accepted
+- Date: 2027-01-01
+- Issue: #311
 
 ## Context
 
