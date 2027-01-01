@@ -26,6 +26,7 @@ pub fn create_member_config(
         enabled_features: parent_config.enabled_features.clone(),
         no_default_features: parent_config.no_default_features,
         no_cache: parent_config.no_cache,
+        coverage: parent_config.coverage,
         host: None,
         host_dir: None,
         host_cxx: None,

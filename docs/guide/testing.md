@@ -81,7 +81,7 @@ cmod test [TESTNAME] [OPTIONS]
 | `--no-fail-fast` | | Continue running remaining tests after a failure (default: stop on first failure). |
 | `--timeout <SECS>` | | Per-test timeout in seconds, overriding `[test].timeout`. Default `0`: use `[test].timeout`, else no timeout. |
 | `--package <NAME>` | `-p` | In a workspace, run tests for a specific member only. |
-| `--coverage` | | Instrument test builds for code coverage and generate a report. |
+| `--coverage` | | Instrument the tests and the package for code coverage and generate a report. |
 | `--sanitize <LIST>` | | Enable sanitizers (comma-separated): `address`, `undefined`, `thread`, `memory`. |
 | `--format <FMT>` | | Output format: `human` (default), `json`, `junit`, `tap`. |
 
@@ -241,7 +241,7 @@ Both filters can be combined. A test must match both to be selected.
 
 ## Incremental Test Builds
 
-cmod records what built each test binary in `build/<profile>/.cmod-test-state.json`. On the next `cmod test`, a test is compiled again only when one of these changed:
+cmod records what built each test binary in `build/<profile>/.cmod-test-state.json` (`build/<profile>-coverage/` with `--coverage`). On the next `cmod test`, a test is compiled again only when one of these changed:
 
 - the test source, or a header it includes (reported by the compiler's dependency file, as in `cmod build`);
 - the module interfaces (BMIs) and objects it links, so a change to the package rebuilds every test;
@@ -288,7 +288,7 @@ The summary at the end has a line per member and a total:
 
 ## Coverage
 
-The `--coverage` flag instruments test builds with source-based code coverage (LLVM profile instrumentation). After tests complete, cmod runs `llvm-profdata` and `llvm-cov` to produce a report.
+The `--coverage` flag instruments the tests and the package's own code with source-based code coverage (LLVM profile instrumentation). After tests complete, cmod runs `llvm-profdata` and `llvm-cov` to produce a report.
 
 ```bash
 cmod test --coverage
@@ -297,14 +297,21 @@ cmod test --coverage --release
 
 Workflow under the hood:
 
-1. Add `-fprofile-instr-generate -fcoverage-mapping` to the test compiles.
+1. Build the package, its path dependencies and, in a workspace, its members with `-fprofile-instr-generate -fcoverage-mapping`, into `build/<profile>-coverage/` instead of `build/<profile>/`, then the tests with the same flags. The plain build is left as it was, and the next coverage run rebuilds only what changed. Instrumented objects are not stored in the build cache.
 2. Empty `build/<profile>/coverage/profiles/`, then run the test binaries, each with `LLVM_PROFILE_FILE` set to `build/<profile>/coverage/profiles/<test binary name, less .exe>-%p.profraw` (`%p` is the process ID), so no test overwrites another's profile and no earlier run's is merged. An `LLVM_PROFILE_FILE` you set yourself is replaced.
 3. Merge the profiles: `llvm-profdata merge -sparse -o build/<profile>/coverage/merged.profdata build/<profile>/coverage/profiles/*.profraw`.
 4. Report over every test binary: `llvm-cov report <first test binary> -object <each other test binary> -instr-profile=build/<profile>/coverage/merged.profdata`.
 
-The coverage summary is printed to stdout. When the tests write no profile, cmod warns that there is no report. In a workspace, each member gets its own report, under `build/<profile>/<member>/coverage/`. A function defined the same way in several test binaries, such as each test's `main`, is counted once with the runs of all of them added up, so the report can show it run in a binary that never ran it. The package's own sources are compiled by `cmod build`, without coverage instrumentation, so the report counts the code compiled into the tests themselves (#303).
+The coverage summary is printed to stdout. When the tests write no profile, cmod warns that there is no report. In a workspace, each member gets its own report, under `build/<profile>/<member>/coverage/`. A function defined the same way in several test binaries, such as each test's `main`, is counted once with the runs of all of them added up, so the report can show it run in a binary that never ran it.
 
-**Requirements:** `compiler = "clang"` (cmod refuses `--coverage` with GCC and MSVC), and `llvm-profdata` and `llvm-cov` of the same LLVM release: cmod uses those next to the compiler (named like it, `llvm-profdata-18` beside `clang++-18`, or next to the binary the compiler links to) when they are there, and those on `PATH` otherwise.
+What the report counts:
+
+- The package's own sources, module interfaces included, whether or not a test uses them. A source that defines `main` is left out, since tests do not link it.
+- The sources of path dependencies and of the workspace members it uses. A source file of a static library among these that no test needs is not linked, so it is missing from the report instead of shown at 0%.
+- The tests themselves.
+- Not the sources of git dependencies, which are built without instrumentation. Their inline code compiled into yours is counted.
+
+**Requirements:** `compiler = "clang"` (cmod refuses `--coverage` with GCC and MSVC) with its profile runtime (`libclang-rt-18-dev` for Clang 18 on Debian and Ubuntu), and `llvm-profdata` and `llvm-cov` of the same LLVM release: cmod uses those next to the compiler (named like it, `llvm-profdata-18` beside `clang++-18`, or next to the binary the compiler links to) when they are there, and those on `PATH` otherwise.
 
 ## Sanitizers
 

@@ -127,10 +127,11 @@ pub trait CompilerBackend: Send + Sync {
         })
     }
 
-    /// Flags that instrument a test binary for `cmod test --coverage`, or
-    /// `None` when cmod cannot produce a coverage report for this backend.
+    /// Flags that instrument code for `cmod test --coverage`
+    /// ([`coverage_flags`]), or `None` when cmod cannot produce a coverage
+    /// report for this backend.
     fn coverage_flags(&self) -> Option<Vec<String>> {
-        None
+        coverage_flags(&self.kind())
     }
 
     /// Headers the last successful compile of `source` into `obj_output`
@@ -483,6 +484,18 @@ pub struct BackendConfig {
     /// beside the driver): `HOST_SCAN_DEPS` for a host build (ADR 0006
     /// section 5). Other families have no separate scanner and ignore it.
     pub scan_deps_path: Option<PathBuf>,
+}
+
+/// Flags that instrument code for `cmod test --coverage` with `compiler`, or
+/// `None` when cmod cannot produce a coverage report with it.
+pub fn coverage_flags(compiler: &cmod_core::types::Compiler) -> Option<Vec<String>> {
+    match compiler {
+        cmod_core::types::Compiler::Clang => Some(vec![
+            "-fprofile-instr-generate".to_string(),
+            "-fcoverage-mapping".to_string(),
+        ]),
+        _ => None,
+    }
 }
 
 /// Construct a compiler backend for the requested compiler family.
@@ -841,13 +854,6 @@ impl CompilerBackend for ClangBackend {
             targets_apple(self.target.as_deref()),
         ));
         Ok(cmd)
-    }
-
-    fn coverage_flags(&self) -> Option<Vec<String>> {
-        Some(vec![
-            "-fprofile-instr-generate".to_string(),
-            "-fcoverage-mapping".to_string(),
-        ])
     }
 
     fn fingerprint(&self) -> String {
