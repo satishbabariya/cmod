@@ -831,13 +831,20 @@ impl CompilerBackend for ClangBackend {
     }
 
     fn test_binary_command(&self, test: &TestBinary<'_>) -> Result<Command, CmodError> {
-        // Only the standard and the target, not common_flags(): this is the
-        // command line `cmod test` built by hand before #112, plus the
-        // depfile that lets an unchanged test skip its compile.
+        // What the package's objects and BMIs must agree on with the test
+        // (standard, standard library, target, sysroot), not
+        // common_flags(): the profile and `[build]` flags do not reach
+        // tests. The depfile lets an unchanged test skip its compile.
         let mut cmd = Command::new(&self.clang_path);
         cmd.arg(format!("-std=c++{}", self.cxx_standard));
+        if let Some(ref stdlib) = self.stdlib {
+            cmd.arg(format!("-stdlib={}", stdlib));
+        }
         if let Some(ref target) = self.target {
             cmd.arg(format!("--target={}", target));
+        }
+        if let Some(ref sysroot) = self.sysroot {
+            cmd.arg(format!("--sysroot={}", sysroot.display()));
         }
         cmd.args(
             test.bmis
