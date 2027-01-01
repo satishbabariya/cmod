@@ -3170,6 +3170,40 @@ fn test_e2e_vendor_sync() {
     );
 }
 
+/// A path dependency is not vendored, and does not stop `cmod vendor`;
+/// `--sync` leaves a directory in `vendor/` that cmod did not make.
+#[test]
+fn test_e2e_vendor_with_a_path_dependency() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    init_project(root, "vendorpath");
+    fs::create_dir_all(root.join("vendor/utils")).unwrap();
+    init_project(&root.join("vendor/utils"), "my_utils");
+    let manifest = fs::read_to_string(root.join("cmod.toml")).unwrap();
+    fs::write(
+        root.join("cmod.toml"),
+        manifest.replace(
+            "[dependencies]",
+            "[dependencies]\nmy_utils = { path = \"vendor/utils\" }",
+        ),
+    )
+    .unwrap();
+    let output = run_cmod(root, &["resolve"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(fs::read_to_string(root.join("cmod.lock"))
+        .unwrap()
+        .contains("path:vendor/utils"));
+
+    for args in [&["vendor"][..], &["vendor", "--sync"]] {
+        let output = run_cmod(root, args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert!(root.join("vendor/utils/cmod.toml").is_file(), "{args:?}");
+        assert!(!root.join("vendor/my_utils").exists(), "{args:?}");
+        let config = fs::read_to_string(root.join("vendor/config.toml")).unwrap();
+        assert!(!config.contains("my_utils"), "{args:?}: {config}");
+    }
+}
+
 /// `cmod vendor` writes the locked commit's files, which an `--offline`
 /// build then uses without fetching anything; a vendored file changed
 /// afterwards stops the build until `cmod vendor` restores it.

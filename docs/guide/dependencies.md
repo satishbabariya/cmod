@@ -276,7 +276,9 @@ To re-synchronize vendored deps with the lockfile (re-exporting every package an
 cmod vendor --sync
 ```
 
-Without `--sync`, packages already vendored at their locked commit and unchanged are kept.
+Without `--sync`, packages already vendored at their locked commit and unchanged are kept. `--sync` replaces every vendored package, so changes made in one are lost, and removes the copies `cmod vendor` made of packages that are no longer in `cmod.lock`. It warns about any other directory in `vendor/` and leaves it.
+
+Path dependencies are not vendored: they are used where they are, which may be in `vendor/` itself.
 
 ## Feature Flags
 

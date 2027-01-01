@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::Path;
 
 use cmod_core::config::Config;
@@ -7,7 +8,9 @@ use cmod_core::lockfile::Lockfile;
 use cmod_core::shell::Shell;
 use cmod_core::types::{is_acceptable_package_name, sanitize_package_name_for_path};
 
-use super::common::{sha256_hex, verify_vendored, VendorChecksum, VENDOR_CHECKSUM_FILE};
+use super::common::{
+    is_path_package, sha256_hex, verify_vendored, VendorChecksum, VENDOR_CHECKSUM_FILE,
+};
 
 /// Run `cmod vendor` — vendor dependencies for offline builds.
 pub fn run(sync: bool, offline: bool, shell: &Shell) -> Result<(), CmodError> {
@@ -22,7 +25,7 @@ pub fn run(sync: bool, offline: bool, shell: &Shell) -> Result<(), CmodError> {
     if sync {
         shell.status("Syncing", "vendor directory...");
         if vendor_dir.exists() {
-            remove_stale_entries(&vendor_dir, &lockfile)?;
+            remove_stale_entries(&vendor_dir, &lockfile, shell)?;
         }
     }
 
@@ -42,6 +45,12 @@ pub fn run(sync: bool, offline: bool, shell: &Shell) -> Result<(), CmodError> {
             });
         }
 
+        // A path dependency is used where it is, in the project's own tree.
+        if is_path_package(pkg) {
+            shell.verbose("Skipping", format!("{} (path dependency)", pkg.name));
+            continue;
+        }
+
         let safe_component = sanitize_package_name_for_path(&pkg.name);
         let pkg_dir = vendor_dir.join(&safe_component);
 
@@ -59,9 +68,6 @@ pub fn run(sync: bool, offline: bool, shell: &Shell) -> Result<(), CmodError> {
         match source {
             "git" => {
                 vendor_git_dep(&config, pkg, &pkg_dir, shell)?;
-            }
-            "path" => {
-                vendor_path_dep(pkg, &pkg_dir, shell)?;
             }
             _ => {
                 shell.warn(format!(
@@ -272,38 +278,44 @@ fn make_executable(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Vendor a path-sourced dependency by symlinking or copying.
-fn vendor_path_dep(
-    pkg: &cmod_core::lockfile::LockedPackage,
-    dest: &Path,
+/// Remove the copies `cmod vendor` made of packages that are no longer in
+/// the lockfile. They are told by their [`VENDOR_CHECKSUM_FILE`]: any other
+/// directory in `vendor/` may be the user's own, such as a path dependency,
+/// and is left with a warning, as is a copy a path dependency now names.
+fn remove_stale_entries(
+    vendor_dir: &Path,
+    lockfile: &Lockfile,
     shell: &Shell,
 ) -> Result<(), CmodError> {
-    shell.verbose("Linking", format!("{} (path dep)", pkg.name));
-    std::fs::create_dir_all(dest)?;
-    std::fs::write(
-        dest.join(".cmod-path-dep"),
-        format!("source = path\nname = {}\n", pkg.name),
-    )?;
-    Ok(())
-}
-
-/// Remove vendored entries that are no longer in the lockfile.
-fn remove_stale_entries(vendor_dir: &Path, lockfile: &Lockfile) -> Result<(), CmodError> {
-    let locked_names: std::collections::HashSet<String> = lockfile
-        .packages
+    let (paths, vendored): (Vec<_>, Vec<_>) =
+        lockfile.packages.iter().partition(|p| is_path_package(p));
+    let locked_names: BTreeSet<String> = vendored
         .iter()
         .map(|p| sanitize_package_name_for_path(&p.name))
         .collect();
+    // By every component, since a path dependency's path is relative to the
+    // manifest that declares it, which the lockfile does not say.
+    let path_components: BTreeSet<&OsStr> = paths
+        .iter()
+        .filter_map(|p| p.repo.as_deref()?.strip_prefix("path:"))
+        .flat_map(|p| Path::new(p).iter())
+        .collect();
 
-    if let Ok(entries) = std::fs::read_dir(vendor_dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str != "config.toml" && !locked_names.contains(name_str.as_ref()) {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
+    for entry in std::fs::read_dir(vendor_dir)?.flatten() {
+        let name = entry.file_name();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir())
+            || locked_names.contains(name.to_string_lossy().as_ref())
+            || path_components.contains(name.as_os_str())
+        {
+            continue;
+        }
+        if entry.path().join(VENDOR_CHECKSUM_FILE).exists() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            shell.warn(format!(
+                "{} is not in cmod.lock and `cmod vendor` did not make it, so it is left as it is",
+                entry.path().display()
+            ));
         }
     }
 
@@ -315,7 +327,7 @@ fn generate_vendor_config(vendor_dir: &Path, lockfile: &Lockfile) -> Result<(), 
     let mut config =
         String::from("# Auto-generated by `cmod vendor`; paths are relative to this directory\n\n");
 
-    for pkg in &lockfile.packages {
+    for pkg in lockfile.packages.iter().filter(|p| !is_path_package(p)) {
         let safe = sanitize_package_name_for_path(&pkg.name);
         config.push_str(&format!("[source.\"{}\"]\npath = \"{}\"\n", pkg.name, safe,));
         if let Some(ref commit) = pkg.commit {
@@ -546,20 +558,37 @@ mod tests {
         assert!(content.contains("path = \"fmt\"\n"), "{}", content);
     }
 
+    /// Only what `cmod vendor` made, and no path dependency uses, is removed.
     #[test]
     fn test_remove_stale_entries() {
         let tmp = TempDir::new().unwrap();
-        let stale = tmp.path().join("old_dep");
-        std::fs::create_dir_all(&stale).unwrap();
-        std::fs::write(stale.join("file.txt"), "x").unwrap();
+        let dir = |name: &str, made_by_cmod: bool| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("file.txt"), "x").unwrap();
+            if made_by_cmod {
+                std::fs::write(dir.join(VENDOR_CHECKSUM_FILE), "{}").unwrap();
+            }
+            dir
+        };
+        let stale = dir("old_dep", true);
+        let locked = dir("dep", true);
+        let hand_kept = dir("utils", false);
+        let now_a_path = dir("github.com_acme_forked", true);
 
         let lockfile = Lockfile {
             version: 1,
             integrity: None,
-            packages: vec![],
+            packages: vec![
+                make_locked_pkg("dep", "https://github.com/acme/dep", "abc123"),
+                make_locked_pkg("forked", "path:vendor/github.com_acme_forked", "local"),
+            ],
         };
 
-        remove_stale_entries(tmp.path(), &lockfile).unwrap();
+        remove_stale_entries(tmp.path(), &lockfile, &quiet_shell()).unwrap();
         assert!(!stale.exists());
+        assert!(locked.exists());
+        assert!(hand_kept.join("file.txt").exists());
+        assert!(now_a_path.join("file.txt").exists());
     }
 }
