@@ -1035,9 +1035,14 @@ fn short_commit(commit: &str) -> &str {
 /// dependency: its lock entry says `commit = "local"`, and `cmod vendor`
 /// never copies it.
 fn vendored_commit(pkg: &LockedPackage) -> Option<&str> {
-    let is_path = pkg.source.as_deref() == Some("path")
-        || pkg.repo.as_deref().is_some_and(|r| r.starts_with("path:"));
-    pkg.commit.as_deref().filter(|_| !is_path)
+    pkg.commit.as_deref().filter(|_| !is_path_package(pkg))
+}
+
+/// Whether `pkg` is a path dependency. Its lock entry says `source = "git"`
+/// too: the `path:` in `repo` tells them apart.
+pub fn is_path_package(pkg: &LockedPackage) -> bool {
+    pkg.source.as_deref() == Some("path")
+        || pkg.repo.as_deref().is_some_and(|r| r.starts_with("path:"))
 }
 
 /// Check that the vendored copy of `pkg` in `dir` is its locked commit: the
