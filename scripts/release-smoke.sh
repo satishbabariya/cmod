@@ -171,9 +171,7 @@ cd "$WORK"
 step "a test framework as a dev-dependency: locked, tests only (#256)"
 mkdir devuser && cd devuser
 "$CMOD" init
-# By hand, as the guide says: cmod add writes [dependencies]
-awk '{ print } /^\[dev-dependencies\]$/ { print "\"github.com/cmod-ecosystem/googletest\" = { branch = \"cmod-support\" }" }' \
-  cmod.toml > cmod.toml.new && mv cmod.toml.new cmod.toml
+"$CMOD" add --dev github.com/cmod-ecosystem/googletest --branch cmod-support
 grep -q 'cmod-ecosystem/googletest' cmod.toml || fail "the dev-dependency was not written"
 mkdir -p tests
 cat > tests/gtest_test.cpp <<'CPP'
@@ -184,7 +182,6 @@ int main(int argc, char** argv) {
     return RUN_ALL_TESTS();
 }
 CPP
-"$CMOD" resolve
 grep -q 'cmod-ecosystem/googletest' cmod.lock || fail "cmod.lock lacks the dev-dependency"
 "$CMOD" -v build > build.log 2>&1 || { cat build.log; fail "build with a dev-dependency"; }
 if grep -q 'googletest/src' build.log; then fail "cmod build built the dev-dependency"; fi

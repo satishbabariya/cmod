@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`cmod add --dev` and `cmod remove --dev`** (#302). They write to `[dev-dependencies]` and update `cmod.lock`, as `cmod add` and `cmod remove` do for `[dependencies]`, so a test framework no longer has to be added to `cmod.toml` by hand: `cmod add --dev github.com/cmod-ecosystem/googletest --branch cmod-support`.
+
 ### Fixed
 
+- **`cmod remove` keeps a package another table still declares in `cmod.lock`.** A name that was in `[dependencies]` and also in a `[target.*.dependencies]` block or in `[build-dependencies]` lost its lock entry, so the next `--locked` command failed.
 - **`cmod lsp` knows the modules a dependency provides.** It compared an import with the keys of `[dependencies]`, so `import sm.vec;` from `github.com/cmod-ecosystem/maths` was reported as "not found in dependencies" in a project that builds, and completion offered `github.com/cmod-ecosystem/maths;`, which is not C++. The package's own other modules, its partitions (`import :part;`) and any import followed by a comment were reported too. The server now reads the modules from the sources of the package, or of every workspace member, and of the packages they use, where a build finds them. An import is reported only when all of them could be read: while a dependency is not fetched yet, nothing is. `export import` is checked and completed like `import`.
 - **`cmod lsp` completes an import as a whole.** Partitions are offered as `:part`, in files of their own module, the only place C++ accepts them. The completion replaces the whole dotted name (`import sm.` became `import sm.sm.vec;` in editors that end a word at a dot) and adds no second semicolon.
 - **`cmod lsp` shows a problem in `cmod.toml` on its line**, not on the first, and warns about the deprecated keys `cmod build` warns about.
